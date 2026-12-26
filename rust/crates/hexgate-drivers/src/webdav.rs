@@ -13,9 +13,9 @@ use quick_xml::events::Event;
 
 use crate::dual115::sort_rename_keys_deepest_first;
 use crate::util::{
-    TtlMap, build_http_client, escape_url_path_segments, extra_map_json, json_param_bool,
-    parse_flexible_datetime, resolve_plugin_root_path, should_strip_auth, stream_file_body,
-    validate_entry_name,
+    TtlMap, build_http_client_with_proxy, escape_url_path_segments, extra_map_json,
+    json_param_bool, parse_flexible_datetime, resolve_plugin_proxy_url, resolve_plugin_root_path,
+    should_strip_auth, stream_file_body, validate_entry_name,
 };
 
 const WEBDAV_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -40,6 +40,7 @@ pub struct WebDavConfig {
     pub token: String,
     pub stream_mode: String,
     pub insecure_tls: bool,
+    pub proxy_url: String,
 }
 
 impl Default for WebDavConfig {
@@ -53,13 +54,14 @@ impl Default for WebDavConfig {
             token: String::new(),
             stream_mode: "auto".to_owned(),
             insecure_tls: false,
+            proxy_url: String::new(),
         }
     }
 }
 
 impl WebDavConfig {
     /// Construct a `WebDavConfig` from a `PluginInstanceConfig` (honoring `insecure_tls`
-    /// from either top-level or `extra.insecure_tls`).
+    /// from either top-level or `extra.insecure_tls`, and optional `extra.proxy_url`).
     pub fn from_plugin_instance(inst: &PluginInstanceConfig) -> Self {
         let extra = extra_map_json(inst);
         let name = if inst.name.trim().is_empty() {
@@ -76,7 +78,22 @@ impl WebDavConfig {
             token: inst.token.clone(),
             stream_mode: inst.stream_mode.clone(),
             insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
+            proxy_url: resolve_plugin_proxy_url(&extra),
         }
+    }
+
+    pub fn with_proxy(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url.unwrap_or_default().trim().to_owned();
+        self
+    }
+
+    pub fn with_proxy_fallback(mut self, proxy_url: Option<&str>) -> Self {
+        if self.proxy_url.trim().is_empty()
+            && let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.proxy_url = p.to_owned();
+        }
+        self
     }
 }
 
@@ -92,6 +109,7 @@ pub struct WebDavDriver {
     token: String,
     stream_mode: String,
     insecure_tls: bool,
+    proxy_url: String,
     http: reqwest::Client,
     stream_http: reqwest::Client,
     cache: TtlMap<String, VfsFile>,
@@ -123,17 +141,20 @@ impl WebDavDriver {
             "redirect" | "auto" if !has_auth => "redirect".to_owned(),
             _ => "proxy".to_owned(),
         };
+        let proxy_url = cfg.proxy_url.trim().to_owned();
         // Use Policy::none() so we enforce WebDAV method preservation AND cross-origin /
         // HTTPS->HTTP Authorization stripping deterministically!
-        let http = build_http_client(
+        let http = build_http_client_with_proxy(
             Some(Duration::from_secs(30)),
             cfg.insecure_tls,
             reqwest::redirect::Policy::none(),
+            Some(proxy_url.as_str()),
         );
-        let stream_http = build_http_client(
+        let stream_http = build_http_client_with_proxy(
             None,
             cfg.insecure_tls,
             reqwest::redirect::Policy::none(),
+            Some(proxy_url.as_str()),
         );
         Self {
             name: cfg.name,
@@ -145,6 +166,7 @@ impl WebDavDriver {
             token,
             stream_mode,
             insecure_tls: cfg.insecure_tls,
+            proxy_url,
             http,
             stream_http,
             cache: TtlMap::new(4096),
@@ -175,13 +197,18 @@ impl WebDavDriver {
 
     pub fn with_insecure_tls(mut self, insecure: bool) -> Self {
         self.insecure_tls = insecure;
-        self.http = build_http_client(
+        self.http = build_http_client_with_proxy(
             Some(Duration::from_secs(30)),
             insecure,
             reqwest::redirect::Policy::none(),
+            Some(self.proxy_url.as_str()),
         );
-        self.stream_http =
-            build_http_client(None, insecure, reqwest::redirect::Policy::none());
+        self.stream_http = build_http_client_with_proxy(
+            None,
+            insecure,
+            reqwest::redirect::Policy::none(),
+            Some(self.proxy_url.as_str()),
+        );
         self
     }
 
@@ -1084,6 +1111,7 @@ mod tests {
             token: "secret-bearer".into(),
             stream_mode: "redirect".into(),
             insecure_tls: false,
+            ..Default::default()
         });
         // Auth configured -> stream_mode forced to proxy
         assert_eq!(drv.stream_mode(), "proxy");

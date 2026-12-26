@@ -120,11 +120,45 @@ pub(crate) fn resolve_driver_state_paths(
     Some(StatePathSet { primary, legacy })
 }
 
+/// Apply an optional HTTP/SOCKS proxy URL to a `reqwest::ClientBuilder`,
+/// ignoring empty strings and warning on invalid URLs.
+pub(crate) fn apply_optional_proxy(
+    mut builder: reqwest::ClientBuilder,
+    proxy_url: Option<&str>,
+) -> reqwest::ClientBuilder {
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        match reqwest::Proxy::all(raw_proxy) {
+            Ok(proxy) => {
+                builder = builder.proxy(proxy);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    proxy = %raw_proxy,
+                    error = %err,
+                    "ignoring invalid storage driver proxy_url"
+                );
+            }
+        }
+    }
+    builder
+}
+
 /// Build a reqwest client with optional timeout, TLS skip-verify, and redirect policy.
+#[allow(dead_code)]
 pub(crate) fn build_http_client(
     timeout: Option<Duration>,
     insecure_tls: bool,
     redirect: reqwest::redirect::Policy,
+) -> reqwest::Client {
+    build_http_client_with_proxy(timeout, insecure_tls, redirect, None)
+}
+
+/// Build a reqwest client with optional timeout, TLS skip-verify, redirect policy, and proxy URL.
+pub(crate) fn build_http_client_with_proxy(
+    timeout: Option<Duration>,
+    insecure_tls: bool,
+    redirect: reqwest::redirect::Policy,
+    proxy_url: Option<&str>,
 ) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .danger_accept_invalid_certs(insecure_tls)
@@ -133,6 +167,7 @@ pub(crate) fn build_http_client(
     if let Some(t) = timeout {
         builder = builder.timeout(t);
     }
+    builder = apply_optional_proxy(builder, proxy_url);
     builder.build().unwrap_or_default()
 }
 
@@ -395,6 +430,15 @@ pub(crate) fn resolve_plugin_root_path(inst: &PluginInstanceConfig, extra: &Valu
     } else {
         from_extra
     }
+}
+
+/// Resolve an optional proxy URL from a plugin `extra` map (`extra.proxy_url` then `extra.proxy`).
+pub(crate) fn resolve_plugin_proxy_url(extra: &Value) -> String {
+    let p = json_param_str(extra, "proxy_url");
+    if !p.is_empty() {
+        return p;
+    }
+    json_param_str(extra, "proxy")
 }
 
 pub(crate) fn unix_to_datetime(raw: i64) -> Option<DateTime<Utc>> {
@@ -800,5 +844,46 @@ mod state_migration_tests {
         );
         let preferred: DummyState = load_json_state_migrating(&paths).unwrap();
         assert_eq!(preferred.token, "from-go-sha256");
+    }
+
+    #[tokio::test]
+    async fn build_http_client_with_proxy_routes_requests_through_proxy_and_ignores_empty_or_invalid()
+    {
+        let proxy_server = mock_http::MockServer::start(|_req| {
+            mock_http::MockResponse::text(200, "text/plain", b"proxied-ok".to_vec())
+        })
+        .await;
+
+        let client = build_http_client_with_proxy(
+            Some(Duration::from_secs(5)),
+            false,
+            reqwest::redirect::Policy::limited(5),
+            Some(&proxy_server.base_url),
+        );
+        // Request targets a non-routable hostname; success proves traffic went via proxy_server!
+        let resp = client
+            .get("http://storage-proxy-target.invalid/test-path")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().await.unwrap(), "proxied-ok");
+        let reqs = proxy_server.requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].path.contains("storage-proxy-target.invalid/test-path"));
+
+        // Empty and invalid proxy strings degrade safely without panicking
+        let _empty = build_http_client_with_proxy(
+            Some(Duration::from_secs(5)),
+            false,
+            reqwest::redirect::Policy::none(),
+            Some("   "),
+        );
+        let _invalid = build_http_client_with_proxy(
+            Some(Duration::from_secs(5)),
+            false,
+            reqwest::redirect::Policy::none(),
+            Some("://not-a-valid-proxy"),
+        );
     }
 }

@@ -3404,7 +3404,12 @@ async fn admin_grant_pay_order(
     State(state): State<AppState>,
     Path(order_id): Path<String>,
 ) -> Response {
-    match state.services.payment.grant_order(&order_id).await {
+    match state
+        .services
+        .payment
+        .grant_order_with_options(&order_id, true)
+        .await
+    {
         Ok(granted) => {
             let ord = load_full_order(&state, &order_id)
                 .await
@@ -3668,7 +3673,7 @@ async fn admin_pay_reconcile_report(
                 r#"SELECT id, order_id, provider, provider_order_id, amount_cents, status,
                           revoke_entitlement, revoke_result_json, reason, operator, provider_raw,
                           created_at, updated_at
-                   FROM payment_refunds WHERE status IN ('pending', 'failed')
+                   FROM payment_refunds WHERE status IN ('pending', 'failed', 'conflict_manual_review')
                    ORDER BY created_at DESC LIMIT 50"#,
             )
             .fetch_all(state.store.pool())
@@ -4527,5 +4532,120 @@ mod tests {
         assert_eq!(res_on["points_used"], 50);
         assert_eq!(res_on["points_discount_cents"], 250);
         assert_eq!(res_on["payable_cents"], 1250);
+    }
+
+    #[tokio::test]
+    async fn d5_p1_4_admin_retry_grant_fulfills_manual_review_order() {
+        let (_dir, state, app, admin_tok) = setup_pay_test_app().await;
+        let now_iso = Utc::now().to_rfc3339();
+        let future_iso = (Utc::now() + ChronoDuration::hours(1)).to_rfc3339();
+
+        sqlx::query(
+            r#"INSERT INTO emby_user_accounts
+               (emby_user_id, emby_user_name, display_name, granules, created_at, updated_at)
+               VALUES ('u-mr-1', 'mr_user', 'mr_user', 0, ?, ?)"#,
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, entitlement_snapshot_json,
+                emby_user_id, emby_user_name, original_amount_cents, amount_cents,
+                provider, pay_type, pay_status, grant_status, query_token_hash,
+                expires_at, paid_at, created_at, updated_at)
+               VALUES ('ord-mr-1', 'prod-pts', 'Points Pack', 'points', '{"duration_days": 50}',
+                       'u-mr-1', 'mr_user', 500, 500,
+                       'epay', 'alipay', 'paid', 'manual_review', 'qth-mr-1',
+                       ?, ?, ?, ?)"#,
+        )
+        .bind(&future_iso)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        // Automatic background grant must NOT touch `manual_review` orders
+        let auto_granted = state
+            .services
+            .payment
+            .grant_order("ord-mr-1")
+            .await
+            .unwrap();
+        assert!(!auto_granted);
+
+        // Explicit admin retry-grant MUST claim and fulfill `manual_review` orders
+        let (st, resp) = send_json(
+            &app,
+            "POST",
+            "/api/admin/pay/orders/ord-mr-1/retry-grant",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "retry-grant failed: {resp}");
+        assert_eq!(resp["granted"], true);
+        assert_eq!(resp["data"]["grant_status"], "done");
+
+        let (bal,): (i64,) =
+            sqlx::query_as("SELECT granules FROM emby_user_accounts WHERE emby_user_id = 'u-mr-1'")
+                .fetch_one(state.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(bal, 50);
+    }
+
+    #[tokio::test]
+    async fn d5_p1_5_reconcile_report_includes_conflict_manual_review_refund_issues() {
+        let (_dir, state, app, admin_tok) = setup_pay_test_app().await;
+        let now_iso = Utc::now().to_rfc3339();
+
+        for (rid, oid, status) in [
+            ("ref-conflict-1", "ord-c1", "conflict_manual_review"),
+            ("ref-failed-1", "ord-f1", "failed"),
+            ("ref-ok-1", "ord-ok1", "succeeded"),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO payment_refunds
+                   (id, order_id, provider, provider_order_id, amount_cents, status,
+                    reason, operator, created_at, updated_at)
+                   VALUES (?, ?, 'epay', '', 1000, ?, 'test', 'admin:admin', ?, ?)"#,
+            )
+            .bind(rid)
+            .bind(oid)
+            .bind(status)
+            .bind(&now_iso)
+            .bind(&now_iso)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        }
+
+        let (st, resp) = send_json(
+            &app,
+            "GET",
+            "/api/admin/pay/reconcile/report?days=14",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "reconcile report failed: {resp}");
+
+        let anomalies = &resp["data"]["report"]["anomalies"];
+        assert_eq!(anomalies["refund_issues_count"], 2);
+        let issues = anomalies["refund_issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 2);
+        let ids: Vec<&str> = issues
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(ids.contains(&"ref-conflict-1"));
+        assert!(ids.contains(&"ref-failed-1"));
+        assert!(!ids.contains(&"ref-ok-1"));
     }
 }

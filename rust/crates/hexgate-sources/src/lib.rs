@@ -117,14 +117,31 @@ impl SourceItem {
         } else {
             fallback_source_kind
         };
+        let published_at = if self.published_at > 0 {
+            chrono::DateTime::from_timestamp(self.published_at, 0)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         CandidateInput {
             fingerprint: make_fingerprint(fp_prefix, fp_key),
             source_instance_id: source_instance_id.to_owned(),
             source_kind: sk,
+            provider: self.provider,
+            category: self.category,
             external_id: self.external_id,
             title: self.title,
+            subtitle: self.subtitle,
+            tmdb_id: self.tmdb_id,
+            imdb_id: self.imdb_id,
+            douban_id: self.douban_id,
             download_url: self.download_url,
             receive_code: self.receive_code,
+            ed2k: self.ed2k,
+            info_hash: self.info_hash,
+            files_hint: self.files_hint,
+            published_at,
             size_bytes: self.size_bytes,
             seeders: self.seeders,
             hit_and_run: self.hit_and_run,

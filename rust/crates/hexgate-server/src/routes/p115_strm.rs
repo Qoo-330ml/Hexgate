@@ -59,10 +59,44 @@ struct PendingOpenOAuthState {
 }
 
 static OPEN115_OAUTH_STATES: OnceLock<DashMap<String, PendingOpenOAuthState>> = OnceLock::new();
+static OPEN115_ACCOUNT_LOCKS: OnceLock<DashMap<String, Arc<tokio::sync::Mutex<()>>>> =
+    OnceLock::new();
 static RETRYING_UPLOAD_RECORDS: OnceLock<DashSet<(usize, i64)>> = OnceLock::new();
 
 fn oauth_states() -> &'static DashMap<String, PendingOpenOAuthState> {
     OPEN115_OAUTH_STATES.get_or_init(DashMap::new)
+}
+
+fn open115_account_locks() -> &'static DashMap<String, Arc<tokio::sync::Mutex<()>>> {
+    OPEN115_ACCOUNT_LOCKS.get_or_init(DashMap::new)
+}
+
+/// Derive a process-wide per-account serialization key for Open115 account info / token
+/// refresh requests (matching Go `lockOpen115Account`).
+fn open115_account_lock_key(account_name: &str, refresh_token: &str) -> String {
+    let trimmed_acct = account_name.trim();
+    if !trimmed_acct.is_empty() {
+        return format!("acct:{}", trimmed_acct.to_ascii_lowercase());
+    }
+    let trimmed_rt = refresh_token.trim();
+    if !trimmed_rt.is_empty() && !trimmed_rt.contains("***") {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        trimmed_rt.hash(&mut h);
+        return format!("rt:{:016x}", h.finish());
+    }
+    "__default__".to_owned()
+}
+
+/// Return a cloneable per-account async mutex without holding the `DashMap` shard lock
+/// across any `.await` point.
+fn open115_account_lock(account_name: &str, refresh_token: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = open115_account_lock_key(account_name, refresh_token);
+    open115_account_locks()
+        .entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 fn retrying_upload_records() -> &'static DashSet<(usize, i64)> {
@@ -329,7 +363,10 @@ async fn qr_poll(
         Ok(client) => match client.qrcode_status(&req.session).await {
             Ok(status) => {
                 if status.status == 2 {
-                    match client.qrcode_login_with_app(&req.session, &app).await {
+                    match client
+                        .qrcode_login_with_app_detached(&req.session.uid, &app)
+                        .await
+                    {
                         Ok(cred) => {
                             let cookie_str = cred.to_cookie_header();
                             state.qr_sessions.remove(&req.session.uid);
@@ -427,42 +464,52 @@ async fn qr_result_inner(state: AppState, req: QrResultReq) -> Response {
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    match client.qrcode_login_with_app(&session, &app).await {
-        Ok(cred) => {
-            let cookie_str = cred.to_cookie_header();
-            state.qr_sessions.remove(&session.uid);
-            // Best-effort account info lookup so the UI can display user_name immediately.
-            let proxy = {
-                let p = state.config.read().system.proxy.trim().to_owned();
-                (!p.is_empty()).then_some(p)
-            };
-            let user_name = match Pan115Client::from_cookie(&cookie_str, proxy.as_deref()) {
-                Ok(c) => c
-                    .get_user()
-                    .await
-                    .ok()
-                    .map(|u| u.user_name)
-                    .unwrap_or_default(),
-                Err(_) => String::new(),
-            };
-            let cookie_map = cookie_map_from_cred(&cred);
-            Json(json!({
-                "state": true,
-                "cookie": cookie_str,
-                "uid": cred.uid,
-                "user_name": user_name,
-                "data": {
-                    "cookie": cookie_map,
-                    "cookie_str": cookie_str,
-                    "uid": cred.uid,
-                    "user_name": user_name,
-                    "account_name": user_name,
-                },
-            }))
-            .into_response()
-        }
+    match client
+        .qrcode_login_with_app_detached(&session.uid, &app)
+        .await
+    {
+        Ok(cred) => build_qr_result_response(&state, &session.uid, cred).await,
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
+}
+
+async fn build_qr_result_response(
+    state: &AppState,
+    session_uid: &str,
+    cred: hexgate_p115::Credential,
+) -> Response {
+    let cookie_str = cred.to_cookie_header();
+    state.qr_sessions.remove(session_uid);
+    // Best-effort account info lookup using a fresh isolated client so the shared
+    // anonymous QR Pan115Client is never mutated with a user's credential.
+    let proxy = {
+        let p = state.config.read().system.proxy.trim().to_owned();
+        (!p.is_empty()).then_some(p)
+    };
+    let user_name = match Pan115Client::from_cookie(&cookie_str, proxy.as_deref()) {
+        Ok(c) => c
+            .get_user()
+            .await
+            .ok()
+            .map(|u| u.user_name)
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let cookie_map = cookie_map_from_cred(&cred);
+    Json(json!({
+        "state": true,
+        "cookie": cookie_str,
+        "uid": cred.uid,
+        "user_name": user_name,
+        "data": {
+            "cookie": cookie_map,
+            "cookie_str": cookie_str,
+            "uid": cred.uid,
+            "user_name": user_name,
+            "account_name": user_name,
+        },
+    }))
+    .into_response()
 }
 
 fn cookie_map_from_cred(cred: &hexgate_p115::Credential) -> Value {
@@ -935,11 +982,13 @@ fn resolve_folder_browser_storage(
     if !norm.is_empty() {
         if is_generic_115_ref(norm) {
             if let Some(d115) = state.pool115.primary_driver() {
-                return Ok((
-                    "115".to_owned(),
-                    d115.account_name().to_owned(),
-                    "115".to_owned(),
-                ));
+                let label = d115.account_name().to_owned();
+                let key = if label.trim().is_empty() {
+                    "115".to_owned()
+                } else {
+                    label.clone()
+                };
+                return Ok((key, label, "115".to_owned()));
             }
             if let Some(drv) = state.drivers.get("115").or_else(|| state.drivers.default_115()) {
                 return Ok((
@@ -1005,11 +1054,13 @@ fn resolve_folder_browser_storage(
 
     // Empty request: prefer 115 primary / default_115, then fall back to first enabled non-115 storage plugin
     if let Some(d115) = state.pool115.primary_driver() {
-        return Ok((
-            "115".to_owned(),
-            d115.account_name().to_owned(),
-            "115".to_owned(),
-        ));
+        let label = d115.account_name().to_owned();
+        let key = if label.trim().is_empty() {
+            "115".to_owned()
+        } else {
+            label.clone()
+        };
+        return Ok((key, label, "115".to_owned()));
     }
     if let Some(drv) = state.drivers.get("115").or_else(|| state.drivers.default_115()) {
         return Ok((
@@ -1299,6 +1350,11 @@ async fn p115_recycle_revert(
     };
     match driver.rb_revert(&clean_rids).await {
         Ok(()) => {
+            let _ = state
+                .services
+                .filemanager
+                .clear_remote_cache(driver.account_name())
+                .await;
             state.emit_system_log(
                 "info",
                 "115",
@@ -2099,6 +2155,9 @@ async fn open115_account_info(
     Json(req): Json<OpenAccountInfoReq>,
 ) -> Response {
     let acct_name = req.account_name.trim().to_owned();
+    let account_lock = open115_account_lock(&acct_name, &req.refresh_token);
+    let _account_guard = account_lock.lock().await;
+
     let mut access_token = req.access_token.trim().to_owned();
     let mut refresh_token = req.refresh_token.trim().to_owned();
     let mut expires_in = req.expires_in;
@@ -2509,6 +2568,15 @@ async fn open115_oauth_callback(
     };
 
     let pending_acct = pending.account_name.trim().to_owned();
+    let _oauth_account_guard = if !pending_acct.is_empty() {
+        Some(
+            open115_account_lock(&pending_acct, &bundle.refresh_token)
+                .lock_owned()
+                .await,
+        )
+    } else {
+        None
+    };
     let (resolved_uid, resolved_user_name) = match build_open115_client_with_hook(
         &app_state,
         &bundle.access_token,
@@ -3207,10 +3275,17 @@ async fn delete_single_direct_cache_key(state: &AppState, raw_key: &str) -> Json
     if state.emby_source_cache.remove(key).is_some() {
         removed += 1;
     }
-    if let Some(emby_id) = key.strip_prefix("emby:")
-        && state.emby_source_cache.remove(emby_id).is_some()
-    {
-        removed += 1;
+    let emby_target = key.strip_prefix("emby:").unwrap_or(key);
+    let scoped_matches: Vec<String> = state
+        .emby_source_cache
+        .iter()
+        .filter(|e| crate::emby_proxy::key_matches_emby_item_id(e.key(), emby_target))
+        .map(|e| e.key().clone())
+        .collect();
+    for k in scoped_matches {
+        if state.emby_source_cache.remove(&k).is_some() {
+            removed += 1;
+        }
     }
 
     state.emit_topic_event(
@@ -4729,10 +4804,20 @@ async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncT
         if !seen_keys.insert(account_key.clone()) {
             continue;
         }
-        let drv = (!acct.name.trim().is_empty())
-            .then(|| state.pool115.driver_by_name(acct.name.trim()))
-            .flatten()
-            .or_else(|| (idx == 0).then(|| state.pool115.primary_driver()).flatten());
+        let lookup_name = if acct.name.trim().is_empty() {
+            format!("主账号 #{}", idx + 1)
+        } else {
+            acct.name.trim().to_owned()
+        };
+        let drv = state
+            .pool115
+            .driver_by_name(&lookup_name)
+            .or_else(|| state.pool115.driver_by_name(&account_key))
+            .or_else(|| {
+                (idx == 0 && acct.uid().is_none())
+                    .then(|| state.pool115.primary_driver())
+                    .flatten()
+            });
         if let Some(driver) = drv {
             let account_name = if acct.name.trim().is_empty() {
                 driver.account_name().to_owned()
@@ -5597,7 +5682,7 @@ mod tests {
             );
             cfg.open_platform.extra.insert(
                 "qrcode_base".into(),
-                serde_yaml_ng::Value::String(mock_base.clone()),
+                serde_yaml_ng::Value::String(mock_base),
             );
             cfg.open_platform.accounts = vec![OpenPlatformAccount {
                 name: "open-main".into(),
@@ -6633,7 +6718,7 @@ mod tests {
             );
             cfg.open_platform.extra.insert(
                 "qrcode_base".into(),
-                serde_yaml_ng::Value::String(mock_base.clone()),
+                serde_yaml_ng::Value::String(mock_base),
             );
             cfg.open_platform.accounts = vec![
                 OpenPlatformAccount {
@@ -6751,5 +6836,342 @@ mod tests {
         assert!(resp.headers().get(header::LOCATION).is_some());
         let body_bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert!(body_bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn qr_login_leaves_shared_qr_pan_client_credential_none() {
+        let (_dir, state, app, tok) = setup().await;
+        // Bind and drop a local port so any unintended outbound HTTP call fails fast locally.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        state.config.write().system.proxy = format!("http://{closed_addr}");
+
+        let shared = state.shared_qr_pan_client().unwrap();
+        assert!(shared.credential().is_none());
+
+        state.qr_sessions.insert(
+            "qr_uid_detached".into(),
+            QRCodeSession {
+                uid: "qr_uid_detached".into(),
+                time: 1700000000,
+                sign: "sig".into(),
+                qrcode: String::new(),
+            },
+        );
+
+        // 1. qr_result response builder consumes session without mutating shared client
+        let cred = hexgate_p115::Credential {
+            uid: "888999_A1_1700000000".into(),
+            cid: "cid-detached".into(),
+            seid: "seid-detached".into(),
+            kid: "kid-detached".into(),
+        };
+        let resp = build_qr_result_response(&state, "qr_uid_detached", cred).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(payload["state"], true);
+        assert_eq!(payload["uid"], "888999_A1_1700000000");
+        assert!(state.qr_sessions.get("qr_uid_detached").is_none());
+        assert!(
+            state.shared_qr_pan_client().unwrap().credential().is_none(),
+            "shared_qr_pan_client credential must remain None after QR result"
+        );
+
+        // 2. HTTP /api/115/qrcode/result & /api/115/qrcode/poll routes also keep shared client credential None
+        let (st_res, _) = call_api_raw(
+            &app,
+            "POST",
+            "/api/115/qrcode/result",
+            Some(&tok),
+            Some(json!({ "uid": "qr_uid_2", "app": "web" })),
+        )
+        .await;
+        assert_eq!(st_res, StatusCode::BAD_GATEWAY);
+        assert!(
+            state.shared_qr_pan_client().unwrap().credential().is_none(),
+            "shared_qr_pan_client credential must remain None after /api/115/qrcode/result"
+        );
+
+        let (st_poll, _) = call_api_raw(
+            &app,
+            "POST",
+            "/api/115/qrcode/poll",
+            Some(&tok),
+            Some(json!({
+                "session": { "uid": "qr_uid_3", "time": 1700000001, "sign": "s", "qrcode": "" },
+                "app": "web"
+            })),
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::BAD_GATEWAY);
+        assert!(
+            state.shared_qr_pan_client().unwrap().credential().is_none(),
+            "shared_qr_pan_client credential must remain None after /api/115/qrcode/poll"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_eligible_115_sync_targets_includes_multiple_unnamed_main_cookies() {
+        let (_dir, state, _app, _tok) = setup().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![
+                hexgate_core::config::CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=111001_A1_1700000001; CID=cid1; SEID=seid1; KID=kid1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                hexgate_core::config::CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=222002_A1_1700000002; CID=cid2; SEID=seid2; KID=kid2".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let targets = collect_eligible_115_sync_targets(&state).await;
+        assert_eq!(targets.len(), 2, "both unnamed main cookies must be collected");
+        assert_eq!(targets[0].account_key, "uid:111001");
+        assert_eq!(targets[0].account_name, "主账号 #1");
+        assert_eq!(targets[0].driver.account_name(), "主账号 #1");
+        assert!(targets[0].is_default);
+
+        assert_eq!(targets[1].account_key, "uid:222002");
+        assert_eq!(targets[1].account_name, "主账号 #2");
+        assert_eq!(targets[1].driver.account_name(), "主账号 #2");
+        assert!(!targets[1].is_default);
+        assert!(
+            !Arc::ptr_eq(&targets[0].driver, &targets[1].driver),
+            "each unnamed main cookie must resolve to its own distinct driver"
+        );
+    }
+
+    #[tokio::test]
+    async fn open115_account_lock_serializes_same_account_without_blocking_distinct_accounts() {
+        assert_eq!(
+            open115_account_lock_key("  Open-A ", ""),
+            open115_account_lock_key("open-a", "rt-ignored")
+        );
+        assert_eq!(
+            open115_account_lock_key("", "refresh-tok-1"),
+            open115_account_lock_key("", "  refresh-tok-1  ")
+        );
+        assert_ne!(
+            open115_account_lock_key("", "refresh-tok-1"),
+            open115_account_lock_key("", "refresh-tok-2")
+        );
+        assert_eq!(open115_account_lock_key("", ""), "__default__");
+        assert_eq!(open115_account_lock_key("", "masked***token"), "__default__");
+
+        let lock_a1 = open115_account_lock("LockTestAcctA", "");
+        let lock_a2 = open115_account_lock("locktestaccta", "");
+        let lock_b = open115_account_lock("LockTestAcctB", "");
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+
+        // Holding LockTestAcctA must NOT block LockTestAcctB.
+        let held_a = lock_a1.lock().await;
+        assert!(
+            lock_b.try_lock().is_ok(),
+            "distinct Open115 accounts must not block each other"
+        );
+        drop(held_a);
+
+        // Concurrent acquisitions of the same account must strictly serialize (max_in_flight == 1).
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let run_one = |lock: Arc<tokio::sync::Mutex<()>>,
+                       in_f: Arc<AtomicUsize>,
+                       max_f: Arc<AtomicUsize>| async move {
+            let _g = lock.lock().await;
+            let cur = in_f.fetch_add(1, Ordering::SeqCst) + 1;
+            max_f.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            in_f.fetch_sub(1, Ordering::SeqCst);
+        };
+        tokio::join!(
+            run_one(lock_a1, in_flight.clone(), max_in_flight.clone()),
+            run_one(lock_a2, in_flight, max_in_flight.clone()),
+        );
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn open115_account_info_concurrent_expired_token_refreshes_only_once() {
+        let (_dir, state, app, tok) = setup().await;
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_hits_srv = refresh_hits.clone();
+
+        let mock = Router::new()
+            .route(
+                "/open/user/info",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer expired-race-token" {
+                        Json(json!({ "state": false, "code": 40140125, "message": "token expired" }))
+                    } else {
+                        Json(json!({
+                            "state": true,
+                            "code": 0,
+                            "data": {
+                                "user_id": "115099",
+                                "user_name": "RaceTester",
+                                "rt_space_info": {
+                                    "all_total": { "size": 1000 },
+                                    "all_use": { "size": 100 },
+                                    "all_remain": { "size": 900 }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/open/refreshToken",
+                post(move || {
+                    let hits = refresh_hits_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        Json(json!({
+                            "state": true,
+                            "code": 0,
+                            "data": {
+                                "access_token": "fresh-race-token",
+                                "refresh_token": "rotated-race-refresh",
+                                "expires_in": 7200
+                            }
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let mock_base = format!("http://{addr}");
+
+        {
+            let mut cfg = state.config.write();
+            cfg.open_platform.client_id = "test-cid".into();
+            cfg.open_platform.extra.insert(
+                "api_base".into(),
+                serde_yaml_ng::Value::String(mock_base.clone()),
+            );
+            cfg.open_platform.extra.insert(
+                "auth_base".into(),
+                serde_yaml_ng::Value::String(mock_base),
+            );
+            cfg.open_platform.accounts = vec![OpenPlatformAccount {
+                name: "open-concurrent-race".into(),
+                enabled: true,
+                access_token: "expired-race-token".into(),
+                refresh_token: "initial-race-refresh".into(),
+                expires_in: 7200,
+                token_obtained_at: 1,
+                ..Default::default()
+            }];
+        }
+
+        let (r1, r2) = tokio::join!(
+            call_api_raw(
+                &app,
+                "POST",
+                "/api/115/open/account/info",
+                Some(&tok),
+                Some(json!({ "account_name": "open-concurrent-race" })),
+            ),
+            call_api_raw(
+                &app,
+                "POST",
+                "/api/115/open/account/info",
+                Some(&tok),
+                Some(json!({ "account_name": "open-concurrent-race" })),
+            ),
+        );
+        assert_eq!(r1.0, StatusCode::OK, "r1={}", r1.1);
+        assert_eq!(r2.0, StatusCode::OK, "r2={}", r2.1);
+        assert_eq!(
+            refresh_hits.load(Ordering::SeqCst),
+            1,
+            "per-account lock must serialize concurrent calls so /open/refreshToken executes once"
+        );
+    }
+
+    #[tokio::test]
+    async fn p115_folders_numeric_cid_skips_sqlite_l2_and_shares_canonical_driver_key() {
+        let (_dir, state, app, tok) = setup().await;
+        let drv = Arc::new(Mock115StorageDriver::new("main115"));
+        state.drivers.register("115", drv.clone());
+        state.drivers.register("main115", drv.clone());
+
+        // 1. Bare numeric `cid` listing must NOT write synthetic paths into SQLite L2 tables
+        let (st_cid, raw_cid) = call_api_raw(
+            &app,
+            "GET",
+            "/api/115/folders?driver_name=115&cid=123456",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_cid, StatusCode::OK, "raw_cid={raw_cid}");
+        assert!(
+            state
+                .store
+                .get_remote_dir_cache("main115", "123456")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .store
+                .get_remote_file_dir_cache("main115", "123456")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Listing via alias "115" and canonical "main115" share the same canonical cache namespace
+        let (st_a, raw_a) = call_api_raw(
+            &app,
+            "GET",
+            "/api/115/folders?driver_name=115&path=/Movies",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK, "raw_a={raw_a}");
+        let ja: Value = serde_json::from_str(&raw_a).unwrap();
+        assert_eq!(ja["cached"], false);
+        let calls_after_a = drv.list_calls.load(Ordering::SeqCst);
+
+        let (st_b, raw_b) = call_api_raw(
+            &app,
+            "GET",
+            "/api/115/folders?driver_name=main115&path=/Movies",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::OK, "raw_b={raw_b}");
+        let jb: Value = serde_json::from_str(&raw_b).unwrap();
+        assert_eq!(jb["cached"], true);
+        assert_eq!(
+            drv.list_calls.load(Ordering::SeqCst),
+            calls_after_a,
+            "canonical driver key must hit cache across alias '115' and 'main115'"
+        );
     }
 }

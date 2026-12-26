@@ -621,8 +621,8 @@ mod tests {
             .unwrap();
         let expired = pay.expire_unpaid_orders(50).await.unwrap();
         assert_eq!(expired, 1);
-        let closed = pay.get_order(&order.order_id).await.unwrap().unwrap();
-        assert_eq!(closed.pay_status, "closed");
+        let expired_ord = pay.get_order(&order.order_id).await.unwrap().unwrap();
+        assert_eq!(expired_ord.pay_status, "expired");
         let bal_restored = econ.ensure_user_account("u-alice", "Alice").await.unwrap().granules;
         assert_eq!(bal_restored, 400);
         let (reserved_now,): (i64,) =

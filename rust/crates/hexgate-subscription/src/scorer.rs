@@ -34,10 +34,30 @@ pub struct CandidateInput {
     pub source_instance_id: String,
     pub source_kind: String,
     #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
     pub external_id: String,
     pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub tmdb_id: i64,
+    #[serde(default)]
+    pub imdb_id: String,
+    #[serde(default)]
+    pub douban_id: String,
     pub download_url: String,
     pub receive_code: String,
+    #[serde(default)]
+    pub ed2k: String,
+    #[serde(default)]
+    pub info_hash: String,
+    #[serde(default)]
+    pub files_hint: Vec<String>,
+    #[serde(default)]
+    pub published_at: String,
     pub size_bytes: i64,
     pub seeders: Option<i32>,
     pub hit_and_run: Option<bool>,
@@ -50,10 +70,20 @@ impl From<&ResourceCandidateRow> for CandidateInput {
             fingerprint: r.fingerprint.clone(),
             source_instance_id: r.source_instance_id.clone(),
             source_kind: r.source_kind.clone(),
+            provider: r.provider.clone(),
+            category: r.category.clone(),
             external_id: r.external_id.clone(),
             title: r.title.clone(),
+            subtitle: r.subtitle.clone(),
+            tmdb_id: r.tmdb_id,
+            imdb_id: r.imdb_id.clone(),
+            douban_id: r.douban_id.clone(),
             download_url: r.download_url.clone(),
             receive_code: r.receive_code.clone(),
+            ed2k: r.ed2k.clone(),
+            info_hash: r.info_hash.clone(),
+            files_hint: Vec::new(),
+            published_at: r.published_at.clone().unwrap_or_default(),
             size_bytes: r.size_bytes,
             seeders: r.seeders.map(|s| s as i32),
             hit_and_run: r.hit_and_run,
@@ -245,5 +275,91 @@ mod tests {
         .unwrap();
         assert!(legacy.source_instance_id.is_empty());
         assert!(legacy.external_id.is_empty());
+    }
+
+    #[test]
+    fn candidate_input_preserves_rich_metadata_for_watchable_and_twin_disambiguation() {
+        use crate::identity::{
+            match_prepared_identity, parse_candidate, prepare_media_identity,
+            CandidateIdentityInput, IdentityTwin, MediaIdentity,
+        };
+        use crate::smart::watchable;
+
+        let row = ResourceCandidateRow {
+            fingerprint: "pt-rich-1".into(),
+            source_instance_id: "pt-chd".into(),
+            source_kind: "torrent".into(),
+            provider: "chdbits".into(),
+            category: "movie".into(),
+            external_id: "chd:555".into(),
+            title: "The.Gift.2015.1080p.BluRay.x264-GROUP".into(),
+            subtitle: "礼物 / 非礼勿弑 [中字]".into(),
+            tmdb_id: 328425,
+            imdb_id: "tt4178092".into(),
+            douban_id: "26366465".into(),
+            download_url: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            receive_code: String::new(),
+            ed2k: "ed2k://|file|The.Gift.2015.mkv|1024|abcdef|/".into(),
+            info_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            size_bytes: 8_000_000_000,
+            seeders: Some(20),
+            hit_and_run: Some(false),
+            download_factor: Some(0.0),
+            published_at: Some("2025-02-01T12:00:00Z".into()),
+            ..Default::default()
+        };
+
+        let mut cand = CandidateInput::from(&row);
+        cand.files_hint = vec!["The.Gift.2015.1080p.BluRay.chs.mkv".into()];
+        assert_eq!(cand.subtitle, "礼物 / 非礼勿弑 [中字]");
+        assert_eq!(cand.provider, "chdbits");
+        assert_eq!(cand.category, "movie");
+        assert_eq!(cand.tmdb_id, 328425);
+        assert_eq!(cand.imdb_id, "tt4178092");
+        assert_eq!(cand.douban_id, "26366465");
+        assert_eq!(cand.ed2k, row.ed2k);
+        assert_eq!(cand.info_hash, row.info_hash);
+        assert_eq!(cand.published_at, "2025-02-01T12:00:00Z");
+
+        let id_in = CandidateIdentityInput::from(&cand);
+        assert_eq!(id_in.subtitle, "礼物 / 非礼勿弑 [中字]");
+        assert_eq!(id_in.provider, "chdbits");
+        assert_eq!(id_in.category, "movie");
+        assert_eq!(id_in.tmdb_id, 328425);
+        assert_eq!(id_in.imdb_id, "tt4178092");
+        assert_eq!(id_in.douban_id, "26366465");
+        assert_eq!(id_in.ed2k, row.ed2k);
+        assert_eq!(id_in.files_hint, cand.files_hint);
+        assert!(id_in.published_at.is_some());
+
+        let parsed = parse_candidate(&id_in);
+        let media = MediaIdentity {
+            kind: "movie".into(),
+            tmdb_id: 328425,
+            imdb_id: "tt4178092".into(),
+            douban_id: "26366465".into(),
+            title: "非礼勿弑".into(),
+            original_title: "The Gift".into(),
+            year: 2015,
+            original_language: "en".into(),
+            identity_twins: vec![IdentityTwin {
+                tmdb_id: 999999,
+                title: "The Gift".into(),
+                original_title: "The Gift".into(),
+                year: 2015,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            watchable(&media, &parsed, &["zh".into()]),
+            "Chinese subtitle in `subtitle` must flow through CandidateInput into watchable()"
+        );
+
+        let prepared = prepare_media_identity(media);
+        let match_res = match_prepared_identity(&prepared, &id_in, &parsed);
+        assert!(
+            match_res.matched && !match_res.id_conflict,
+            "same-year twin movie must disambiguate cleanly via preserved tmdb_id/imdb_id"
+        );
     }
 }

@@ -3579,7 +3579,10 @@ impl HexgateConfig {
             if let Some(old) = old {
                 restore_secret(&mut inst.password, &old.password);
                 restore_secret(&mut inst.token, &old.token);
-                restore_extra_map(&mut inst.extra, &old.extra);
+                restore_plugin_extra_map(&mut inst.extra, &old.extra);
+                if inst.plugin_type.eq_ignore_ascii_case("pt") {
+                    restore_pt_auto_rss_url(inst, old);
+                }
                 restore_extra_map(&mut inst.unknown_fields, &old.unknown_fields);
                 restore_extra_map(&mut inst.host_policy.extra, &old.host_policy.extra);
             }
@@ -4126,17 +4129,96 @@ fn restore_extra_map(
     }
 }
 
+/// Restore masked or omitted secret keys in `PluginInstanceConfig::extra` without resurrecting
+/// intentionally deleted non-secret optional fields (e.g. `proxy_url`, `rss_url`, `subgroups`,
+/// `exclude_keywords`, `local_save_path`, `default_category`).
+fn restore_plugin_extra_map(
+    next: &mut BTreeMap<String, serde_yaml_ng::Value>,
+    old: &BTreeMap<String, serde_yaml_ng::Value>,
+) {
+    for (k, v) in next.iter_mut() {
+        if is_secret_key_for_masking(k, true)
+            && v.as_str()
+                .is_some_and(|s| s.trim() == CLEAR_SECRET_SENTINEL)
+        {
+            *v = serde_yaml_ng::Value::String(String::new());
+            continue;
+        }
+        if let Some(old_v) = old.get(k) {
+            restore_yaml_entry(k, v, old_v);
+        }
+    }
+    for (k, old_v) in old {
+        if !is_secret_key_for_masking(k, true) {
+            continue;
+        }
+        if old_v.is_null() || old_v.as_str().is_some_and(|s| s.trim().is_empty()) {
+            continue;
+        }
+        next.entry(k.clone()).or_insert_with(|| old_v.clone());
+    }
+}
+
+/// Preserve PT plugin's auto-derived `auto_rss_url` across partial edits when `base_url` and
+/// `passkey` did not change (matching Go `internal/server/plugin_api.go:154-156`).
+fn restore_pt_auto_rss_url(inst: &mut PluginInstanceConfig, old: &PluginInstanceConfig) {
+    let old_auto = old
+        .extra
+        .get("auto_rss_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if old_auto.is_empty() {
+        return;
+    }
+    let next_auto = inst
+        .extra
+        .get("auto_rss_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !next_auto.is_empty() {
+        return;
+    }
+    let old_pk = old
+        .extra
+        .get("passkey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let next_pk = inst
+        .extra
+        .get("passkey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if old.base_url.trim().eq_ignore_ascii_case(inst.base_url.trim()) && next_pk == old_pk {
+        inst.extra.insert(
+            "auto_rss_url".to_owned(),
+            serde_yaml_ng::Value::String(old_auto.to_owned()),
+        );
+    }
+}
+
 fn restore_yaml_entry(
     key: &str,
     next: &mut serde_yaml_ng::Value,
     old: &serde_yaml_ng::Value,
 ) {
-    if is_secret_key_for_masking(key, true)
-        && next.as_str().is_some_and(is_masked_sentinel)
-        && old.as_str().is_some_and(|s| !s.trim().is_empty())
-    {
-        *next = old.clone();
-        return;
+    if is_secret_key_for_masking(key, true) {
+        if next
+            .as_str()
+            .is_some_and(|s| s.trim() == CLEAR_SECRET_SENTINEL)
+        {
+            *next = serde_yaml_ng::Value::String(String::new());
+            return;
+        }
+        if next.as_str().is_some_and(is_masked_sentinel)
+            && old.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            *next = old.clone();
+            return;
+        }
     }
     match (next, old) {
         (serde_yaml_ng::Value::Mapping(nm), serde_yaml_ng::Value::Mapping(om)) => {
@@ -5893,6 +5975,131 @@ open_platform:
         assert_eq!(
             edited.extra["api_token"],
             serde_yaml_ng::Value::String("real-extra-tok".into())
+        );
+    }
+
+    #[test]
+    fn plugin_extra_merge_does_not_resurrect_deleted_non_secret_keys() {
+        let mut existing = HexgateConfig::default();
+        let mut old_pt = PluginInstanceConfig {
+            id: "pt-1".into(),
+            plugin_type: "pt".into(),
+            name: "MyPT".into(),
+            base_url: "https://pt.example.com".into(),
+            ..Default::default()
+        };
+        old_pt.extra.insert(
+            "passkey".into(),
+            serde_yaml_ng::Value::String("secret-passkey".into()),
+        );
+        old_pt.extra.insert(
+            "cookie".into(),
+            serde_yaml_ng::Value::String("c_secure_uid=123".into()),
+        );
+        old_pt.extra.insert(
+            "api_key".into(),
+            serde_yaml_ng::Value::String("secret-api-key".into()),
+        );
+        old_pt.extra.insert(
+            "auto_rss_url".into(),
+            serde_yaml_ng::Value::String("https://pt.example.com/torrentrss.php?passkey=x".into()),
+        );
+        for (k, v) in [
+            ("proxy_url", "http://127.0.0.1:7890"),
+            ("rss_url", "https://pt.example.com/custom.xml"),
+            ("subgroups", "LoliHouse"),
+            ("exclude_keywords", "CAM"),
+            ("local_save_path", "/downloads/pt"),
+            ("default_category", "anime"),
+        ] {
+            old_pt
+                .extra
+                .insert(k.into(), serde_yaml_ng::Value::String(v.into()));
+        }
+        old_pt.unknown_fields.insert(
+            "future_plugin_flag".into(),
+            serde_yaml_ng::Value::Bool(true),
+        );
+        existing.plugins.instances.push(old_pt);
+
+        // User deletes all non-secret extra fields, omits passkey/auto_rss_url,
+        // clears cookie via CLEAR_SECRET_SENTINEL, and echoes masked api_key.
+        let mut edited = HexgateConfig::default();
+        let mut next_pt = PluginInstanceConfig {
+            id: "pt-1".into(),
+            plugin_type: "pt".into(),
+            name: "MyPT".into(),
+            base_url: "https://pt.example.com".into(),
+            ..Default::default()
+        };
+        next_pt.extra.insert(
+            "cookie".into(),
+            serde_yaml_ng::Value::String(CLEAR_SECRET_SENTINEL.into()),
+        );
+        next_pt.extra.insert(
+            "api_key".into(),
+            serde_yaml_ng::Value::String(MASKED_SECRET_SENTINEL.into()),
+        );
+        edited.plugins.instances.push(next_pt);
+
+        edited.merge_secrets_from(&existing);
+        let merged = &edited.plugins.instances[0];
+
+        // Deleted optional non-secret keys MUST stay deleted!
+        for deleted_key in [
+            "proxy_url",
+            "rss_url",
+            "subgroups",
+            "exclude_keywords",
+            "local_save_path",
+            "default_category",
+        ] {
+            assert!(
+                !merged.extra.contains_key(deleted_key),
+                "deleted non-secret key {deleted_key} must not be resurrected"
+            );
+        }
+
+        // Omitted secret key (passkey), masked secret key (api_key), and unchanged PT auto_rss_url preserved
+        assert_eq!(
+            merged.extra.get("passkey"),
+            Some(&serde_yaml_ng::Value::String("secret-passkey".into()))
+        );
+        assert_eq!(
+            merged.extra.get("api_key"),
+            Some(&serde_yaml_ng::Value::String("secret-api-key".into()))
+        );
+        assert_eq!(
+            merged.extra.get("auto_rss_url"),
+            Some(&serde_yaml_ng::Value::String(
+                "https://pt.example.com/torrentrss.php?passkey=x".into()
+            ))
+        );
+        // Explicitly cleared secret via CLEAR_SECRET_SENTINEL becomes ""
+        assert_eq!(
+            merged.extra.get("cookie"),
+            Some(&serde_yaml_ng::Value::String(String::new()))
+        );
+        // Unknown flattened fields on PluginInstanceConfig are still preserved
+        assert_eq!(
+            merged.unknown_fields.get("future_plugin_flag"),
+            Some(&serde_yaml_ng::Value::Bool(true))
+        );
+
+        // Changing PT base_url must NOT resurrect old auto_rss_url
+        let mut changed_url = HexgateConfig::default();
+        changed_url.plugins.instances.push(PluginInstanceConfig {
+            id: "pt-1".into(),
+            plugin_type: "pt".into(),
+            name: "MyPT".into(),
+            base_url: "https://new-pt.example.com".into(),
+            ..Default::default()
+        });
+        changed_url.merge_secrets_from(&existing);
+        assert!(
+            !changed_url.plugins.instances[0]
+                .extra
+                .contains_key("auto_rss_url")
         );
     }
 }

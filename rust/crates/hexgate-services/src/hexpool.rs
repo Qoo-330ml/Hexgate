@@ -1209,9 +1209,9 @@ impl HexPoolPurityFilter {
             return Err("unsupported_extension");
         }
 
-        // Sample / trailer / preview / ncop / nced / extras filename patterns
+        // Sample / trailer / teaser / preview filename patterns (Go `filter.go:304-311` size-capped)
         let stem = &lower_name[..lower_name.len() - ext.len()];
-        if self.exclude_samples && has_sample_or_extra_pattern(stem) {
+        if self.exclude_samples && has_sample_or_extra_pattern(stem, size) {
             return Err("sample_or_extra");
         }
 
@@ -1358,44 +1358,56 @@ fn is_sample_or_extras_dir(lower_seg: &str) -> bool {
     )
 }
 
-fn has_sample_or_extra_pattern(lower_stem: &str) -> bool {
-    if lower_stem.contains("behind the scenes")
-        || lower_stem.contains("deleted scenes")
-        || lower_stem.contains("making of")
-    {
-        return true;
-    }
-    for tok in tokenize_media_words(lower_stem) {
-        let alpha = tok.trim_end_matches(|c: char| c.is_ascii_digit());
-        if matches!(
-            alpha,
-            "sample"
-                | "samples"
-                | "trailer"
-                | "trailers"
-                | "teaser"
-                | "teasers"
-                | "preview"
-                | "previews"
-                | "ncop"
-                | "nced"
-                | "creditless"
-                | "extras"
-                | "extra"
-                | "featurette"
-                | "featurettes"
-                | "bonus"
-                | "behindthescenes"
-                | "deletedscenes"
-        ) {
-            return true;
-        }
-        // Reject explicit numbered PV/CM/Menu tokens such as pv1, pv02, cm1, menu01
-        if (matches!(alpha, "pv" | "cm" | "menu") && (tok == alpha || tok.len() > alpha.len()))
-            && !tok.is_empty()
+const SAMPLE_MAX_SIZE_BYTES: i64 = 300 * 1024 * 1024; // 300 MiB for inline sample/trailer token check
+const SAMPLE_SUFFIX_MAX_SIZE: i64 = 2048 * 1024 * 1024; // 2 GiB safety cap for trailing -sample/-trailer
+
+fn matches_sample_suffix_token(lower_stem: &str) -> bool {
+    let trimmed_digits = lower_stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    for kw in ["sample", "trailer", "teaser", "preview"] {
+        if let Some(prefix) = trimmed_digits.strip_suffix(kw)
+            && let Some(last_ch) = prefix.chars().next_back()
+            && (last_ch.is_ascii_whitespace() || matches!(last_ch, '.' | '_' | '-'))
         {
             return true;
         }
+    }
+    false
+}
+
+fn matches_sample_word_token(lower_stem: &str) -> bool {
+    for kw in ["sample", "trailer", "teaser", "preview"] {
+        for (start, _) in lower_stem.match_indices(kw) {
+            let end = start + kw.len();
+            let before_ok = start == 0
+                || lower_stem[..start].chars().next_back().is_some_and(|c| {
+                    c.is_ascii_whitespace() || matches!(c, '.' | '_' | '-' | '[' | '(')
+                });
+            let after_ok = end == lower_stem.len()
+                || lower_stem[end..].chars().next().is_some_and(|c| {
+                    c.is_ascii_whitespace() || matches!(c, '.' | '_' | '-' | ']' | ')')
+                });
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Match Go `internal/hexpool/filter.go:304-311` (`IsSampleOrClutterFile` filename checks):
+/// restrict filename clutter matching to `sample|trailer|teaser|preview` under Go's size caps
+/// (`SAMPLE_SUFFIX_MAX_SIZE` / `SAMPLE_MAX_SIZE_BYTES`), keeping `menu`/`extra`/`extras`/
+/// `bonus`/`pv`/`cm` strictly directory-only via `is_sample_or_extras_dir`.
+fn has_sample_or_extra_pattern(lower_stem: &str, file_size: i64) -> bool {
+    if matches_sample_suffix_token(lower_stem)
+        && (file_size <= 0 || file_size < SAMPLE_SUFFIX_MAX_SIZE)
+    {
+        return true;
+    }
+    if matches_sample_word_token(lower_stem)
+        && (file_size <= 0 || file_size < SAMPLE_MAX_SIZE_BYTES)
+    {
+        return true;
     }
     false
 }
@@ -2202,8 +2214,7 @@ impl HexPoolService {
         let started = Instant::now();
 
         if let Some(cfg) = self.config()
-            && cfg.enabled
-            && !cfg.assist_enabled
+            && (!cfg.enabled || !cfg.assist_enabled)
         {
             return Err(HexError::Auth("hexpool assist is disabled on this node".into()));
         }
@@ -3797,6 +3808,72 @@ mod tests {
         assert_eq!(
             filter_100.is_pure_media_file("Dune.2024.1080p.mkv", "/Movies/Dune.2024.1080p.mkv", small_valid),
             Err("below_min_size")
+        );
+    }
+
+    #[tokio::test]
+    async fn d5_p1_3_disabled_hexpool_rejects_challenge_with_assist_disabled() {
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let pool = Pool115::new(hexgate_core::budget::AccountBudgetRegistry::new());
+        let svc = HexPoolService::new(db.store(), pool).with_config(HexPoolConfig {
+            enabled: false,
+            assist_enabled: true,
+            ..Default::default()
+        });
+        let req = ChallengeRequest {
+            request_id: "req-disabled".into(),
+            sha1: "A".repeat(40),
+            sign_check: "0-1023".into(),
+            ..Default::default()
+        };
+        let err = svc.answer_challenge(&req).await.unwrap_err();
+        assert!(matches!(err, HexError::Auth(_)));
+        let proto = svc.handle_challenge_protocol(&req).await;
+        assert!(!proto.ok);
+        assert_eq!(proto.error_code, ERR_CODE_ASSIST_DISABLED);
+    }
+
+    #[test]
+    fn d5_p2_5_feature_films_with_menu_or_extra_in_title_are_accepted() {
+        let filter = HexPoolPurityFilter::default();
+        let ten_gb = 10 * 1024 * 1024 * 1024_i64;
+        let eight_gb = 8 * 1024 * 1024 * 1024_i64;
+        let fifty_mb = 50 * 1024 * 1024_i64;
+
+        // Feature films whose titles contain "Menu" or "Extra" MUST be accepted
+        assert!(filter
+            .is_pure_media_file(
+                "The.Menu.2022.2160p.WEB-DL.mkv",
+                "/Movies/The.Menu.2022.2160p.WEB-DL.mkv",
+                ten_gb,
+            )
+            .is_ok());
+        assert!(filter
+            .is_pure_media_file(
+                "Extra.Ordinary.2019.mkv",
+                "/Movies/Extra Ordinary (2019)/Extra.Ordinary.2019.mkv",
+                eight_gb,
+            )
+            .is_ok());
+
+        // Directory-level extras/menu clutter MUST still be rejected
+        assert_eq!(
+            filter.is_pure_media_file(
+                "Behind.the.Scenes.mkv",
+                "/Movies/The Menu (2022)/Extras/Behind.the.Scenes.mkv",
+                eight_gb,
+            ),
+            Err("extras_or_sample_dir")
+        );
+
+        // Actual small sample file MUST still be rejected
+        assert_eq!(
+            filter.is_pure_media_file(
+                "Movie.Sample.mkv",
+                "/Movies/Movie.Sample.mkv",
+                fifty_mb,
+            ),
+            Err("sample_or_extra")
         );
     }
 }

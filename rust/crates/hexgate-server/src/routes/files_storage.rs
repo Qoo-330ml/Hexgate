@@ -1383,7 +1383,14 @@ fn resolve_managed_cloud_storage(
     if clean.is_empty() || clean.eq_ignore_ascii_case("cloud") {
         return "115".to_owned();
     }
-    if state.drivers.get(clean).is_some() || state.pool115.driver_by_name(clean).is_some() {
+    if state.drivers.get(clean).is_some() {
+        return clean.to_owned();
+    }
+    if let Some(drv115) = state.pool115.driver_by_name(clean) {
+        let acct = drv115.account_name().trim();
+        if !acct.is_empty() {
+            return acct.to_owned();
+        }
         return clean.to_owned();
     }
 
@@ -1689,13 +1696,17 @@ async fn files_clear_cache(
         "115".to_owned()
     };
     let storage = resolve_managed_cloud_storage(&state, "cloud", &raw_storage, "");
+    let canonical_storage = state
+        .services
+        .filemanager
+        .resolve_canonical_driver_key(&storage);
 
     match state.services.filemanager.clear_remote_cache(&storage).await {
         Ok(cleared) => api_ok(json!({
             "ok": true,
-            "storage": storage,
+            "storage": canonical_storage,
             "cleared": cleared,
-            "message": format!("已清除存储「{storage}」的目录缓存"),
+            "message": format!("已清除存储「{canonical_storage}」的目录缓存"),
         })),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -3650,6 +3661,9 @@ async fn files_organize(
         .await
     {
         Ok(rep) => {
+            if !dry_run && rep.succeeded > 0 {
+                let _ = state.services.filemanager.clear_remote_cache(&storage).await;
+            }
             let should_auto_strm = req
                 .auto_generate_strm
                 .unwrap_or_else(|| task_opt.as_ref().is_some_and(|t| t.auto_generate_strm));
@@ -5486,6 +5500,23 @@ async fn cleanup_purged_deletion_artifacts(
         }
     }
 
+    let canonical_driver = state
+        .services
+        .filemanager
+        .resolve_canonical_driver_key(&item.driver_name);
+    let mut cache_driver_keys: Vec<String> = Vec::with_capacity(2);
+    if !canonical_driver.trim().is_empty() {
+        cache_driver_keys.push(canonical_driver.clone());
+    }
+    let raw_driver = item.driver_name.trim();
+    if !raw_driver.is_empty()
+        && !cache_driver_keys
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(raw_driver))
+    {
+        cache_driver_keys.push(raw_driver.to_owned());
+    }
+
     let remote_trimmed = item.remote_path.trim();
     if !remote_trimmed.is_empty() {
         let norm_remote = normalize_cloud_path(remote_trimmed);
@@ -5498,6 +5529,10 @@ async fn cleanup_purged_deletion_artifacts(
                     .storage_name
                     .trim()
                     .eq_ignore_ascii_case(item.driver_name.trim())
+                && !strm_task
+                    .storage_name
+                    .trim()
+                    .eq_ignore_ascii_case(&canonical_driver)
             {
                 continue;
             }
@@ -5525,13 +5560,12 @@ async fn cleanup_purged_deletion_artifacts(
             {
                 pick_codes.insert(pc);
             }
-            if let Ok(Some(rf)) = state
-                .store
-                .get_remote_file_by_path(&item.driver_name, p)
-                .await
-                && !rf.pick_code.trim().is_empty()
-            {
-                pick_codes.insert(rf.pick_code);
+            for drv_key in &cache_driver_keys {
+                if let Ok(Some(rf)) = state.store.get_remote_file_by_path(drv_key, p).await
+                    && !rf.pick_code.trim().is_empty()
+                {
+                    pick_codes.insert(rf.pick_code);
+                }
             }
         }
 
@@ -5543,24 +5577,28 @@ async fn cleanup_purged_deletion_artifacts(
             let _ = state.store.delete_path_pickcode_by_pick_code(&pc).await;
         }
 
-        let _ = state
-            .store
-            .delete_remote_file_by_path(&item.driver_name, &norm_remote)
-            .await;
-        if no_leading != norm_remote {
+        for drv_key in &cache_driver_keys {
             let _ = state
                 .store
-                .delete_remote_file_by_path(&item.driver_name, no_leading)
+                .delete_remote_file_by_path(drv_key, &norm_remote)
                 .await;
+            if no_leading != norm_remote {
+                let _ = state
+                    .store
+                    .delete_remote_file_by_path(drv_key, no_leading)
+                    .await;
+            }
         }
         let _ = state.store.delete_file_by_path(&norm_remote).await;
     }
 
     if !item.remote_file_id.trim().is_empty() {
-        let _ = state
-            .store
-            .delete_remote_file_by_remote_id(&item.driver_name, &item.remote_file_id)
-            .await;
+        for drv_key in &cache_driver_keys {
+            let _ = state
+                .store
+                .delete_remote_file_by_remote_id(drv_key, &item.remote_file_id)
+                .await;
+        }
     }
 
     let allowed_roots = collect_allowed_local_deletion_roots(state, cfg);
@@ -5662,6 +5700,7 @@ async fn purge_due_deletions(
     let mut failed = 0usize;
     let mut removed_strm_paths = Vec::new();
     let mut any_remote_deleted = false;
+    let mut invalidated_drivers: HashSet<String> = HashSet::new();
     let mut seen_ids: HashSet<i64> = HashSet::new();
 
     loop {
@@ -5741,6 +5780,7 @@ async fn purge_due_deletions(
                 match driver.delete_files(&ids).await {
                     Ok(()) => {
                         any_remote_deleted = true;
+                        invalidated_drivers.insert(driver_name.clone());
                         for item in chunk {
                             let removed =
                                 cleanup_purged_deletion_artifacts(&state, &cfg, item).await;
@@ -5770,6 +5810,7 @@ async fn purge_due_deletions(
                             match driver.delete_files(std::slice::from_ref(&fid)).await {
                                 Ok(()) => {
                                     any_remote_deleted = true;
+                                    invalidated_drivers.insert(driver_name.clone());
                                     let removed =
                                         cleanup_purged_deletion_artifacts(&state, &cfg, item)
                                             .await;
@@ -5802,6 +5843,13 @@ async fn purge_due_deletions(
 
     if any_remote_deleted {
         state.pool115.clear_direct_cache();
+        for drv_name in invalidated_drivers {
+            let _ = state
+                .services
+                .filemanager
+                .clear_remote_cache(&drv_name)
+                .await;
+        }
     }
     if purged > 0 {
         notify_media_servers_best_effort(&state, &cfg, &[], &removed_strm_paths).await;
@@ -5856,6 +5904,11 @@ async fn purge_single_deletion(
                 removed = cleanup_purged_deletion_artifacts(&state, &cfg, item).await;
                 if !item.remote_file_id.trim().is_empty() {
                     state.pool115.clear_direct_cache();
+                    let _ = state
+                        .services
+                        .filemanager
+                        .clear_remote_cache(&item.driver_name)
+                        .await;
                 }
             }
             notify_media_servers_best_effort(&state, &cfg, &[], &removed).await;
@@ -7697,5 +7750,159 @@ mod tests {
         assert_eq!(body["ok"], true);
         assert_eq!(body["user_id"], "556677");
         assert_eq!(body["user_name"], "OpenProxyUser");
+    }
+
+    #[tokio::test]
+    async fn canonical_cache_key_shared_across_aliases_and_numeric_cid_skips_sqlite_l2() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let drv = Arc::new(StatefulTreeDriver::new(VfsKind::P115, "main115"));
+        drv.dirs.lock().unwrap().insert(
+            "root".into(),
+            vec![VfsFile {
+                id: "f_1".into(),
+                parent_id: "root".into(),
+                name: "Dune.mkv".into(),
+                path: "/Dune.mkv".into(),
+                size: 1024,
+                is_dir: false,
+                ..Default::default()
+            }],
+        );
+        drv.dirs.lock().unwrap().insert(
+            "987654".into(),
+            vec![VfsFile {
+                id: "f_cid_1".into(),
+                parent_id: "987654".into(),
+                name: "InsideCid.mkv".into(),
+                path: String::new(),
+                size: 512,
+                is_dir: false,
+                ..Default::default()
+            }],
+        );
+        state.drivers.register("115", drv.clone());
+        state.drivers.register("main115", drv.clone());
+
+        // 1. List via alias `/api/files/115/list?path=/` populates canonical key "main115"
+        let (st1, res1) = get_json(&app, "/api/files/115/list?path=/", &tok).await;
+        assert_eq!(st1, StatusCode::OK, "res1={res1}");
+        assert_eq!(res1["cached"], false);
+        assert_eq!(drv.list_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. List via `storage:main115` hits the SAME canonical cache entry without extra driver call
+        let (st2, res2) = get_json(
+            &app,
+            "/api/files/cloud/list?driver_name=storage:main115&path=/",
+            &tok,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "res2={res2}");
+        assert_eq!(res2["cached"], true);
+        assert_eq!(res2["cache_source"], "memory");
+        assert_eq!(drv.list_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3. Mutation via alias `"115"` invalidates canonical key `"main115"`
+        let (st_mk, res_mk) = post_json(
+            &app,
+            "/api/files/cloud/mkdir",
+            Some(&tok),
+            json!({ "driver_name": "115", "path": "/", "name": "CreatedViaAlias" }),
+        )
+        .await;
+        assert_eq!(st_mk, StatusCode::OK, "res_mk={res_mk}");
+
+        // 4. Subsequent list via `storage:main115` must be live and observe the new directory
+        let (st3, res3) = get_json(
+            &app,
+            "/api/files/cloud/list?driver_name=storage:main115&path=/",
+            &tok,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "res3={res3}");
+        assert_eq!(res3["cached"], false);
+        assert_eq!(res3["files"].as_array().unwrap().len(), 2);
+        assert_eq!(drv.list_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 5. Bare numeric `cid` listing via `/api/files/115/list?path=987654` must NOT pollute SQLite L2
+        let (st_cid, res_cid) = get_json(&app, "/api/files/115/list?path=987654", &tok).await;
+        assert_eq!(st_cid, StatusCode::OK, "res_cid={res_cid}");
+        assert_eq!(res_cid["files"].as_array().unwrap().len(), 1);
+        assert!(
+            state
+                .store
+                .get_remote_dir_cache("main115", "987654")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .store
+                .get_remote_file_dir_cache("main115", "987654")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_purged_deletion_artifacts_purges_canonical_driver_cache_rows() {
+        let (_dir, state, _app, _tok) = test_app_and_token().await;
+        let drv = Arc::new(StatefulTreeDriver::new(VfsKind::P115, "main115"));
+        state.drivers.register("115", drv.clone());
+        state.drivers.register("main115", drv);
+
+        state
+            .store
+            .upsert_remote_file(&RemoteFileCacheRow {
+                driver_name: "main115".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/OldCopy.mkv".into(),
+                file_id: "fid_old_1".into(),
+                parent_id: "dir_movies".into(),
+                name: "OldCopy.mkv".into(),
+                is_dir: false,
+                size: 4096,
+                pick_code: "pc_old_1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            state
+                .store
+                .get_remote_file_by_path("main115", "/Movies/OldCopy.mkv")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let cfg = state.config_snapshot();
+        let item = PendingDeletionRow {
+            id: 42,
+            source: "wash".into(),
+            driver_name: "115".into(),
+            remote_file_id: "fid_old_1".into(),
+            remote_path: "/Movies/OldCopy.mkv".into(),
+            local_path: String::new(),
+            size_bytes: 4096,
+            reason: "upgrade".into(),
+            status: "pending".into(),
+            purge_after: String::new(),
+            error_message: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let _ = cleanup_purged_deletion_artifacts(&state, &cfg, &item).await;
+        assert!(
+            state
+                .store
+                .get_remote_file_by_path("main115", "/Movies/OldCopy.mkv")
+                .await
+                .unwrap()
+                .is_none(),
+            "cache row stored under canonical driver key must be deleted even when PendingDeletionRow used alias '115'"
+        );
     }
 }

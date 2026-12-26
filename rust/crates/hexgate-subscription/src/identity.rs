@@ -145,12 +145,21 @@ impl From<&CandidateInput> for CandidateIdentityInput {
         Self {
             fingerprint: c.fingerprint.clone(),
             source_kind: c.source_kind.clone(),
+            provider: c.provider.clone(),
+            category: c.category.clone(),
             title: c.title.clone(),
-            download_url: c.download_url.clone(),
+            subtitle: c.subtitle.clone(),
+            imdb_id: c.imdb_id.clone(),
+            douban_id: c.douban_id.clone(),
+            tmdb_id: c.tmdb_id,
             size_bytes: c.size_bytes,
             seeders: c.seeders,
             hit_and_run: c.hit_and_run,
             download_factor: c.download_factor,
+            published_at: hexgate_db::parse_compat_timestamp(&c.published_at),
+            files_hint: c.files_hint.clone(),
+            download_url: c.download_url.clone(),
+            ed2k: c.ed2k.clone(),
             ..Default::default()
         }
     }
@@ -544,7 +553,7 @@ static TRAD_TO_SIMP: LazyLock<HashMap<char, char>> = LazyLock::new(|| {
         ('髮', '发'), ('鬧', '闹'), ('鬥', '斗'), ('鬱', '郁'), ('魯', '鲁'), ('鮮', '鲜'),
         ('鯨', '鲸'), ('鳳', '凤'), ('鳴', '鸣'), ('鴨', '鸭'), ('鴻', '鸿'), ('鵝', '鹅'),
         ('鶴', '鹤'), ('鷹', '鹰'), ('鹽', '盐'), ('麥', '麦'), ('麵', '面'), ('麼', '么'),
-        ('黨', '党'), ('齋', '斋'), ('齡', '龄'), ('転', '转'), ('職', '职'),
+        ('黨', '党'), ('齋', '斋'), ('齡', '龄'), ('転', '转'), ('術', '术'), ('職', '职'),
     ];
     pairs.iter().copied().collect()
 });

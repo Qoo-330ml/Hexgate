@@ -30,7 +30,8 @@ pub use scheduler::spawn_background_scheduler;
 pub use state::AppState;
 
 use crate::emby_proxy::{
-    additional_server_stable_id, AdditionalServerBinding, EmbyProxyTarget, EmbyProxyTargetOverride,
+    additional_server_stable_id, AdditionalServerBinding, EmbyListenerShutdown, EmbyProxyTarget,
+    EmbyProxyTargetOverride,
 };
 
 pub const ADDITIONAL_EMBY_PORT_START: u16 = 2077;
@@ -40,6 +41,17 @@ pub const ADDITIONAL_EMBY_PORT_END: u16 = 2082;
 /// (P1-02: immune to `additional_servers` array index shifts and never falls back to primary Emby).
 pub fn build_playback_router_for_target(state: AppState, target: EmbyProxyTarget) -> Router {
     build_playback_router(state).layer(axum::Extension(EmbyProxyTargetOverride(target)))
+}
+
+/// Build an isolated Playback + Emby Reverse Proxy router bound to a stable `EmbyProxyTarget`
+/// and a per-listener shutdown watch channel so live WebSocket bridges close immediately on hot-reload.
+pub fn build_playback_router_for_target_with_shutdown(
+    state: AppState,
+    target: EmbyProxyTarget,
+    local_shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Router {
+    build_playback_router_for_target(state, target)
+        .layer(axum::Extension(EmbyListenerShutdown(local_shutdown_rx)))
 }
 
 /// Resolved additional Emby server listener binding target with stable identifier.
@@ -189,9 +201,10 @@ impl AdditionalEmbyListenerManager {
                     let (local_shutdown_tx, local_shutdown_rx) =
                         tokio::sync::watch::channel(false);
                     let global_shutdown_rx = self.state.shutdown_rx();
-                    let extra_app = build_playback_router_for_target(
+                    let extra_app = build_playback_router_for_target_with_shutdown(
                         self.state.clone(),
                         EmbyProxyTarget::AdditionalSlot(slot.clone()),
+                        local_shutdown_rx.clone(),
                     );
                     let task = tokio::spawn(async move {
                         let _ = axum::serve(
@@ -3622,5 +3635,93 @@ mod tests {
 
         mgr.shutdown_all().await;
         assert!(mgr.active_ports().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn d1_p2_2_additional_emby_listener_hot_reload_closes_live_websocket_bridge() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+        // Upstream WS server that echoes messages and stays open until client/proxy closes it
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = up_listener.accept().await
+                && let Ok(ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let (mut tx, mut rx) = ws.split();
+                while let Some(Ok(msg)) = rx.next().await {
+                    match msg {
+                        TungMsg::Text(t) => {
+                            let _ = tx.send(TungMsg::Text(format!("echo:{t}").into())).await;
+                        }
+                        TungMsg::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let extra_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let mgr = AdditionalEmbyListenerManager::new(state.clone(), HashSet::new(), "127.0.0.1");
+
+        let cfg_on = vec![EmbyAdditionalServerConfig {
+            name: "ws-srv".into(),
+            enabled: true,
+            url: format!("http://{up_addr}"),
+            api_key: "k-ws".into(),
+            port: extra_port,
+            ..Default::default()
+        }];
+        state.config.write().emby.additional_servers = cfg_on.clone();
+        mgr.reconcile(&cfg_on).await;
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{extra_port}/embywebsocket"
+        ))
+        .await
+        .expect("connect to additional Emby WS listener");
+
+        ws.send(TungMsg::Text("hi".into())).await.unwrap();
+        match ws.next().await.unwrap().unwrap() {
+            TungMsg::Text(t) => assert_eq!(t.as_str(), "echo:hi"),
+            other => panic!("expected echo text, got {other:?}"),
+        }
+
+        // Disable additional server via hot-reload while WebSocket is still live!
+        let cfg_off = vec![EmbyAdditionalServerConfig {
+            name: "ws-srv".into(),
+            enabled: false,
+            url: format!("http://{up_addr}"),
+            api_key: "k-ws".into(),
+            port: extra_port,
+            ..Default::default()
+        }];
+        state.config.write().emby.additional_servers = cfg_off.clone();
+        let t0 = std::time::Instant::now();
+        mgr.reconcile(&cfg_off).await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(1200),
+            "reconcile must close live WS bridge gracefully without hitting 2s abort timeout, took {:?}",
+            t0.elapsed()
+        );
+
+        // Client WS must observe prompt close (Close frame or EOF) instead of staying open
+        let next_ev = tokio::time::timeout(Duration::from_secs(1), ws.next())
+            .await
+            .expect("live WS must terminate promptly when additional listener shuts down");
+        assert!(
+            matches!(next_ev, None | Some(Ok(TungMsg::Close(_))) | Some(Err(_))),
+            "expected WS Close/EOF after listener hot-reload shutdown, got {next_ev:?}"
+        );
     }
 }

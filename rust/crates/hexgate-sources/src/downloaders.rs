@@ -2459,6 +2459,9 @@ impl DownloaderClient for TransmissionClient {
         include_peers: bool,
     ) -> Result<Option<DownloaderTask>> {
         let h = hash.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return Ok(None);
+        }
         let list = self
             .fetch_torrents(
                 Some(std::slice::from_ref(&h)),
@@ -2472,12 +2475,18 @@ impl DownloaderClient for TransmissionClient {
 
     async fn recheck(&self, hashes: &[String]) -> Result<()> {
         let ids = normalize_hashes(hashes);
+        if ids.is_empty() {
+            return Err(HexError::InvalidInput("torrent hash(es) required".into()));
+        }
         self.rpc("torrent-verify", json!({ "ids": ids })).await?;
         Ok(())
     }
 
     async fn reannounce(&self, hashes: &[String]) -> Result<()> {
         let ids = normalize_hashes(hashes);
+        if ids.is_empty() {
+            return Err(HexError::InvalidInput("torrent hash(es) required".into()));
+        }
         self.rpc("torrent-reannounce", json!({ "ids": ids }))
             .await?;
         Ok(())
@@ -2485,6 +2494,9 @@ impl DownloaderClient for TransmissionClient {
 
     async fn move_location(&self, hashes: &[String], save_path: &str) -> Result<()> {
         let ids = normalize_hashes(hashes);
+        if ids.is_empty() {
+            return Err(HexError::InvalidInput("torrent hash(es) required".into()));
+        }
         self.rpc(
             "torrent-set-location",
             json!({ "ids": ids, "location": save_path.trim(), "move": true }),
@@ -2581,6 +2593,9 @@ impl DownloaderClient for TransmissionClient {
         limits: &DownloaderTaskLimits,
     ) -> Result<()> {
         let ids = normalize_hashes(hashes);
+        if ids.is_empty() {
+            return Err(HexError::InvalidInput("torrent hash(es) required".into()));
+        }
         let mut args = serde_json::Map::new();
         args.insert("ids".into(), json!(ids));
         if let Some(dl) = limits.download_bps {
@@ -2611,6 +2626,9 @@ impl DownloaderClient for TransmissionClient {
         opts: &DownloaderTaskOptions,
     ) -> Result<()> {
         let ids = normalize_hashes(hashes);
+        if ids.is_empty() {
+            return Err(HexError::InvalidInput("torrent hash(es) required".into()));
+        }
         let mut applied = false;
         if let Some(fs) = opts.force_start {
             let method = if fs {
@@ -2643,6 +2661,9 @@ impl DownloaderClient for TransmissionClient {
         action: DownloaderQueueAction,
     ) -> Result<()> {
         let ids = normalize_hashes(hashes);
+        if ids.is_empty() {
+            return Err(HexError::InvalidInput("torrent hash(es) required".into()));
+        }
         let method = match action {
             DownloaderQueueAction::Top => "queue-move-top",
             DownloaderQueueAction::Up => "queue-move-up",
@@ -2659,6 +2680,9 @@ impl DownloaderClient for TransmissionClient {
         limits: &DownloaderShareLimits,
     ) -> Result<()> {
         let ids = normalize_hashes(hashes);
+        if ids.is_empty() {
+            return Err(HexError::InvalidInput("torrent hash(es) required".into()));
+        }
         let mut args = serde_json::Map::new();
         args.insert("ids".into(), json!(ids));
         if let Some(r) = limits.ratio_limit {
@@ -4164,5 +4188,36 @@ mod tests {
         let (rp, lp) = derive_prefix_pair("/downloads/movies/2025", "/mnt/nas/movies/2025", "/downloads");
         assert_eq!(rp, "/downloads");
         assert_eq!(lp, "/mnt/nas");
+    }
+
+    #[tokio::test]
+    async fn transmission_rejects_empty_hashes_before_rpc() {
+        // Point at an unreachable port so any unintended RPC call would fail with Network instead of InvalidInput/Ok(None).
+        let tr = TransmissionClient::new("tr-empty-guard", "http://127.0.0.1:1", "", "");
+        let empty: Vec<String> = vec!["   ".into(), "".into()];
+
+        assert!(tr.get_task_detail("   ", false, false, false).await.unwrap().is_none());
+        assert!(matches!(tr.recheck(&empty).await, Err(HexError::InvalidInput(_))));
+        assert!(matches!(tr.reannounce(&empty).await, Err(HexError::InvalidInput(_))));
+        assert!(matches!(
+            tr.move_location(&empty, "/downloads").await,
+            Err(HexError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            tr.set_task_limits(&empty, &DownloaderTaskLimits::default()).await,
+            Err(HexError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            tr.set_task_options(&empty, &DownloaderTaskOptions { force_start: Some(true), ..Default::default() }).await,
+            Err(HexError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            tr.queue_action(&empty, DownloaderQueueAction::Top).await,
+            Err(HexError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            tr.set_share_limits(&empty, &DownloaderShareLimits::default()).await,
+            Err(HexError::InvalidInput(_))
+        ));
     }
 }

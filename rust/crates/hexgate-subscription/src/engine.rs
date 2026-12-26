@@ -13,7 +13,7 @@ use hexgate_db::{
 };
 use hexgate_organizer::{TmdbMatch, TmdbSubscriptionDetails};
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::identity::{
     match_candidate_to_pending_units, match_prepared_identity, parse_candidate,
@@ -33,8 +33,8 @@ use crate::scorer::{score_candidate, CandidateInput, QualityPreference, ScoredCa
 use crate::shares::has_active_part_followup_window;
 use crate::smart::{
     estimate_import_lead_time, evaluate_smart_wait_decision, is_smart_upgrade, load_smart_memory,
-    season_locked_series_key, series_key, smart_eligible, watchable, ReleaseFact, SmartPolicy,
-    SmartWaitAction, WantedSelectionState,
+    quality_vector, season_locked_series_key, series_key, smart_eligible, watchable, ReleaseFact,
+    SmartPolicy, SmartWaitAction, WantedSelectionState,
 };
 use crate::upgrade::{build_wash_target_info, evaluate_upgrade, WashTargetInfo};
 
@@ -58,6 +58,8 @@ pub struct SubscriptionDispatchReport {
     pub claimed_episodes: Vec<(i64, i64)>,
     pub skipped_already_claimed: usize,
     pub best_candidates: Vec<ScoredCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Optional per-season episode tracking window `[start, end]` (`end = None` means open-ended).
@@ -541,6 +543,8 @@ pub struct CandidateEvalReport {
     pub upgrade_wash_count: usize,
     pub waiting_count: usize,
     pub awaiting_subtitles_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Expands `E = (selected_seasons ∩ EpisodeCap[s] ∪ EpisodeFloor[s])` for TV, or `(0, 0)` for movies.
@@ -1574,20 +1578,43 @@ impl SubscriptionEngine {
         ident.identity_twins = media_meta.identity_twins;
         let prepared = prepare_media_identity(ident);
 
-        let bound_rule_set = if sub.selection_mode.trim().eq_ignore_ascii_case("rule") {
-            if let Some(rs_id) = sub.rule_set_id {
-                load_rule_set_by_id(&self.store, rs_id).await?
-            } else {
-                None
+        let is_rule_mode = sub.selection_mode.trim().eq_ignore_ascii_case("rule");
+        let bound_rule_set = if is_rule_mode {
+            let Some(rs_id) = sub.rule_set_id.filter(|&id| id > 0) else {
+                let msg = "订阅已设为规则模式但未绑定规则组，已中止派发以防绕过规则护栏".to_owned();
+                warn!(subscription_id, "plan_dispatch fail-closed: {msg}");
+                report.warnings.push(msg);
+                return Ok(report);
+            };
+            match load_rule_set_by_id(&self.store, rs_id).await? {
+                Some(rs) => Some(rs),
+                None => {
+                    let msg = format!(
+                        "加载绑定规则组 #{rs_id} 失败或已被删除，已中止派发以防降级为无规则派发"
+                    );
+                    warn!(subscription_id, rule_set_id = rs_id, "plan_dispatch fail-closed: {msg}");
+                    report.warnings.push(msg);
+                    return Ok(report);
+                }
             }
         } else {
             None
         };
 
-        let pending_wanted: Vec<SubscriptionWantedItemRow> = self
-            .store
-            .list_wanted_items(subscription_id)
-            .await?
+        let all_wanted = self.store.list_wanted_items(subscription_id).await?;
+        let mut locked_keys: Vec<(i64, i64, String)> = Vec::new();
+        for w in &all_wanted {
+            if let Ok(Some(st)) = load_wanted_selection_state(&self.store, w.id).await
+                && !st.locked_series_key.trim().is_empty()
+            {
+                locked_keys.push((
+                    w.season_number,
+                    w.episode_number,
+                    st.locked_series_key,
+                ));
+            }
+        }
+        let pending_wanted: Vec<SubscriptionWantedItemRow> = all_wanted
             .into_iter()
             .filter(|i| i.in_scope && (i.status == "wanted" || i.status == "waiting"))
             .collect();
@@ -1606,6 +1633,7 @@ impl SubscriptionEngine {
             scored: ScoredCandidate,
             matched_coords: HashSet<(i64, i64)>,
             tier_rank: usize,
+            rank_score: f64,
         }
 
         let mut validated = Vec::new();
@@ -1634,12 +1662,15 @@ impl SubscriptionEngine {
                 continue;
             }
 
-            if let Some(ref rs) = bound_rule_set {
+            let rule_verdict_score = if let Some(ref rs) = bound_rule_set {
                 let verdict = evaluate_rule_set_for_media(&media.kind, &cand_in, &parsed, &rs.spec);
                 if !verdict.accepted {
                     continue;
                 }
-            }
+                Some(verdict.score)
+            } else {
+                None
+            };
 
             let matched_units = match_candidate_to_pending_units(
                 now,
@@ -1660,17 +1691,31 @@ impl SubscriptionEngine {
                 .map(|w| (w.season_number, w.episode_number))
                 .collect();
             let scored = score_candidate(c, pref);
+            let mut rank_score = rule_verdict_score.unwrap_or_else(|| f64::from(scored.score));
+            if media.kind.eq_ignore_ascii_case("tv") {
+                let cand_sk = series_key(&parsed);
+                if !cand_sk.is_empty()
+                    && matched_units.iter().any(|u| {
+                        let locked = season_locked_series_key(u.season_number, &locked_keys);
+                        !locked.is_empty() && locked == cand_sk
+                    })
+                {
+                    rank_score += 12.0;
+                }
+            }
             validated.push(ValidatedCandidate {
                 scored,
                 matched_coords: coords,
                 tier_rank,
+                rank_score,
             });
         }
 
-        // Delivery-order (Cloud-First) ranking, then descending quality score.
+        // Delivery-order (Cloud-First) ranking, then descending rule/stickiness score, then scorer tie-break.
         validated.sort_by(|a, b| {
             a.tier_rank
                 .cmp(&b.tier_rank)
+                .then_with(|| b.rank_score.total_cmp(&a.rank_score))
                 .then_with(|| b.scored.score.cmp(&a.scored.score))
         });
 
@@ -1754,11 +1799,32 @@ impl SubscriptionEngine {
         }
         let prepared = prepare_media_identity(ident);
 
-        let bound_rule_set = if sub.selection_mode.trim().eq_ignore_ascii_case("rule") {
-            if let Some(rs_id) = sub.rule_set_id {
-                load_rule_set_by_id(&self.store, rs_id).await?
-            } else {
-                None
+        let is_rule_mode = sub.selection_mode.trim().eq_ignore_ascii_case("rule");
+        let bound_rule_set = if is_rule_mode {
+            let Some(rs_id) = sub.rule_set_id.filter(|&id| id > 0) else {
+                let msg = "订阅已设为规则模式但未绑定规则组，已中止评估与派发以防绕过规则护栏".to_owned();
+                warn!(subscription_id, "evaluate_candidates fail-closed: {msg}");
+                return Ok(CandidateEvalReport {
+                    subscription_id,
+                    selection_mode: sub.selection_mode,
+                    warnings: vec![msg],
+                    ..Default::default()
+                });
+            };
+            match load_rule_set_by_id(&self.store, rs_id).await? {
+                Some(rs) => Some(rs),
+                None => {
+                    let msg = format!(
+                        "加载绑定规则组 #{rs_id} 失败或已被删除，已中止评估与派发以防降级为智能模式"
+                    );
+                    warn!(subscription_id, rule_set_id = rs_id, "evaluate_candidates fail-closed: {msg}");
+                    return Ok(CandidateEvalReport {
+                        subscription_id,
+                        selection_mode: sub.selection_mode,
+                        warnings: vec![msg],
+                        ..Default::default()
+                    });
+                }
             }
         } else {
             None
@@ -1868,6 +1934,7 @@ impl SubscriptionEngine {
             scored: ScoredCandidate,
             matched_unit_ids: HashSet<i64>,
             tier_rank: usize,
+            rank_score: f64,
             delivery_route: Option<DeliveryRoute>,
             is_watchable: bool,
         }
@@ -1902,15 +1969,21 @@ impl SubscriptionEngine {
             if !id_match.matched || id_match.id_conflict {
                 continue;
             }
-            if let Some(ref rs) = bound_rule_set {
+            let base_rank_score = if let Some(ref rs) = bound_rule_set {
                 let verdict =
                     evaluate_rule_set_for_media(&media.kind, &cand_in, &parsed, &rs.spec);
                 if !verdict.accepted {
                     continue;
                 }
-            } else if is_smart_mode && smart_eligible(&cand_in, &parsed, &smart_policy).is_err() {
-                continue;
-            }
+                verdict.score
+            } else {
+                if is_smart_mode && smart_eligible(&cand_in, &parsed, &smart_policy).is_err() {
+                    continue;
+                }
+                let (res_rank, src_rank) =
+                    quality_vector(&parsed.resolution, &parsed.source_tier).unwrap_or((0, 0));
+                f64::from(res_rank * 100 + src_rank * 10)
+            };
 
             let matched = match_candidate_to_pending_units(
                 now,
@@ -1925,6 +1998,18 @@ impl SubscriptionEngine {
             if matched.is_empty() {
                 continue;
             }
+            let mut rank_score = base_rank_score;
+            if media.kind.eq_ignore_ascii_case("tv") {
+                let cand_sk = series_key(&parsed);
+                if !cand_sk.is_empty()
+                    && matched.iter().any(|u| {
+                        let locked = season_locked_series_key(u.season_number, &locked_keys);
+                        !locked.is_empty() && locked == cand_sk
+                    })
+                {
+                    rank_score += 12.0;
+                }
+            }
             let matched_unit_ids: HashSet<i64> = matched.iter().map(|u| u.id).collect();
             let scored = score_candidate(c, &opts.pref);
             let is_watchable =
@@ -1935,15 +2020,18 @@ impl SubscriptionEngine {
                 scored,
                 matched_unit_ids,
                 tier_rank,
+                rank_score,
                 delivery_route,
                 is_watchable,
             });
         }
 
-        // Strict delivery_order (Cloud-First) ranking, then descending score.
+        // Strict delivery_order (Cloud-First) ranking, then descending RuleSet/Smart + stickiness score,
+        // then scorer tie-break.
         evaluated.sort_by(|a, b| {
             a.tier_rank
                 .cmp(&b.tier_rank)
+                .then_with(|| b.rank_score.total_cmp(&a.rank_score))
                 .then_with(|| b.scored.score.cmp(&a.scored.score))
         });
 
@@ -3331,5 +3419,360 @@ mod tests {
             .unwrap();
         assert_eq!(rule_eval.dispatch_count, 0);
         assert_eq!(rule_eval.decisions[0].action, UnitEvalAction::NoMatch);
+    }
+
+    #[tokio::test]
+    async fn rule_mode_fails_closed_when_rule_set_is_none_or_deleted() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let engine = SubscriptionEngine::new(store.clone());
+
+        let movie = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 27205,
+            imdb_id: "tt1375666".into(),
+            douban_id: String::new(),
+            title: "盗梦空间".into(),
+            original_title: "Inception".into(),
+            year: 2010,
+            status: "Released".into(),
+            release_date: "2010-07-16".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let cand = vec![CandidateInput {
+            fingerprint: "fp-inc-1".into(),
+            source_kind: "cloud_share".into(),
+            title: "Inception.2010.2160p.WEB-DL.HEVC.中字.mkv".into(),
+            download_url: "https://115cdn.com/s/sw_inc_fc?password=1234".into(),
+            receive_code: "1234".into(),
+            size_bytes: 8_000_000_000,
+            ..Default::default()
+        }];
+
+        for (idx, missing_rs_id) in [None, Some(999_999)].into_iter().enumerate() {
+            let mut m = movie.clone();
+            m.tmdb_id += idx as i64;
+            let cur_media_id = store.upsert_media_item(&m).await.unwrap();
+            let sub_id = store
+                .create_subscription(&SubscriptionRow {
+                    id: 0,
+                    media_item_id: cur_media_id,
+                    status: "active".into(),
+                    selection_mode: "rule".into(),
+                    rule_set_id: missing_rs_id,
+                    seasons_json: "[]".into(),
+                    follow_future: false,
+                    target_storage_id: "115-main".into(),
+                    playback_storage_id: "115-main".into(),
+                    organizer_task_index: None,
+                    strm_task_indexes_json: "[0]".into(),
+                    upgrade_enabled: false,
+                    source_ids_json: "[]".into(),
+                    downloader_id: String::new(),
+                    last_activity_at: String::new(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+            store
+                .upsert_wanted_item(&SubscriptionWantedItemRow {
+                    id: 0,
+                    subscription_id: sub_id,
+                    media_item_id: cur_media_id,
+                    kind: "movie".into(),
+                    season_number: 0,
+                    episode_number: 0,
+                    in_scope: true,
+                    air_date: "2010-07-16".into(),
+                    status: "wanted".into(),
+                    search_attempts: 0,
+                    current_file_path: String::new(),
+                    current_storage_id: String::new(),
+                    active_info_hash: String::new(),
+                    emby_synced: false,
+                    grabbed_at: None,
+                    fulfilled_at: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+
+            let plan = engine
+                .plan_dispatch(sub_id, 27205, &cand, &QualityPreference::default())
+                .await
+                .unwrap();
+            assert!(
+                plan.claimed_episodes.is_empty() && plan.best_candidates.is_empty(),
+                "plan_dispatch must fail closed for rule_set_id={missing_rs_id:?}"
+            );
+            assert!(!plan.warnings.is_empty());
+
+            let eval = engine
+                .evaluate_candidates_with_smart_and_upgrade(
+                    sub_id,
+                    &cand,
+                    &CandidateEvalOptions {
+                        force_immediate: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(eval.dispatch_count, 0);
+            assert_eq!(eval.upgrade_wash_count, 0);
+            assert!(eval.decisions.is_empty());
+            assert!(!eval.warnings.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn ruleset_preference_score_and_series_group_stickiness_bonus_rank_candidates() {
+        use crate::ruleset::RuleSetSpec;
+        use hexgate_db::SubscriptionRuleSetRow;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let engine = SubscriptionEngine::new(store.clone());
+
+        // Part A: RuleSet explicitly prefers 1080p over 2160p -> 1080p must beat generic 2160p!
+        let pref_1080_spec = RuleSetSpec {
+            resolutions: vec!["1080p".into(), "2160p".into()],
+            ..Default::default()
+        };
+        let rs_id = store
+            .save_subscription_rule_set(&SubscriptionRuleSetRow {
+                id: 0,
+                name: "prefer-1080p".into(),
+                is_default: false,
+                priority: 10,
+                match_rules_json: "{}".into(),
+                spec_json: serde_json::to_string(&pref_1080_spec).unwrap(),
+                upgrade_enabled: false,
+                upgrade_ladder_json: "[]".into(),
+                cutoff_json: "{}".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let movie = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 27205,
+            imdb_id: "tt1375666".into(),
+            douban_id: String::new(),
+            title: "盗梦空间".into(),
+            original_title: "Inception".into(),
+            year: 2010,
+            status: "Released".into(),
+            release_date: "2010-07-16".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let movie_media_id = store.upsert_media_item(&movie).await.unwrap();
+        let movie_sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: movie_media_id,
+                status: "active".into(),
+                selection_mode: "rule".into(),
+                rule_set_id: Some(rs_id),
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: movie_sub_id,
+                media_item_id: movie_media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2010-07-16".into(),
+                status: "wanted".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let movie_cands = vec![
+            CandidateInput {
+                fingerprint: "fp-2160p".into(),
+                source_kind: "cloud_share".into(),
+                title: "Inception.2010.2160p.WEB-DL.HEVC.中字-Generic.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_inc2160?password=1111".into(),
+                receive_code: "1111".into(),
+                size_bytes: 18_000_000_000,
+                ..Default::default()
+            },
+            CandidateInput {
+                fingerprint: "fp-1080p".into(),
+                source_kind: "cloud_share".into(),
+                title: "Inception.2010.1080p.WEB-DL.HEVC.中字-Preferred.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_inc1080?password=2222".into(),
+                receive_code: "2222".into(),
+                size_bytes: 6_000_000_000,
+                ..Default::default()
+            },
+        ];
+
+        let eval = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                movie_sub_id,
+                &movie_cands,
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(eval.dispatch_count, 1);
+        assert_eq!(
+            eval.decisions[0]
+                .selected_candidate
+                .as_ref()
+                .map(|c| c.input.fingerprint.as_str()),
+            Some("fp-1080p"),
+            "RuleSet preference order (1080p before 2160p) must beat generic higher resolution"
+        );
+
+        let plan = engine
+            .plan_dispatch(movie_sub_id, 27205, &movie_cands, &QualityPreference::default())
+            .await
+            .unwrap();
+        assert_eq!(plan.best_candidates.len(), 1);
+        assert_eq!(plan.best_candidates[0].input.fingerprint, "fp-1080p");
+
+        // Part B: TV +12 series-group stickiness bonus breaks equal-quality tie in favor of locked group
+        let tv = MediaItemRow {
+            id: 0,
+            kind: "tv".into(),
+            tmdb_id: 95396,
+            imdb_id: "tt11280740".into(),
+            douban_id: String::new(),
+            title: "人生切割术".into(),
+            original_title: "Severance".into(),
+            year: 2022,
+            status: "Returning Series".into(),
+            release_date: "2022-02-18".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let tv_media_id = store.upsert_media_item(&tv).await.unwrap();
+        store
+            .upsert_media_seasons(
+                tv_media_id,
+                &[MediaSeasonRow {
+                    media_item_id: tv_media_id,
+                    season_number: 1,
+                    name: "Season 1".into(),
+                    episode_count: 2,
+                    air_date: "2022-02-18".into(),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .unwrap();
+        let tv_sub_id = engine
+            .subscribe_media(&tv, &[(1, 2)], "115-main")
+            .await
+            .unwrap();
+        let wanted = store.list_wanted_items(tv_sub_id).await.unwrap();
+        let mut ep1 = wanted.iter().find(|w| w.episode_number == 1).unwrap().clone();
+        ep1.status = "fulfilled".into();
+        ep1.current_file_path = "/TV/Severance/Season 1/Severance.S01E01.mkv".into();
+        store.upsert_wanted_item(&ep1).await.unwrap();
+
+        let locked_parsed = parse_candidate(&CandidateIdentityInput {
+            title: "Severance.S01E01.1080p.WEB-DL.H265.中字-StickyGrp.mkv".into(),
+            ..Default::default()
+        });
+        let locked_key = series_key(&locked_parsed);
+        assert!(!locked_key.is_empty());
+        save_wanted_selection_state(
+            &store,
+            ep1.id,
+            Some(&WantedSelectionState {
+                locked_series_key: locked_key,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let tv_cands = vec![
+            CandidateInput {
+                fingerprint: "fp-other-grp".into(),
+                source_kind: "cloud_share".into(),
+                title: "Severance.S01E02.1080p.WEB-DL.H265.中字-OtherGrp.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_othergrp?password=1111".into(),
+                receive_code: "1111".into(),
+                size_bytes: 3_000_000_000,
+                ..Default::default()
+            },
+            CandidateInput {
+                fingerprint: "fp-sticky-grp".into(),
+                source_kind: "cloud_share".into(),
+                title: "Severance.S01E02.1080p.WEB-DL.H265.中字-StickyGrp.mkv".into(),
+                download_url: "https://115cdn.com/s/sw_stickygrp?password=2222".into(),
+                receive_code: "2222".into(),
+                size_bytes: 3_000_000_000,
+                ..Default::default()
+            },
+        ];
+
+        let tv_eval = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                tv_sub_id,
+                &tv_cands,
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(tv_eval.dispatch_count, 1);
+        assert_eq!(
+            tv_eval.decisions[0]
+                .selected_candidate
+                .as_ref()
+                .map(|c| c.input.fingerprint.as_str()),
+            Some("fp-sticky-grp"),
+            "+12 series-group stickiness bonus must prefer candidate matching locked_series_key"
+        );
     }
 }

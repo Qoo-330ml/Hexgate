@@ -28,17 +28,20 @@ use hexgate_organizer::episode_plan::{
 use hexgate_organizer::media_context::{LockedMediaContext, MediaOrigin};
 use serde::{Deserialize, Serialize};
 
+use crate::engine::MediaIdentityMeta;
 use crate::identity::{
-    match_candidate_identity, match_candidate_to_pending_units, parse_candidate,
+    match_candidate_to_pending_units, match_prepared_identity, parse_candidate,
     prepare_media_identity, CandidateIdentityInput, MediaIdentity,
 };
-use crate::ruleset::QualitySnapshot;
+use crate::ruleset::{evaluate_rule_set_for_media, load_rule_set_by_id, QualitySnapshot};
 use crate::scorer::CandidateInput;
 use crate::shares::{
     commit_part_state_on_fulfilled, extract_115_share_code, merge_unique_parts,
     revert_part_followup_state, wanted_unit_keys, PartFollowupOptions, ShareCacheManager,
 };
-use crate::smart::WantedSelectionState;
+use crate::smart::{
+    load_smart_memory, quality_vector, smart_eligible, watchable, WantedSelectionState,
+};
 use crate::upgrade::resolve_wash_target_remote_file_id;
 
 pub const DEFAULT_DELIVERY_ORDER: &[&str] = &[
@@ -539,19 +542,26 @@ pub fn candidate_input_to_resource_row(input: &CandidateInput) -> ResourceCandid
         String::new()
     };
 
-    let ed2k = if link_kind == ResourceLinkKind::Ed2k && url.to_ascii_lowercase().starts_with("ed2k://") {
+    let ed2k = if !input.ed2k.trim().is_empty() {
+        input.ed2k.trim().to_owned()
+    } else if link_kind == ResourceLinkKind::Ed2k && url.to_ascii_lowercase().starts_with("ed2k://")
+    {
         url.to_owned()
     } else {
         String::new()
     };
 
-    let info_hash = if link_kind == ResourceLinkKind::Magnet {
+    let info_hash = if !input.info_hash.trim().is_empty() {
+        input.info_hash.trim().to_ascii_lowercase()
+    } else if link_kind == ResourceLinkKind::Magnet {
         extract_magnet_info_hash(url)
     } else {
         String::new()
     };
 
-    let provider = if let Some(p) = link_kind.cloud_provider() {
+    let provider = if !input.provider.trim().is_empty() {
+        input.provider.trim().to_owned()
+    } else if let Some(p) = link_kind.cloud_provider() {
         p.to_owned()
     } else if matches!(sk.as_str(), "hexpool" | "hexpool_rapid") {
         "hexpool".to_owned()
@@ -568,15 +578,23 @@ pub fn candidate_input_to_resource_row(input: &CandidateInput) -> ResourceCandid
         source_instance_id: input.source_instance_id.clone(),
         source_kind: input.source_kind.clone(),
         provider,
+        category: input.category.clone(),
         external_id: input.external_id.clone(),
         title: input.title.clone(),
+        subtitle: input.subtitle.clone(),
         download_url: input.download_url.clone(),
         receive_code: input.receive_code.clone(),
         sha1,
         ed2k,
         info_hash,
+        imdb_id: input.imdb_id.clone(),
+        douban_id: input.douban_id.clone(),
+        tmdb_id: input.tmdb_id,
         size_bytes: input.size_bytes,
         seeders: input.seeders.map(|s| s as i64),
+        download_factor: input.download_factor,
+        hit_and_run: input.hit_and_run,
+        published_at: (!input.published_at.trim().is_empty()).then(|| input.published_at.clone()),
         requires_unlock,
         ..Default::default()
     }
@@ -1371,6 +1389,7 @@ impl PostDeliveryOrchestrator {
                 Utc::now().timestamp_nanos_opt().unwrap_or_default()
             )
         };
+        let snapshot_missing = snapshot_id <= 0;
         let job = MediaPipelineJobRow {
             id: 0,
             correlation_id: corr_id,
@@ -1397,15 +1416,34 @@ impl PostDeliveryOrchestrator {
             overwrite_existing,
             snapshot_id,
             stage: "organize".into(),
-            status: "pending".into(),
-            error_code: String::new(),
-            error_message: String::new(),
+            status: if snapshot_missing {
+                "needs_review".into()
+            } else {
+                "pending".into()
+            },
+            error_code: if snapshot_missing {
+                "SNAPSHOT_MISSING".into()
+            } else {
+                String::new()
+            },
+            error_message: if snapshot_missing {
+                "锁定身份整理流水线缺少有效资源快照，已转入人工复核".into()
+            } else {
+                String::new()
+            },
             attempts: 0,
             last_attempt_at: None,
             created_at: String::new(),
             updated_at: String::new(),
         };
-        self.store.create_media_pipeline_job(&job).await
+        let job_id = self.store.create_media_pipeline_job(&job).await?;
+        if snapshot_id > 0 {
+            let _ = self
+                .store
+                .bind_share_transfer_snapshot_pipeline(snapshot_id, job_id)
+                .await;
+        }
+        Ok(job_id)
     }
 
     /// Normalize caller delivery channel labels (`115_share`, `115_offline`, `downloader:qb1`, etc.)
@@ -1881,7 +1919,7 @@ impl PostDeliveryOrchestrator {
                     };
                     let units = self.load_wanted_by_ids(&unit_ids).await?;
                     let locked_ctx = self.build_locked_media_context(&sub, &media, &units);
-                    let snap_id = poller
+                    let snap_id = match poller
                         .prepare_offline_snapshot(
                             &att.target_storage_id,
                             &att.offline_task_id,
@@ -1889,7 +1927,31 @@ impl PostDeliveryOrchestrator {
                             &locked_ctx,
                         )
                         .await
-                        .unwrap_or(0);
+                    {
+                        Ok(id) => id,
+                        Err(e) => {
+                            let reason =
+                                format!("云端离线完成后创建资源快照失败，已拉黑并释放单元重试: {e}");
+                            self.fail_and_release_attempt(&mut att, &unit_ids, &reason, true, now)
+                                .await?;
+                            report.timed_out_or_failed += 1;
+                            report.warnings.push(reason.clone());
+                            let _ = self
+                                .store
+                                .record_subscription_activity(&SubscriptionActivityRow {
+                                    subscription_id: att.subscription_id,
+                                    event_type: "cloud_offline_pipeline_failed".into(),
+                                    dedupe_key: format!(
+                                        "offline_pipe_fail:{}:{}",
+                                        att.subscription_id, att.id
+                                    ),
+                                    summary: reason,
+                                    ..Default::default()
+                                })
+                                .await;
+                            continue;
+                        }
+                    };
                     let has_upgrade = self.any_unit_has_upgrade(&unit_ids).await?;
                     let job_id = self
                         .create_locked_pipeline_job(&sub, att.id, &locked_ctx, snap_id, has_upgrade)
@@ -2343,9 +2405,53 @@ impl PostDeliveryOrchestrator {
             )
             .await?;
 
-        let ident = MediaIdentity::from_media_row(&media, &seasons);
+        let media_meta: MediaIdentityMeta = self
+            .store
+            .get_user_preference(WANTED_STATE_USER_KEY, &format!("media:{}:meta", media.id))
+            .await?
+            .and_then(|row| serde_json::from_str(&row.value_json).ok())
+            .unwrap_or_default();
+        let mut ident = MediaIdentity::from_media_row(&media, &seasons);
+        if !media_meta.original_language.trim().is_empty() {
+            ident.original_language = media_meta.original_language;
+        }
+        if !media_meta.origin_countries.is_empty() {
+            ident.origin_countries = media_meta.origin_countries;
+        }
+        if !media_meta.genre_ids.is_empty() {
+            ident.genre_ids = media_meta.genre_ids;
+        }
+        if !media_meta.aliases.is_empty() {
+            ident.aliases.extend(media_meta.aliases);
+        }
+        if !media_meta.identity_twins.is_empty() {
+            ident.identity_twins = media_meta.identity_twins;
+        }
         let prepared = prepare_media_identity(ident);
-        let mut best_cand: Option<ResourceCandidateRow> = None;
+
+        let is_rule_mode = sub.selection_mode.trim().eq_ignore_ascii_case("rule");
+        let bound_rule_set = if is_rule_mode {
+            let Some(rs_id) = sub.rule_set_id.filter(|&id| id > 0) else {
+                return Ok(false);
+            };
+            match load_rule_set_by_id(&self.store, rs_id).await? {
+                Some(rs) => Some(rs),
+                None => return Ok(false),
+            }
+        } else {
+            None
+        };
+
+        let smart_policy = {
+            let mem = load_smart_memory(&self.store).await.unwrap_or_default();
+            let mut pol = mem.defaults;
+            if !mem.watchable_languages.is_empty() {
+                pol.watchable_languages = mem.watchable_languages;
+            }
+            pol
+        };
+
+        let mut best_cand: Option<(f64, ResourceCandidateRow)> = None;
 
         for cand in candidates {
             let link_kind = classify_resource_link(&cand.download_url, &cand.source_kind);
@@ -2364,7 +2470,7 @@ impl PostDeliveryOrchestrator {
             }
             let cand_in = CandidateIdentityInput::from(&cand);
             let parsed = parse_candidate(&cand_in);
-            let id_match = match_candidate_identity(&prepared.media, &cand_in, &parsed);
+            let id_match = match_prepared_identity(&prepared, &cand_in, &parsed);
             if !id_match.matched || id_match.id_conflict {
                 continue;
             }
@@ -2378,13 +2484,38 @@ impl PostDeliveryOrchestrator {
                 &seasons,
                 &units,
             );
-            if matched.len() >= units.len() {
-                best_cand = Some(cand);
-                break;
+            if matched.len() < units.len() {
+                continue;
+            }
+
+            let score = if let Some(ref rs) = bound_rule_set {
+                let verdict =
+                    evaluate_rule_set_for_media(&media.kind, &cand_in, &parsed, &rs.spec);
+                if !verdict.accepted {
+                    continue;
+                }
+                verdict.score
+            } else {
+                if smart_eligible(&cand_in, &parsed, &smart_policy).is_err() {
+                    continue;
+                }
+                if !watchable(&prepared.media, &parsed, &smart_policy.watchable_languages) {
+                    continue;
+                }
+                let (res_rank, src_rank) =
+                    quality_vector(&parsed.resolution, &parsed.source_tier).unwrap_or((0, 0));
+                f64::from(res_rank * 100 + src_rank * 10)
+            };
+
+            if best_cand
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best_cand = Some((score, cand));
             }
         }
 
-        let Some(alt) = best_cand else {
+        let Some((_, alt)) = best_cand else {
             return Ok(false);
         };
 
@@ -4273,7 +4404,7 @@ mod tests {
             .upsert_resource_candidate(&ResourceCandidateRow {
                 fingerprint: "fp-hr-old".into(),
                 source_kind: "torrent".into(),
-                title: "Dune.2021.2160p.WEB-DL.HEVC-OldGrp".into(),
+                title: "Dune.2021.2160p.WEB-DL.HEVC.CHS-OldGrp".into(),
                 download_url: "https://pt.example/download.php?id=1&passkey=x".into(),
                 info_hash: "hr_old_hash".into(),
                 tmdb_id: 438631,
@@ -4287,7 +4418,7 @@ mod tests {
             .upsert_resource_candidate(&ResourceCandidateRow {
                 fingerprint: "fp-clean-alt".into(),
                 source_kind: "torrent".into(),
-                title: "Dune.2021.2160p.WEB-DL.HEVC-AltGrp".into(),
+                title: "Dune.2021.2160p.WEB-DL.HEVC.CHS-AltGrp".into(),
                 download_url: "https://pt.example/download.php?id=2&passkey=x".into(),
                 info_hash: "clean_alt_hash".into(),
                 tmdb_id: 438631,
@@ -4877,6 +5008,7 @@ mod tests {
             seeders: None,
             hit_and_run: None,
             download_factor: None,
+            ..Default::default()
         };
         let hp_row = candidate_input_to_resource_row(&hp_input);
         assert_eq!(hp_row.source_instance_id, "hexpool-1");
@@ -4964,5 +5096,557 @@ mod tests {
         assert_eq!(sel.selected_file_indexes, vec![1, 3]);
         assert_eq!(sel.unselected_file_indexes, vec![0, 2, 4]);
         assert_eq!(sel.matched_wanted_ids, vec![202, 204]);
+    }
+
+    #[tokio::test]
+    async fn parallel_trial_replacement_enforces_policy_watchable_and_picks_highest_score() {
+        use crate::ruleset::RuleSetSpec;
+        use hexgate_db::SubscriptionRuleSetRow;
+
+        struct CapturingTrialPtBackend {
+            torrents: Mutex<HashMap<String, PtTorrentStatus>>,
+            added_fingerprints: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl PtDeliveryBackend for CapturingTrialPtBackend {
+            async fn get_torrent(
+                &self,
+                _downloader_id: &str,
+                info_hash: &str,
+                _include_files: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(self.torrents.lock().unwrap().get(info_hash).cloned())
+            }
+            async fn add_trial_torrent(
+                &self,
+                _downloader_id: &str,
+                candidate: &ResourceCandidateRow,
+                _selected_files: &[i64],
+            ) -> Result<String> {
+                self.added_fingerprints
+                    .lock()
+                    .unwrap()
+                    .push(candidate.fingerprint.clone());
+                Ok("trial_hash_picked".into())
+            }
+            async fn delete_tasks(
+                &self,
+                _downloader_id: &str,
+                _hashes: &[String],
+                _delete_files: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn check_local_landing_dir(
+                &self,
+                _downloader_id: &str,
+                save_path: &str,
+            ) -> Result<LandingCheckResult> {
+                Ok(LandingCheckResult {
+                    readable: true,
+                    local_dir: save_path.to_owned(),
+                    reason: String::new(),
+                })
+            }
+            async fn stage_and_upload(
+                &self,
+                req: &PtStageUploadRequest,
+            ) -> Result<PtStageUploadOutcome> {
+                Ok(PtStageUploadOutcome {
+                    remote_path: format!("/Inbox/pt-{}", req.attempt_id),
+                    snapshot_id: 10,
+                    staged_file_count: 1,
+                    used_hardlink: true,
+                })
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            stalled_minutes_before_replace: 10,
+            stalled_minutes_before_fallback: 120,
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 27205,
+                imdb_id: "tt1375666".into(),
+                douban_id: String::new(),
+                title: "盗梦空间".into(),
+                original_title: "Inception".into(),
+                year: 2010,
+                status: "Released".into(),
+                release_date: "2010-07-16".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        // Save English original_language so unsubtitled foreign releases fail `watchable()`!
+        let _ = store
+            .put_user_preference(
+                WANTED_STATE_USER_KEY,
+                &format!("media:{media_id}:meta"),
+                &serde_json::to_string(&MediaIdentityMeta {
+                    original_language: "en".into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .await;
+
+        // Seed 3 PT alternatives:
+        // 1. Raw unsubtitled 2160p (must be rejected by `watchable()` in smart mode)
+        // 2. Non-free 2160p with Chinese sub (eligible in smart mode, rejected by `free_only` rule)
+        // 3. Free 1080p with Chinese sub (lower score than #2 in smart mode, ONLY winner in `free_only` rule!)
+        for row in [
+            ResourceCandidateRow {
+                fingerprint: "fp-raw-4k".into(),
+                source_kind: "torrent".into(),
+                title: "Inception.2010.2160p.UHD.BluRay.HEVC-RAW.mkv".into(),
+                tmdb_id: 27205,
+                imdb_id: "tt1375666".into(),
+                download_url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into(),
+                info_hash: "1111111111111111111111111111111111111111".into(),
+                size_bytes: 20_000_000_000,
+                seeders: Some(50),
+                download_factor: Some(0.0),
+                hit_and_run: Some(false),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "fp-free-1080p".into(),
+                source_kind: "torrent".into(),
+                title: "Inception.2010.1080p.WEB-DL.HEVC.中字-FreeGrp.mkv".into(),
+                tmdb_id: 27205,
+                imdb_id: "tt1375666".into(),
+                download_url: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222".into(),
+                info_hash: "2222222222222222222222222222222222222222".into(),
+                size_bytes: 5_000_000_000,
+                seeders: Some(25),
+                download_factor: Some(0.0),
+                hit_and_run: Some(false),
+                ..Default::default()
+            },
+            ResourceCandidateRow {
+                fingerprint: "fp-nonfree-4k".into(),
+                source_kind: "torrent".into(),
+                title: "Inception.2010.2160p.REMUX.HEVC.中字-PaidGrp.mkv".into(),
+                tmdb_id: 27205,
+                imdb_id: "tt1375666".into(),
+                download_url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333".into(),
+                info_hash: "3333333333333333333333333333333333333333".into(),
+                size_bytes: 40_000_000_000,
+                seeders: Some(30),
+                download_factor: Some(1.0),
+                hit_and_run: Some(false),
+                ..Default::default()
+            },
+        ] {
+            store.upsert_resource_candidate(&row).await.unwrap();
+        }
+
+        // Case 1: Smart mode -> MUST reject unsubtitled raw 4K, score ALL eligible candidates, and pick 2160p REMUX over 1080p WEB-DL!
+        let smart_sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: smart_sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2010-07-16".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115".into(),
+                active_info_hash: "0000000000000000000000000000000000000000".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let smart_wanted = store.list_wanted_items(smart_sub_id).await.unwrap();
+        let smart_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: smart_sub_id,
+                candidate_fingerprint: "fp-stalled-orig".into(),
+                units_json: serde_json::to_string(&vec![smart_wanted[0].id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "0000000000000000000000000000000000000000".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut smart_att = store
+            .get_subscription_attempt(smart_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let smart_sub = store.get_subscription(smart_sub_id).await.unwrap().unwrap();
+        let backend_smart = CapturingTrialPtBackend {
+            torrents: Mutex::new(HashMap::new()),
+            added_fingerprints: Mutex::new(Vec::new()),
+        };
+        let started = orch
+            .start_parallel_trial_replacement(&mut smart_att, &smart_sub, &backend_smart, now)
+            .await
+            .unwrap();
+        assert!(started);
+        assert_eq!(
+            backend_smart.added_fingerprints.lock().unwrap().as_slice(),
+            &["fp-nonfree-4k"],
+            "smart mode trial replacement must skip unsubtitled raw 4K and pick highest-scoring 2160p REMUX over 1080p"
+        );
+
+        // Case 2: Rule mode with `free_only = true` -> MUST reject non-free 4K and pick free 1080p!
+        store.delete_subscription(smart_sub_id).await.unwrap();
+        let free_rs_id = store
+            .save_subscription_rule_set(&SubscriptionRuleSetRow {
+                id: 0,
+                name: "free-only".into(),
+                is_default: false,
+                priority: 10,
+                match_rules_json: "{}".into(),
+                spec_json: serde_json::to_string(&RuleSetSpec {
+                    free_only: true,
+                    subtitle_languages: vec!["zh".into()],
+                    ..Default::default()
+                })
+                .unwrap(),
+                upgrade_enabled: false,
+                upgrade_ladder_json: "[]".into(),
+                cutoff_json: "{}".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let rule_sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "rule".into(),
+                rule_set_id: Some(free_rs_id),
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: rule_sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2010-07-16".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115".into(),
+                active_info_hash: "0000000000000000000000000000000000000001".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let rule_wanted = store.list_wanted_items(rule_sub_id).await.unwrap();
+        let rule_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: rule_sub_id,
+                candidate_fingerprint: "fp-stalled-rule".into(),
+                units_json: serde_json::to_string(&vec![rule_wanted[0].id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "0000000000000000000000000000000000000001".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut rule_att = store
+            .get_subscription_attempt(rule_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let rule_sub = store.get_subscription(rule_sub_id).await.unwrap().unwrap();
+        let backend_rule = CapturingTrialPtBackend {
+            torrents: Mutex::new(HashMap::new()),
+            added_fingerprints: Mutex::new(Vec::new()),
+        };
+        let started_rule = orch
+            .start_parallel_trial_replacement(&mut rule_att, &rule_sub, &backend_rule, now)
+            .await
+            .unwrap();
+        assert!(started_rule);
+        assert_eq!(
+            backend_rule.added_fingerprints.lock().unwrap().as_slice(),
+            &["fp-free-1080p"],
+            "free_only rule set must reject non-free 4K and pick free 1080p"
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_pipeline_gates_zero_snapshot_binds_valid_snapshot_and_handles_offline_snapshot_error()
+    {
+        struct FailingSnapshotPoller;
+
+        #[async_trait]
+        impl OfflinePoller for FailingSnapshotPoller {
+            async fn check_cloud_offline(
+                &self,
+                _storage_id: &str,
+                _task_id: &str,
+                _remote_path: &str,
+            ) -> Result<OfflineTaskStatus> {
+                Ok(OfflineTaskStatus {
+                    state: OfflineTaskState::Completed,
+                    item_name: "Inception.2010.2160p.mkv".into(),
+                    message: String::new(),
+                })
+            }
+
+            async fn prepare_offline_snapshot(
+                &self,
+                _storage_id: &str,
+                _task_id: &str,
+                _item_name: &str,
+                _locked_ctx: &LockedMediaContext,
+            ) -> Result<i64> {
+                Err(HexError::upstream("115 inbox scan failed"))
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 27205,
+                imdb_id: "tt1375666".into(),
+                douban_id: String::new(),
+                title: "盗梦空间".into(),
+                original_title: "Inception".into(),
+                year: 2010,
+                status: "Released".into(),
+                release_date: "2010-07-16".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2010-07-16".into(),
+                status: "wanted".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+
+        // 1. snapshot_id == 0 -> pipeline job MUST be inserted directly as needs_review + SNAPSHOT_MISSING
+        let r_zero = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    units: vec![(0, 0)],
+                    delivery_channel: "115_share".into(),
+                    candidate_fingerprint: "fp-zero-snap".into(),
+                    download_hash: "sw_zero".into(),
+                    snapshot_id: 0,
+                    create_pipeline_job_for_cloud: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let job_zero = store
+            .get_media_pipeline_job(r_zero.pipeline_job_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job_zero.status, "needs_review");
+        assert_eq!(job_zero.error_code, "SNAPSHOT_MISSING");
+
+        // 2. snapshot_id > 0 -> pipeline job is `pending` AND immediately binds `share_transfer_snapshots.pipeline_job_id`
+        let snap_id = store
+            .create_share_transfer_snapshot(&hexgate_db::ShareTransferSnapshotRow {
+                pipeline_job_id: 0,
+                share_code: "sw_valid".into(),
+                save_path: "/Inbox".into(),
+                task_index: 0,
+                top_level_json: r#"["Inception.2010"]"#.into(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let r_bound = orch
+            .record_delivery_dispatch(
+                &DeliveryDispatchRecordInput {
+                    subscription_id: sub_id,
+                    units: vec![(0, 0)],
+                    delivery_channel: "115_share".into(),
+                    candidate_fingerprint: "fp-valid-snap".into(),
+                    download_hash: "sw_valid".into(),
+                    snapshot_id: snap_id,
+                    create_pipeline_job_for_cloud: true,
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let bound_job_id = r_bound.pipeline_job_id.unwrap();
+        let job_bound = store
+            .get_media_pipeline_job(bound_job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job_bound.status, "pending");
+        let bound_snap = store
+            .get_share_transfer_snapshot(snap_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bound_snap.pipeline_job_id, bound_job_id,
+            "snapshot must be bound to pipeline_job_id immediately upon job creation"
+        );
+
+        // 3. Offline completion whose `prepare_offline_snapshot` returns Err MUST fail & blacklist attempt (not silently pass 0)
+        let off_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-off-snap-err".into(),
+                units_json: serde_json::to_string(&vec![wanted[0].id]).unwrap(),
+                delivery_method: "cloud_offline".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                offline_task_id: "off-hash-err".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let rep = orch
+            .poll_cloud_offline_attempts(&FailingSnapshotPoller, now)
+            .await
+            .unwrap();
+        assert_eq!(rep.completed, 0);
+        assert_eq!(rep.timed_out_or_failed, 1);
+        assert!(rep.pipeline_jobs_created.is_empty());
+        let failed_att = store
+            .get_subscription_attempt(off_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed_att.status, "failed");
+        assert!(failed_att.blacklisted);
+        let refreshed_wanted = store.list_wanted_items(sub_id).await.unwrap();
+        assert_eq!(refreshed_wanted[0].status, "wanted");
     }
 }

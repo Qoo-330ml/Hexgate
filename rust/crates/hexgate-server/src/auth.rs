@@ -1020,64 +1020,81 @@ pub async fn verify_emby_token_for_upstream(
     };
 
     let now = Instant::now();
-    if let Some(entry) = state.emby_token_cache.get(&cache_key)
-        && now < entry.expires_at
-    {
-        if entry.valid {
-            // If cached token had no resolved UID yet and caller supplied a safe candidate UID,
-            // verify candidate UID against upstream `/Users/{id}` (never blindly trust claimed UID).
-            if entry.user_id.is_empty()
-                && let Some(cand) = candidate_uid.filter(|u| is_safe_emby_user_id(u))
-            {
-                let suffix = format!("/Users/{}", urlencoding::encode(cand.trim()));
-                match get_emby_endpoint_with_jellyfin_fallback(
-                    &state.proxy_http,
-                    base,
-                    &suffix,
-                    token,
-                )
-                .await
+    let mut previous_uid: Option<String> = None;
+    if let Some(entry) = state.emby_token_cache.get(&cache_key) {
+        if now < entry.expires_at {
+            if entry.valid {
+                // If cached token had no resolved UID yet and caller supplied a safe candidate UID,
+                // verify candidate UID against upstream `/Users/{id}` (never blindly trust claimed UID).
+                if entry.user_id.is_empty()
+                    && let Some(cand) = candidate_uid.filter(|u| is_safe_emby_user_id(u))
                 {
-                    Ok(resp) if resp.status() == StatusCode::OK => {
-                        if let Ok(v) = resp.json::<Value>().await
-                            && let Some(id) = v.get("Id").and_then(Value::as_str).map(str::trim)
-                            && !id.is_empty()
-                        {
-                            let verified = id.to_owned();
+                    let suffix = format!("/Users/{}", urlencoding::encode(cand.trim()));
+                    match get_emby_endpoint_with_jellyfin_fallback(
+                        &state.proxy_http,
+                        base,
+                        &suffix,
+                        token,
+                    )
+                    .await
+                    {
+                        Ok(resp) if resp.status() == StatusCode::OK => {
+                            if let Ok(v) = resp.json::<Value>().await
+                                && let Some(id) = v.get("Id").and_then(Value::as_str).map(str::trim)
+                                && !id.is_empty()
+                            {
+                                let verified = id.to_owned();
+                                drop(entry);
+                                state.emby_token_cache.insert(
+                                    cache_key,
+                                    EmbyTokenCacheEntry {
+                                        valid: true,
+                                        user_id: verified.clone(),
+                                        expires_at: now + EMBY_TOKEN_VALID_CACHE_TTL,
+                                    },
+                                );
+                                return Some(verified);
+                            }
+                        }
+                        Ok(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
                             drop(entry);
                             state.emby_token_cache.insert(
                                 cache_key,
                                 EmbyTokenCacheEntry {
-                                    valid: true,
-                                    user_id: verified.clone(),
-                                    expires_at: now + EMBY_TOKEN_VALID_CACHE_TTL,
+                                    valid: false,
+                                    user_id: String::new(),
+                                    expires_at: now + EMBY_TOKEN_INVALID_CACHE_TTL,
                                 },
                             );
-                            return Some(verified);
+                            return None;
                         }
+                        _ => {}
                     }
-                    Ok(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
-                        drop(entry);
-                        state.emby_token_cache.insert(
-                            cache_key,
-                            EmbyTokenCacheEntry {
-                                valid: false,
-                                user_id: String::new(),
-                                expires_at: now + EMBY_TOKEN_INVALID_CACHE_TTL,
-                            },
-                        );
-                        return None;
-                    }
-                    _ => {}
                 }
+                return Some(entry.user_id.clone());
             }
-            return Some(entry.user_id.clone());
+            return None;
         }
-        return None;
+        // D1-P1-1: Preserve previously verified UserId when a cached valid entry expires so
+        // re-probing can verify via `/Users/{previous_uid}` even if the request omits UserId.
+        if entry.valid && !entry.user_id.is_empty() {
+            previous_uid = Some(entry.user_id.clone());
+        }
     }
 
-    let (valid, resolved_uid, cacheable) =
-        probe_emby_token_upstream(&state.proxy_http, base, token, candidate_uid, device_id).await;
+    let effective_candidate = candidate_uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(previous_uid.as_deref());
+
+    let (valid, resolved_uid, cacheable) = probe_emby_token_upstream(
+        &state.proxy_http,
+        base,
+        token,
+        effective_candidate,
+        device_id,
+    )
+    .await;
 
     if cacheable {
         if state.emby_token_cache.len() >= MAX_EMBY_TOKEN_CACHE_ENTRIES {
@@ -1110,8 +1127,8 @@ async fn get_emby_endpoint_with_jellyfin_fallback(
     token: &str,
 ) -> std::result::Result<reqwest::Response, reqwest::Error> {
     let base = emby_url.trim_end_matches('/');
-    let has_emby_suffix =
-        base.len() >= 5 && base[base.len() - 5..].eq_ignore_ascii_case("/emby");
+    let has_emby_suffix = base.len() >= 5
+        && base.as_bytes()[base.len() - 5..].eq_ignore_ascii_case(b"/emby");
     let primary_url = if has_emby_suffix {
         format!("{base}{suffix}")
     } else {
@@ -2543,5 +2560,98 @@ mod tests {
             probe_emby_token_upstream(&http, &base, "tok-me", None, None).await,
             (true, "jf-me-9".to_owned(), true)
         );
+    }
+
+    #[tokio::test]
+    async fn d1_p1_1_expired_emby_token_cache_preserves_previous_uid_on_reprobe() {
+        use axum::routing::get;
+        use hexgate_db::Database;
+        use tokio::net::TcpListener;
+
+        // Upstream only succeeds on `/emby/Users/u-prev`; `/Sessions` and `/Users/Me` fail,
+        // proving re-probe only succeeds with `u-prev` if `previous_uid` was preserved!
+        let mock_emby = axum::Router::new()
+            .route(
+                "/emby/Users/u-prev",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("x-emby-token").and_then(|v| v.to_str().ok()) == Some("tok-live")
+                    {
+                        (StatusCode::OK, Json(json!({ "Id": "u-prev" })))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({})))
+                    }
+                }),
+            )
+            .fallback(|| async { StatusCode::FORBIDDEN });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        let cache_key = {
+            let mut h = Sha256::new();
+            h.update(base.as_bytes());
+            h.update([0u8]);
+            h.update(b"tok-live");
+            hex::encode(h.finalize())
+        };
+        // Seed an EXPIRED valid entry with `user_id = "u-prev"`
+        state.emby_token_cache.insert(
+            cache_key.clone(),
+            EmbyTokenCacheEntry {
+                valid: true,
+                user_id: "u-prev".into(),
+                expires_at: Instant::now() - Duration::from_secs(1),
+            },
+        );
+
+        let resolved = verify_emby_token_for_upstream(&state, &base, "", "tok-live", None, None)
+            .await
+            .expect("re-probe should succeed using preserved previous_uid");
+        assert_eq!(resolved, "u-prev");
+
+        let refreshed = state.emby_token_cache.get(&cache_key).unwrap();
+        assert!(refreshed.valid);
+        assert_eq!(refreshed.user_id, "u-prev");
+        assert!(refreshed.expires_at > Instant::now());
+    }
+
+    #[tokio::test]
+    async fn d6_p0_3_get_emby_endpoint_with_jellyfin_fallback_non_ascii_url_no_panic() {
+        use axum::routing::get;
+        use tokio::net::TcpListener;
+
+        let mock = axum::Router::new()
+            .route(
+                "/%E5%BD%B1%E9%9F%B3/emby/Users/u1",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/%E5%BD%B1%E9%9F%B3/Users/u1",
+                get(|| async { (StatusCode::OK, Json(json!({ "Id": "u1" }))) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Ending with "影音" (6 UTF-8 bytes) places `base.len() - 5` inside a multi-byte char;
+        // byte-slicing `base.as_bytes()` must NOT panic and must cleanly fall back.
+        let url_with_cjk = format!("http://{addr}/影音");
+        let resp = get_emby_endpoint_with_jellyfin_fallback(&http, &url_with_cjk, "/Users/u1", "t")
+            .await
+            .expect("non-ASCII emby_url must not panic and should fall back cleanly");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

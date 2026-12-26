@@ -20,11 +20,11 @@ use sha1::Sha1;
 use tokio::io::AsyncReadExt;
 
 use crate::util::{
-    TtlMap, build_http_client, extra_map_json, format_http_date, json_param_bool, json_param_str,
-    load_json_state_migrating, parse_flexible_datetime, query_escape, random_u64_below,
-    random_uuid_v4, resolve_driver_state_paths, resolve_plugin_access_token,
-    resolve_plugin_root_path, save_json_state,
-    stream_file_range_body, unwrap_auth_params, validate_entry_name,
+    TtlMap, apply_optional_proxy, build_http_client_with_proxy, extra_map_json, format_http_date,
+    json_param_bool, json_param_str, load_json_state_migrating, parse_flexible_datetime,
+    query_escape, random_u64_below, random_uuid_v4, resolve_driver_state_paths,
+    resolve_plugin_access_token, resolve_plugin_proxy_url, resolve_plugin_root_path,
+    save_json_state, stream_file_range_body, unwrap_auth_params, validate_entry_name,
 };
 
 pub const CLOUD189_AUTH_FLOW_ID: &str = "qrcode";
@@ -87,6 +87,7 @@ pub struct Cloud189Config {
     pub root_folder_id: String,
     pub stream_mode: String,
     pub insecure_tls: bool,
+    pub proxy_url: String,
     pub state_dir: Option<PathBuf>,
     pub state_path: Option<PathBuf>,
     pub on_token_refresh: Option<Cloud189TokenCallback>,
@@ -111,6 +112,7 @@ impl Default for Cloud189Config {
             root_folder_id: String::new(),
             stream_mode: "redirect".to_owned(),
             insecure_tls: false,
+            proxy_url: String::new(),
             state_dir: None,
             state_path: None,
             on_token_refresh: None,
@@ -155,6 +157,7 @@ impl Cloud189Config {
             root_folder_id: json_param_str(&extra, "root_folder_id"),
             stream_mode: inst.stream_mode.clone(),
             insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
+            proxy_url: resolve_plugin_proxy_url(&extra),
             state_dir,
             ..Default::default()
         };
@@ -169,6 +172,7 @@ impl Cloud189Config {
         let p = unwrap_auth_params(raw);
         let mut cfg = Self {
             insecure_tls: json_param_bool(p, "insecure_tls", false),
+            proxy_url: resolve_plugin_proxy_url(p),
             state_dir,
             ..Default::default()
         };
@@ -185,6 +189,20 @@ impl Cloud189Config {
             cfg.api_url = api;
         }
         cfg
+    }
+
+    pub fn with_proxy(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url.unwrap_or_default().trim().to_owned();
+        self
+    }
+
+    pub fn with_proxy_fallback(mut self, proxy_url: Option<&str>) -> Self {
+        if self.proxy_url.trim().is_empty()
+            && let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.proxy_url = p.to_owned();
+        }
+        self
     }
 }
 
@@ -338,6 +356,7 @@ pub struct Cloud189Driver {
     drive_type: Cloud189DriveType,
     stream_mode: String,
     insecure_tls: bool,
+    proxy_url: String,
     state_path: Option<PathBuf>,
     on_token_refresh: Option<Cloud189TokenCallback>,
     batch_poll_interval: Duration,
@@ -436,20 +455,24 @@ impl Cloud189Driver {
             "redirect".to_owned()
         };
 
-        let http = build_http_client(
+        let proxy_url = cfg.proxy_url.trim().to_owned();
+        let http = build_http_client_with_proxy(
             Some(Duration::from_secs(60)),
             cfg.insecure_tls,
             reqwest::redirect::Policy::limited(10),
+            Some(proxy_url.as_str()),
         );
-        let upload_http = build_http_client(
+        let upload_http = build_http_client_with_proxy(
             None,
             cfg.insecure_tls,
             reqwest::redirect::Policy::limited(10),
+            Some(proxy_url.as_str()),
         );
-        let no_redirect_http = build_http_client(
+        let no_redirect_http = build_http_client_with_proxy(
             Some(Duration::from_secs(30)),
             cfg.insecure_tls,
             reqwest::redirect::Policy::none(),
+            Some(proxy_url.as_str()),
         );
 
         Self {
@@ -463,6 +486,7 @@ impl Cloud189Driver {
             drive_type: cfg.drive_type,
             stream_mode,
             insecure_tls: cfg.insecure_tls,
+            proxy_url,
             state_path,
             on_token_refresh: cfg.on_token_refresh,
             batch_poll_interval: cfg.batch_poll_interval,
@@ -717,12 +741,15 @@ impl Cloud189Driver {
 
     /// Start Cloud189 PC App QR code login flow (`unifyLoginForPC.action` -> `appConf.do` -> `getUUID.do`).
     pub async fn start_qr_login(&self) -> Result<Cloud189QrSession> {
-        let client = reqwest::Client::builder()
-            .cookie_store(true)
-            .danger_accept_invalid_certs(self.insecure_tls)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| HexError::Network(e.to_string()))?;
+        let client = apply_optional_proxy(
+            reqwest::Client::builder()
+                .cookie_store(true)
+                .danger_accept_invalid_certs(self.insecure_tls)
+                .timeout(Duration::from_secs(20)),
+            Some(self.proxy_url.as_str()),
+        )
+        .build()
+        .map_err(|e| HexError::Network(e.to_string()))?;
 
         let user_finger = (random_u64_below(9_000_000_000) + 1_000_000_000).to_string();
         let init_params = BTreeMap::from([

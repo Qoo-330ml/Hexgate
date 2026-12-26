@@ -595,13 +595,13 @@ pub fn parse_media_resource(raw: &str) -> (&'static str, String) {
     if trimmed.is_empty() {
         return ("媒体", String::new());
     }
-    if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("tv:") {
+    if starts_with_ignore_ascii_case(trimmed, "tv:") {
         return ("剧集", trimmed[3..].trim().to_owned());
     }
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("movie:") {
+    if starts_with_ignore_ascii_case(trimmed, "movie:") {
         return ("电影", trimmed[6..].trim().to_owned());
     }
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("anime:") {
+    if starts_with_ignore_ascii_case(trimmed, "anime:") {
         return ("番剧", trimmed[6..].trim().to_owned());
     }
     ("媒体", trimmed.to_owned())
@@ -1084,5 +1084,28 @@ mod tests {
         assert!(exported.contains("STRM [WARN]"));
         assert!(exported.contains("  · 明细：原因 多任务共用目录"));
         assert!(exported.ends_with('\n'));
+    }
+
+    #[test]
+    fn parse_media_resource_handles_cjk_without_panicking() {
+        assert_eq!(parse_media_resource("A电影"), ("媒体", "A电影".to_owned()));
+        assert_eq!(
+            parse_media_resource("1234电影"),
+            ("媒体", "1234电影".to_owned())
+        );
+        assert_eq!(parse_media_resource("电影"), ("媒体", "电影".to_owned()));
+        assert_eq!(
+            parse_media_resource("TV: 进击的巨人"),
+            ("剧集", "进击的巨人".to_owned())
+        );
+        assert_eq!(
+            parse_media_resource("Movie: 流浪地球"),
+            ("电影", "流浪地球".to_owned())
+        );
+        assert_eq!(
+            parse_media_resource("ANIME: 葬送的芙莉莲"),
+            ("番剧", "葬送的芙莉莲".to_owned())
+        );
+        assert_eq!(parse_media_resource("   "), ("媒体", String::new()));
     }
 }

@@ -319,7 +319,7 @@ pub struct Ed2kLink {
 /// extra eD2k metadata segments like `|h=...|`, and percent-encoded filenames).
 pub fn parse_ed2k_link(raw: &str) -> Option<Ed2kLink> {
     let trimmed = raw.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("ed2k://") {
+    if trimmed.len() < 7 || !trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"ed2k://") {
         return None;
     }
     let rest = &trimmed[7..];
@@ -516,6 +516,15 @@ mod tests {
 
         assert!(parse_ed2k_link("magnet:?xt=urn:btih:1234").is_none());
         assert!(parse_ed2k_link("ed2k://|file|bad.mkv|100|not32hex|/").is_none());
+    }
+
+    #[test]
+    fn parse_ed2k_link_handles_non_ascii_utf8_without_panicking() {
+        assert!(parse_ed2k_link("电影链接测试").is_none());
+        assert!(parse_ed2k_link("中文字符边界测试123").is_none());
+        assert!(parse_ed2k_link("ed2k:中文").is_none());
+        assert!(parse_ed2k_link("🔥🔥🔥").is_none());
+        assert!(parse_ed2k_link("ed2k://").is_none());
     }
 
     #[test]

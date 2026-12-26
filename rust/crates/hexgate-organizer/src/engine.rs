@@ -23,7 +23,8 @@ use crate::confidence::{
 };
 use crate::douban::DoubanClient;
 use crate::episode_plan::{
-    build_download_episode_plan, EpisodePlanBuildInput, EpisodePlanFileInput, EpisodePlanIndex,
+    build_download_episode_plan, mark_episode_plan_status, EpisodePlanBuildInput,
+    EpisodePlanFileInput, EpisodePlanIndex,
 };
 use crate::media_context::{MediaHint, MEDIA_ERROR_IDENTITY, MEDIA_ERROR_SNAPSHOT_MISSING};
 use crate::naming::{
@@ -857,6 +858,17 @@ impl OrganizerEngine {
             ) {
                 if !plan_row.selected {
                     report.skipped += 1;
+                    if !dry_run {
+                        mark_episode_plan_status(
+                            &self.store,
+                            &ep_plan_index,
+                            plan_row.id,
+                            "skipped",
+                            "",
+                            "三坐标计划已取消选中",
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 episode_plan_id = plan_row.id;
@@ -878,6 +890,17 @@ impl OrganizerEngine {
                         && is_extra_or_sample_video(&file.name)))
             {
                 report.skipped += 1;
+                if !dry_run && episode_plan_id > 0 {
+                    mark_episode_plan_status(
+                        &self.store,
+                        &ep_plan_index,
+                        episode_plan_id,
+                        "skipped",
+                        "",
+                        "非正片附加内容",
+                    )
+                    .await;
+                }
                 continue;
             }
 
@@ -998,8 +1021,20 @@ impl OrganizerEngine {
                     ) {
                         Ok(plan) => (plan.target_path, plan.target_dir, plan.target_name),
                         Err(e) => {
-                            report.errors.push(e.to_string());
+                            let msg = e.to_string();
+                            report.errors.push(msg.clone());
                             report.failed += 1;
+                            if !dry_run && sf.episode_plan_id > 0 {
+                                mark_episode_plan_status(
+                                    &self.store,
+                                    &ep_plan_index,
+                                    sf.episode_plan_id,
+                                    "failed",
+                                    "",
+                                    &msg,
+                                )
+                                .await;
+                            }
                             continue;
                         }
                     }
@@ -1113,6 +1148,7 @@ impl OrganizerEngine {
         let mut claimed_targets: HashSet<String> = HashSet::new();
         let mut mutated_paths: Vec<String> = Vec::new();
         let mut prepared: Vec<(usize, String)> = Vec::new();
+        let mut deferred_overwrites: HashMap<usize, String> = HashMap::new();
         let mut move_calls_made = 0usize;
 
         for idx in 0..report.items.len() {
@@ -1265,14 +1301,10 @@ impl OrganizerEngine {
                         }
                         continue;
                     } else if overwrite_existing {
-                        // Upgrade overwrite (洗版覆盖): delete existing remote file before moving
-                        if let Err(e) = driver.delete_files(std::slice::from_ref(&existing.id)).await
-                        {
-                            let msg = format!("洗版覆盖删除旧文件失败: {e}");
-                            report.errors.push(msg.clone());
-                            failed_reasons.insert(report.items[idx].file.id.clone(), msg);
-                            continue;
-                        }
+                        // Defer deleting the existing library file until AFTER `batch_rename`
+                        // succeeds and cancellation is re-checked, immediately before moving,
+                        // so a failed rename or cancelled run never deletes the live library file.
+                        deferred_overwrites.insert(idx, existing.id.clone());
                         if let Some(entries) = target_entries_cache.get_mut(&dst_dir_id) {
                             entries.remove(&target_lc);
                         }
@@ -1320,6 +1352,18 @@ impl OrganizerEngine {
                         .parent()
                         .map(|p| normalize_cloud_path(&p.to_string_lossy()))
                         .unwrap_or_else(|| "/".into());
+                    if is_cancelled(cancel_ref) {
+                        report.cancelled = true;
+                        break;
+                    }
+                    if let Some(old_id) = deferred_overwrites.get(&idx)
+                        && let Err(e) = driver.delete_files(std::slice::from_ref(old_id)).await
+                    {
+                        let msg = format!("洗版覆盖删除旧文件失败: {e}");
+                        report.errors.push(msg.clone());
+                        failed_reasons.insert(item.file.id.clone(), msg);
+                        continue;
+                    }
                     if src_parent != normalize_cloud_path(&dst_dir_id)
                         && let Err(e) = driver.move_files(&dst_dir_id, &[current_id]).await
                     {
@@ -1386,12 +1430,24 @@ impl OrganizerEngine {
                     }
                 }
                 for (idx, dst_dir_id) in in_place_renamed {
+                    if is_cancelled(cancel_ref) {
+                        report.cancelled = true;
+                        break;
+                    }
                     let item = &report.items[idx];
                     if failed_reasons.contains_key(&item.file.id) {
                         continue;
                     }
                     let needed_rename = item.file.name != item.target_name;
                     if needed_rename && !renamed_indices.contains(&idx) {
+                        continue;
+                    }
+                    if let Some(old_id) = deferred_overwrites.get(&idx)
+                        && let Err(e) = driver.delete_files(std::slice::from_ref(old_id)).await
+                    {
+                        let msg = format!("洗版覆盖删除旧文件失败: {e}");
+                        report.errors.push(msg.clone());
+                        failed_reasons.insert(item.file.id.clone(), msg);
                         continue;
                     }
                     succeeded_indices.insert(idx);
@@ -1409,7 +1465,13 @@ impl OrganizerEngine {
                     let entries = &moves_by_dir[&dst_id];
                     let pending: Vec<&(usize, String, String, String)> = entries
                         .iter()
-                        .filter(|(_, fid, _, _)| !failed_reasons.contains_key(fid))
+                        .filter(|(idx, fid, _, _)| {
+                            if failed_reasons.contains_key(fid) {
+                                return false;
+                            }
+                            let item = &report.items[*idx];
+                            item.file.name == item.target_name || renamed_indices.contains(idx)
+                        })
                         .collect();
                     if pending.is_empty() {
                         continue;
@@ -1425,8 +1487,34 @@ impl OrganizerEngine {
                             break;
                         }
                     }
-                    let pending_ids: Vec<String> =
-                        pending.iter().map(|(_, fid, _, _)| fid.clone()).collect();
+                    let mut ready_to_move: Vec<&(usize, String, String, String)> =
+                        Vec::with_capacity(pending.len());
+                    for entry in pending {
+                        let (idx, fid, _, _) = entry;
+                        if is_cancelled(cancel_ref) {
+                            report.cancelled = true;
+                            break;
+                        }
+                        if let Some(old_id) = deferred_overwrites.get(idx)
+                            && let Err(e) = driver.delete_files(std::slice::from_ref(old_id)).await
+                        {
+                            let msg = format!("洗版覆盖删除旧文件失败: {e}");
+                            report.errors.push(msg.clone());
+                            failed_reasons.insert(fid.clone(), msg);
+                            if is_fatal_cloud_err(&e) {
+                                break;
+                            }
+                            continue;
+                        }
+                        ready_to_move.push(entry);
+                    }
+                    if ready_to_move.is_empty() {
+                        continue;
+                    }
+                    let pending_ids: Vec<String> = ready_to_move
+                        .iter()
+                        .map(|(_, fid, _, _)| fid.clone())
+                        .collect();
                     if let Err(e) = driver.move_files(&dst_id, &pending_ids).await {
                         let msg = format!("move to {dst_id}: {e}");
                         report.errors.push(msg.clone());
@@ -1438,7 +1526,7 @@ impl OrganizerEngine {
                         }
                     } else {
                         move_calls_made += 1;
-                        for (idx, _, orig_path, target_path) in pending {
+                        for (idx, _, orig_path, target_path) in ready_to_move {
                             succeeded_indices.insert(*idx);
                             succeeded_parent_ids.insert(*idx, dst_id.clone());
                             mutated_paths.push(orig_path.clone());
@@ -1566,7 +1654,7 @@ impl OrganizerEngine {
                     quality: item.parsed.resolution.clone(),
                     source: item.parsed.source.clone(),
                     video_codec: item.parsed.video_codec.clone(),
-                    message,
+                    message: message.clone(),
                     manual_override: false,
                     created_at: String::new(),
                     updated_at: String::new(),
@@ -1585,6 +1673,23 @@ impl OrganizerEngine {
                         item.ambiguous_count,
                     )
                     .await;
+            }
+            if item.episode_plan_id > 0 {
+                let (plan_status, plan_target, plan_note) = match status.as_str() {
+                    "success" => ("completed", item.target_path.as_str(), ""),
+                    "skipped" => ("skipped", current_path.as_str(), message.as_str()),
+                    "needs_review" => ("needs_review", "", message.as_str()),
+                    _ => ("failed", "", message.as_str()),
+                };
+                mark_episode_plan_status(
+                    &self.store,
+                    &ep_plan_index,
+                    item.episode_plan_id,
+                    plan_status,
+                    plan_target,
+                    plan_note,
+                )
+                .await;
             }
         }
 
@@ -5223,5 +5328,304 @@ mod tests {
             .collect();
         assert!(!all_moved.contains(&"f_unrelated_tv".to_owned()));
         assert!(!all_moved.contains(&"f_unrelated_movie".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn cloud_organize_updates_episode_plan_status_and_target_path() {
+        struct EpPlanDriver {
+            files: Vec<VfsFile>,
+            moves: Mutex<Vec<(String, Vec<String>)>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for EpPlanDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "epplan115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                let norm = normalize_cloud_path(path);
+                if norm == "/Inbox" {
+                    Ok(VfsFile {
+                        id: "dir:inbox".into(),
+                        name: "Inbox".into(),
+                        path: norm,
+                        is_dir: true,
+                        ..Default::default()
+                    })
+                } else {
+                    Err(HexError::NotFound(norm))
+                }
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(self.files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("dir:{n}"))
+            }
+            async fn move_files(&self, dst: &str, ids: &[String]) -> Result<()> {
+                self.moves
+                    .lock()
+                    .unwrap()
+                    .push((dst.to_owned(), ids.to_vec()));
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let plan_key = "cloud-ep-plan-1";
+
+        store
+            .upsert_episode_plan(&DownloadEpisodePlanRow {
+                plan_key: plan_key.into(),
+                file_path: "/Inbox/Severance.S01E01.1080p.mkv".into(),
+                media_type: "tv".into(),
+                media_title: "Severance".into(),
+                source_season: 1,
+                source_episode: 1,
+                library_season: 1,
+                library_episode: 1,
+                selected: false,
+                organize_status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_episode_plan(&DownloadEpisodePlanRow {
+                plan_key: plan_key.into(),
+                file_path: "/Inbox/Severance.S01E02.1080p.mkv".into(),
+                media_type: "tv".into(),
+                media_title: "Severance".into(),
+                source_season: 1,
+                source_episode: 2,
+                library_season: 2,
+                library_episode: 4,
+                selected: true,
+                organize_status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let engine = OrganizerEngine::new(
+            store.clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_move_throttle(Duration::ZERO);
+        let drv = Arc::new(EpPlanDriver {
+            files: vec![
+                VfsFile {
+                    id: "f1".into(),
+                    parent_id: "dir:inbox".into(),
+                    name: "Severance.S01E01.1080p.mkv".into(),
+                    path: "/Inbox/Severance.S01E01.1080p.mkv".into(),
+                    size: 2_000_000_000,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f2".into(),
+                    parent_id: "dir:inbox".into(),
+                    name: "Severance.S01E02.1080p.mkv".into(),
+                    path: "/Inbox/Severance.S01E02.1080p.mkv".into(),
+                    size: 2_000_000_000,
+                    ..Default::default()
+                },
+            ],
+            moves: Mutex::new(Vec::new()),
+        });
+
+        let rep = engine
+            .organize_with_options(
+                drv,
+                "cloud-ep-plan",
+                "/Inbox",
+                false,
+                OrganizeRunOptions {
+                    plan_key: Some(plan_key.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep.succeeded, 1);
+        assert_eq!(rep.skipped, 1);
+
+        let plans = store.list_episode_plans_for_target(plan_key, 0).await.unwrap();
+        let p1 = plans.iter().find(|p| p.source_episode == 1).unwrap();
+        let p2 = plans.iter().find(|p| p.source_episode == 2).unwrap();
+        assert_eq!(p1.organize_status, "skipped");
+        assert_eq!(p2.organize_status, "completed");
+        assert!(
+            p2.target_path.ends_with("S02E04.mkv"),
+            "expected completed target_path with remapped S02E04, got {}",
+            p2.target_path
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_organize_overwrite_existing_does_not_delete_existing_file_when_batch_rename_fails()
+    {
+        struct FailingRenameOverwriteDriver {
+            existing_target_dir: String,
+            existing_target_files: Vec<VfsFile>,
+            source_files: Vec<VfsFile>,
+            deletes: Mutex<Vec<String>>,
+            moves: Mutex<Vec<(String, Vec<String>)>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for FailingRenameOverwriteDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "failrename115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                let norm = normalize_cloud_path(path);
+                if norm == "/Inbox" || norm == self.existing_target_dir {
+                    Ok(VfsFile {
+                        id: format!("dir:{norm}"),
+                        name: norm.clone(),
+                        path: norm,
+                        is_dir: true,
+                        ..Default::default()
+                    })
+                } else {
+                    Err(HexError::NotFound(norm))
+                }
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                if dir_id == format!("dir:{}", self.existing_target_dir) {
+                    Ok(self.existing_target_files.clone())
+                } else {
+                    Ok(vec![])
+                }
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(self.source_files.clone())
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, n: &str) -> Result<String> {
+                Ok(format!("dir:new:{n}"))
+            }
+            async fn move_files(&self, dst: &str, ids: &[String]) -> Result<()> {
+                self.moves
+                    .lock()
+                    .unwrap()
+                    .push((dst.to_owned(), ids.to_vec()));
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Err(HexError::upstream("simulated batch_rename failure"))
+            }
+            async fn delete_files(&self, ids: &[String]) -> Result<()> {
+                self.deletes.lock().unwrap().extend(ids.iter().cloned());
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let engine = OrganizerEngine::new(
+            db.store().clone(),
+            EventBus::new(16),
+            OrganizerConfig::default(),
+        )
+        .with_move_throttle(Duration::ZERO);
+        let drv = Arc::new(FailingRenameOverwriteDriver {
+            existing_target_dir: "/Media/Movies/Inception (2010)".into(),
+            existing_target_files: vec![VfsFile {
+                id: "fid-existing-live".into(),
+                parent_id: "dir:/Media/Movies/Inception (2010)".into(),
+                name: "Inception (2010).mkv".into(),
+                path: "/Media/Movies/Inception (2010)/Inception (2010).mkv".into(),
+                size: 4_000_000_000,
+                sha1: "AAA111".into(),
+                ..Default::default()
+            }],
+            source_files: vec![VfsFile {
+                id: "fid-upgrade".into(),
+                parent_id: "dir:/Inbox".into(),
+                name: "Inception.2010.2160p.REMUX.mkv".into(),
+                path: "/Inbox/Inception.2010.2160p.REMUX.mkv".into(),
+                size: 8_000_000_000,
+                sha1: "BBB222".into(),
+                ..Default::default()
+            }],
+            deletes: Mutex::new(Vec::new()),
+            moves: Mutex::new(Vec::new()),
+        });
+
+        let rep = engine
+            .organize_with_options(
+                drv.clone(),
+                "overwrite-rename-fail",
+                "/Inbox",
+                false,
+                OrganizeRunOptions {
+                    overwrite_existing: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rep.succeeded, 0);
+        assert_eq!(rep.failed, 1);
+        assert!(
+            drv.deletes.lock().unwrap().is_empty(),
+            "existing library file MUST NOT be deleted when batch_rename fails"
+        );
+        assert!(
+            drv.moves.lock().unwrap().is_empty(),
+            "failed rename item MUST NOT be moved"
+        );
     }
 }

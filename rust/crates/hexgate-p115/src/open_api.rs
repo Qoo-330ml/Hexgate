@@ -78,6 +78,10 @@ pub struct OpenTokenBundle {
 pub struct Open115TokenSnapshot {
     pub access_token: String,
     pub refresh_token: String,
+    /// Pre-refresh `refresh_token` captured immediately before rotation so callers matching
+    /// unnamed accounts by `refresh_token` can locate the previous config slot.
+    #[serde(default)]
+    pub previous_refresh_token: String,
     pub expires_at: i64,
 }
 
@@ -434,6 +438,7 @@ impl Open115Client {
         Open115TokenSnapshot {
             access_token: t.access_token.clone(),
             refresh_token: t.refresh_token.clone(),
+            previous_refresh_token: String::new(),
             expires_at,
         }
     }
@@ -822,6 +827,7 @@ impl Open115Client {
         if rt.trim().is_empty() {
             return Err(HexError::Auth("115 open refresh_token is empty".into()));
         }
+        let previous_refresh_token = rt.clone();
         self.pace_and_charge(RequestPriority::Foreground).await?;
         let url = format!("{}/open/refreshToken", self.auth_base);
         let started = Instant::now();
@@ -845,6 +851,17 @@ impl Open115Client {
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
         let json = self.observe_upstream_result(parse_open_json(status, &body))?;
+        if let Err(err) = self.observe_upstream_result(check_open_ok(&json)) {
+            self.trace_open_http(
+                "POST",
+                "/open/refreshToken",
+                status,
+                started,
+                false,
+                err.to_string(),
+            );
+            return Err(err);
+        }
         let data = json.get("data").unwrap_or(&json);
         let access = json_str(data.get("access_token"));
         let refresh = {
@@ -892,6 +909,7 @@ impl Open115Client {
             let snap = Open115TokenSnapshot {
                 access_token: access.clone(),
                 refresh_token: refresh.clone(),
+                previous_refresh_token,
                 expires_at,
             };
             hook(&snap);
@@ -1789,6 +1807,7 @@ mod tests {
             assert_eq!(snaps.len(), 1);
             assert_eq!(snaps[0].access_token, "rot_at_2");
             assert_eq!(snaps[0].refresh_token, "rot_rt_2");
+            assert_eq!(snaps[0].previous_refresh_token, "old_rt");
             assert!(snaps[0].expires_at > chrono::Utc::now().timestamp());
         }
 
@@ -2000,5 +2019,84 @@ mod tests {
         assert_eq!(client.cached_user_id().as_deref(), Some("777888"));
         assert!(client.matches_cookie_uid(777888));
         assert!(!client.matches_cookie_uid(999999));
+    }
+
+    #[tokio::test]
+    async fn refresh_access_token_populates_previous_refresh_token_and_classifies_http_200_errors()
+    {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_c = mode.clone();
+        let app = Router::new().route(
+            "/open/refreshToken",
+            post(move || {
+                let m = mode_c.clone();
+                async move {
+                    match m.load(Ordering::SeqCst) {
+                        0 => Json(json!({
+                            "state": true,
+                            "code": 0,
+                            "data": {
+                                "access_token": "new_at_1",
+                                "refresh_token": "new_rt_1",
+                                "expires_in": 7200
+                            }
+                        })),
+                        _ => Json(json!({
+                            "state": false,
+                            "code": 429,
+                            "message": "请求过于频繁，请稍后再试"
+                        })),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://{addr}");
+
+        // 1. Successful rotation emits both previous_refresh_token (old) and refresh_token (new)
+        let snaps: Arc<parking_lot::Mutex<Vec<Open115TokenSnapshot>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let snaps_c = snaps.clone();
+        let client_ok = Open115Client::new("initial_at", "initial_rt")
+            .unwrap()
+            .with_base_urls(&base, &base, &base)
+            .with_token_refresh_hook(Arc::new(move |snap| {
+                snaps_c.lock().push(snap.clone());
+            }));
+        let (at, rt) = client_ok.refresh_access_token().await.unwrap();
+        assert_eq!(at, "new_at_1");
+        assert_eq!(rt, "new_rt_1");
+        {
+            let recorded = snaps.lock();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].previous_refresh_token, "initial_rt");
+            assert_eq!(recorded[0].refresh_token, "new_rt_1");
+            assert_eq!(recorded[0].access_token, "new_at_1");
+        }
+
+        // 2. HTTP 200 JSON rate-limit error is classified as HexError::RateLimited (not Auth)
+        //    and triggers background cooldown in AccountBudgetRegistry via observe_upstream_result!
+        mode.store(1, Ordering::SeqCst);
+        let budgets = AccountBudgetRegistry::new();
+        let client_rl = Open115Client::new("at_2", "rt_2")
+            .unwrap()
+            .with_base_urls(&base, &base, &base)
+            .with_budget_and_limit(budgets.clone(), "uid:refresh_rl", 10);
+
+        let err = client_rl.refresh_access_token().await.unwrap_err();
+        assert!(
+            matches!(err, HexError::RateLimited(_)),
+            "expected HexError::RateLimited, got {err:?}"
+        );
+        assert!(
+            budgets.snapshot("uid:refresh_rl").background_blocked,
+            "HTTP 200 rate-limit during refresh must trigger budget cooldown"
+        );
     }
 }

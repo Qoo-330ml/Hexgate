@@ -1281,12 +1281,12 @@ async fn wave13_hexpool_purity_filter_scanner_strm_ingest_and_404_auto_disable()
         Err("sample_or_extra")
     );
     assert_eq!(
-        filter.is_pure_media_file("Anime.NCOP01.mkv", "/Anime/Anime.NCOP01.mkv", big),
-        Err("sample_or_extra")
+        filter.is_pure_media_file("Anime.NCOP01.mkv", "/Anime/NCOP/Anime.NCOP01.mkv", big),
+        Err("extras_or_sample_dir")
     );
     assert_eq!(
-        filter.is_pure_media_file("Anime.NCED02.mkv", "/Anime/Anime.NCED02.mkv", big),
-        Err("sample_or_extra")
+        filter.is_pure_media_file("Anime.NCED02.mkv", "/Anime/NCED/Anime.NCED02.mkv", big),
+        Err("extras_or_sample_dir")
     );
     assert_eq!(
         filter.is_pure_media_file("Preview.mp4", "/Movies/Preview.mp4", big),
@@ -1438,6 +1438,7 @@ async fn wave13_hexpool_purity_filter_scanner_strm_ingest_and_404_auto_disable()
             publish_driver: "115-a".into(),
             min_file_size_mb: 50,
             exclude_samples: true,
+            only_recognized_media: true,
             ..Default::default()
         })
         .with_assist_driver(scan_drv.clone());

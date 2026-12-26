@@ -878,7 +878,7 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     assert_eq!(pay.expire_unpaid_orders(10).await.unwrap(), 1);
     assert_eq!(
         pay.get_order(&late_ord.order_id).await.unwrap().unwrap().pay_status,
-        "closed"
+        "expired"
     );
     let mut late_xor = BTreeMap::new();
     late_xor.insert("aoid".into(), "aoid_late_1".into());

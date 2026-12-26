@@ -2012,7 +2012,9 @@ async fn emby_webhook_event(
             let bg_state = state.clone();
             let reason_owned = reason.to_owned();
             tokio::spawn(async move {
-                if (meta.imdb_id.trim().is_empty() || meta.tmdb_id <= 0)
+                if (!meta.series_id.trim().is_empty()
+                    || meta.imdb_id.trim().is_empty()
+                    || meta.tmdb_id <= 0)
                     && enrich_segment_meta_with_parent_ids(&bg_state, &mut meta).await
                 {
                     let _ = worker.enqueue(&meta, &reason_owned, priority, false).await;
@@ -2510,25 +2512,33 @@ async fn emby_webhook_event(
             if allow_heal {
                 let mut cached_sources: Vec<String> = Vec::new();
                 if !item_id.is_empty() {
-                    if let Some((_, (src, _))) = state.emby_source_cache.remove(&item_id) {
-                        cached_sources.push(src);
-                    }
-                    let prefix = format!("{item_id}|");
-                    let extra_keys: Vec<String> = state
+                    let matching_keys: Vec<String> = state
                         .emby_source_cache
                         .iter()
-                        .filter(|e| e.key().starts_with(&prefix))
+                        .filter(|e| crate::emby_proxy::key_matches_emby_item_id(e.key(), &item_id))
                         .map(|e| e.key().clone())
                         .collect();
-                    for k in extra_keys {
+                    for k in matching_keys {
                         if let Some((_, (src, _))) = state.emby_source_cache.remove(&k) {
                             cached_sources.push(src);
                         }
                     }
-                    if let Ok(Some(db_cached)) = state.store.get_emby_path_cache(&item_id).await {
-                        cached_sources.push(db_cached);
+                    let mut db_keys = vec![crate::emby_proxy::scoped_emby_item_key(&emby_cfg.url, &item_id)];
+                    if !db_keys.iter().any(|k| k == &item_id) {
+                        db_keys.push(item_id.clone());
                     }
-                    let _ = state.store.delete_emby_path_cache(&item_id).await;
+                    for srv in &emby_cfg.additional_servers {
+                        let sk = crate::emby_proxy::scoped_emby_item_key(&srv.url, &item_id);
+                        if !db_keys.iter().any(|k| k == &sk) {
+                            db_keys.push(sk);
+                        }
+                    }
+                    for dk in db_keys {
+                        if let Ok(Some(db_cached)) = state.store.get_emby_path_cache(&dk).await {
+                            cached_sources.push(db_cached);
+                        }
+                        let _ = state.store.delete_emby_path_cache(&dk).await;
+                    }
                 }
 
                 let mut resolved_pick_code: Option<String> = None;
@@ -2774,7 +2784,7 @@ async fn list_emby_libraries(_auth: AdminAuth, State(state): State<AppState>) ->
             })
         })
         .collect();
-    Json(json!({ "items": items })).into_response()
+    Json(json!({ "items": &items, "data": &items })).into_response()
 }
 
 const MAX_PROXY_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -3472,13 +3482,16 @@ async fn sync_emby_shadow_episodes_parity(
             &ep.media_source_paths,
         )
         .await
-            && state
+        {
+            let scoped_key = crate::emby_proxy::scoped_emby_item_key(&emby_cfg.url, &ep.id);
+            if state
                 .store
-                .upsert_emby_path_cache(&ep.id, &cache_val)
+                .upsert_emby_path_cache(&scoped_key, &cache_val)
                 .await
                 .is_ok()
-        {
-            path_cache_updated += 1;
+            {
+                path_cache_updated += 1;
+            }
         }
 
         let ep_start = ep.index_number;
@@ -3544,13 +3557,16 @@ async fn sync_emby_shadow_episodes_parity(
             &mv.media_source_paths,
         )
         .await
-            && state
+        {
+            let scoped_key = crate::emby_proxy::scoped_emby_item_key(&emby_cfg.url, &mv.id);
+            if state
                 .store
-                .upsert_emby_path_cache(&mv.id, &cache_val)
+                .upsert_emby_path_cache(&scoped_key, &cache_val)
                 .await
                 .is_ok()
-        {
-            path_cache_updated += 1;
+            {
+                path_cache_updated += 1;
+            }
         }
 
         total_scanned += 1;
@@ -6117,29 +6133,54 @@ async fn register_public_invite(
         }
     }
 
-    // Atomically increment `used_count` BEFORE remote provisioning (Audit 6.6 & P0-7 expiry guard)
+    // Atomically validate expiry (via compat parser for Go/GORM timestamps) and increment
+    // `used_count` inside an IMMEDIATE transaction BEFORE remote provisioning (Audit 6.6 & D5-P2-7).
     let now = Utc::now();
     let now_iso = now.to_rfc3339();
-    let claimed = match sqlx::query(
-        r#"UPDATE emby_invites
-           SET used_count = used_count + 1,
-               is_active = CASE WHEN max_uses > 0 AND used_count + 1 >= max_uses THEN 0 ELSE is_active END,
-               used_at = ?,
-               updated_at = ?
-           WHERE code = ?
-             AND is_active = 1
-             AND (max_uses <= 0 OR used_count < max_uses)
-             AND (expires_at = '' OR expires_at > ?)"#,
-    )
-    .bind(&now_iso)
-    .bind(&now_iso)
-    .bind(&inv.code)
-    .bind(&now_iso)
-    .execute(state.store.pool())
-    .await
-    {
-        Ok(r) => r.rows_affected(),
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let claim_res: Result<u64, String> = async {
+        let mut tx = state
+            .store
+            .begin_immediate()
+            .await
+            .map_err(|e| e.to_string())?;
+        let current_exp: Option<(String,)> =
+            sqlx::query_as("SELECT expires_at FROM emby_invites WHERE code = ? LIMIT 1")
+                .bind(&inv.code)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        let Some((raw_expires_at,)) = current_exp else {
+            return Ok(0);
+        };
+        let trimmed_exp = raw_expires_at.trim();
+        if !trimmed_exp.is_empty()
+            && hexgate_db::parse_compat_timestamp(trimmed_exp).is_some_and(|dt| dt <= now)
+        {
+            return Ok(0);
+        }
+        let r = sqlx::query(
+            r#"UPDATE emby_invites
+               SET used_count = used_count + 1,
+                   is_active = CASE WHEN max_uses > 0 AND used_count + 1 >= max_uses THEN 0 ELSE is_active END,
+                   used_at = ?,
+                   updated_at = ?
+               WHERE code = ?
+                 AND is_active = 1
+                 AND (max_uses <= 0 OR used_count < max_uses)"#,
+        )
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .bind(&inv.code)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(r.rows_affected())
+    }
+    .await;
+    let claimed = match claim_res {
+        Ok(n) => n,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     if claimed == 0 {
         return api_err(StatusCode::GONE, "该邀请链接已用完、过期或已失效");
@@ -6305,7 +6346,7 @@ async fn enrich_segment_meta_with_parent_ids(
         state.services.segments.update_emby_config(emby_cfg);
     }
 
-    let detail = if !meta.item_id.trim().is_empty() {
+    let mut detail = if !meta.item_id.trim().is_empty() {
         match client.get_item_detail(meta.item_id.trim()).await {
             Ok(Some(d)) => d,
             _ => {
@@ -6347,6 +6388,9 @@ async fn enrich_segment_meta_with_parent_ids(
     } else {
         return false;
     };
+    if detail.series_id.trim().is_empty() && !meta.series_id.trim().is_empty() {
+        detail.series_id = meta.series_id.trim().to_owned();
+    }
 
     let mut changed = false;
     if meta.series_id.trim().is_empty() && !detail.series_id.trim().is_empty() {
@@ -6380,21 +6424,22 @@ async fn enrich_segment_meta_with_parent_ids(
         .resolve_episode_external_ids(&detail)
         .await
     {
-        if meta.imdb_id.trim().is_empty() && !resolved.imdb_id.is_empty() {
+        if !resolved.imdb_id.is_empty() && meta.imdb_id != resolved.imdb_id {
             meta.imdb_id = resolved.imdb_id;
             changed = true;
         }
-        if meta.tmdb_id <= 0 && resolved.tmdb_id > 0 {
+        if resolved.tmdb_id > 0 && meta.tmdb_id != resolved.tmdb_id {
             meta.tmdb_id = resolved.tmdb_id;
             changed = true;
         }
-        if meta.tvdb_id <= 0 && resolved.tvdb_id > 0 {
+        if resolved.tvdb_id > 0 && meta.tvdb_id != resolved.tvdb_id {
             meta.tvdb_id = resolved.tvdb_id;
             changed = true;
         }
     }
 
     if changed {
+        meta.series_key.clear();
         meta.series_key = meta.canonical_series_key();
     }
     changed
@@ -6607,12 +6652,12 @@ async fn build_circuit_views(state: &AppState) -> Vec<Value> {
 fn segment_config_view(cfg: &hexgate_core::MediaSegmentsConfig) -> Value {
     json!({
         "enabled": cfg.enabled,
-        "introdb_enabled": cfg.introdb_enabled,
+        "introdb_enabled": cfg.enabled && cfg.introdb_enabled,
         "introdb_base_url": cfg.effective_introdb_base_url(),
-        "todb_enabled": cfg.todb_enabled,
+        "todb_enabled": cfg.is_todb_enabled(),
         "todb_base_url": cfg.effective_theintrodb_base_url(),
         "todb_api_key_set": !cfg.todb_api_key.trim().is_empty(),
-        "merge_chapters": cfg.merge_chapters,
+        "merge_chapters": cfg.enabled && cfg.merge_chapters,
     })
 }
 
@@ -6926,7 +6971,10 @@ async fn emby_segments_recheck(
     if is_explicit && targets.len() == 1 {
         let meta = &mut targets[0];
         state.services.segments.invalidate_item_cache(&meta.item_id);
-        if meta.imdb_id.trim().is_empty() || meta.tmdb_id <= 0 {
+        if !meta.series_id.trim().is_empty()
+            || meta.imdb_id.trim().is_empty()
+            || meta.tmdb_id <= 0
+        {
             enrich_segment_meta_with_parent_ids(&state, meta).await;
         }
         return match state.services.segments.manual_recheck(meta).await {
@@ -6957,7 +7005,10 @@ async fn emby_segments_recheck(
         let mut rechecked_ids = Vec::new();
         for meta in &mut targets {
             state.services.segments.invalidate_item_cache(&meta.item_id);
-            if meta.imdb_id.trim().is_empty() || meta.tmdb_id <= 0 {
+            if !meta.series_id.trim().is_empty()
+                || meta.imdb_id.trim().is_empty()
+                || meta.tmdb_id <= 0
+            {
                 enrich_segment_meta_with_parent_ids(&state, meta).await;
             }
             match state.services.segments.manual_recheck(meta).await {
@@ -7010,7 +7061,10 @@ async fn emby_segments_recheck(
                 .services
                 .segments
                 .invalidate_item_cache(&meta.item_id);
-            if meta.imdb_id.trim().is_empty() || meta.tmdb_id <= 0 {
+            if !meta.series_id.trim().is_empty()
+                || meta.imdb_id.trim().is_empty()
+                || meta.tmdb_id <= 0
+            {
                 enrich_segment_meta_with_parent_ids(&bg_state, &mut meta).await;
             }
             match bg_state.services.segments.manual_recheck(&meta).await {
@@ -7690,11 +7744,12 @@ mod tests {
         assert_eq!(sync_res["episodes_upserted"], 4); // 2 episodes + 2 movies
         assert_eq!(sync_res["path_cache_updated"], 2);
 
-        // Verify cloud paths written to `emby_path_cache` and local non-STRM video was NOT written
+        // Verify cloud paths written to `emby_path_cache` (scoped by upstream URL) and local non-STRM video was NOT written
+        let emby_base = state.config.read().emby.url.clone();
         assert_eq!(
             state
                 .store
-                .get_emby_path_cache("ep-recent-1")
+                .get_emby_path_cache(&crate::emby_proxy::scoped_emby_item_key(&emby_base, "ep-recent-1"))
                 .await
                 .unwrap()
                 .as_deref(),
@@ -7703,7 +7758,7 @@ mod tests {
         assert_eq!(
             state
                 .store
-                .get_emby_path_cache("mov-recent-1")
+                .get_emby_path_cache(&crate::emby_proxy::scoped_emby_item_key(&emby_base, "mov-recent-1"))
                 .await
                 .unwrap()
                 .as_deref(),
@@ -7711,7 +7766,7 @@ mod tests {
         );
         assert!(state
             .store
-            .get_emby_path_cache("ep-old-2")
+            .get_emby_path_cache(&crate::emby_proxy::scoped_emby_item_key(&emby_base, "ep-old-2"))
             .await
             .unwrap()
             .is_none());
@@ -8640,5 +8695,383 @@ mod tests {
                 .contains_key("dav_other|/Movies/Keep.mkv|Infuse"),
             "early-stop self-heal must NOT evict unrelated non-115 storage entries"
         );
+    }
+
+    #[tokio::test]
+    async fn d6_p1_4_emby_libraries_returns_both_items_and_data() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let mock_emby = Router::new().route(
+            "/Library/VirtualFolders",
+            get(|| async {
+                Json(json!([
+                    {
+                        "ItemId": "lib-movies",
+                        "Name": "Movies",
+                        "Locations": ["/media/movies"],
+                        "CollectionType": "movies"
+                    },
+                    {
+                        "ItemId": "lib-tv",
+                        "Name": "TV Shows",
+                        "Locations": ["/media/tv"],
+                        "CollectionType": "tvshows"
+                    }
+                ]))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "lib-key".into();
+        }
+
+        let (st, resp) = send_json(&app, "GET", "/api/emby/libraries", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "libraries response: {resp}");
+        assert_eq!(resp["items"].as_array().unwrap().len(), 2);
+        assert_eq!(resp["data"], resp["items"]);
+        assert_eq!(resp["data"][0]["id"], "lib-movies");
+        assert_eq!(resp["data"][0]["name"], "Movies");
+        assert_eq!(resp["data"][1]["id"], "lib-tv");
+    }
+
+    #[tokio::test]
+    async fn d1_p1_6_webhook_and_enrich_override_episode_ids_with_parent_series_ids() {
+        let (_dir, state, app, _tok) = setup_test_app().await;
+
+        let mock_server = Router::new()
+            .route(
+                "/Items",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let ids = q.get("Ids").cloned().unwrap_or_default();
+                    if ids.contains("ser-parent-bb") {
+                        Json(json!({
+                            "Items": [{
+                                "Id": "ser-parent-bb",
+                                "Type": "Series",
+                                "Name": "Breaking Bad",
+                                "ProviderIds": {
+                                    "Imdb": "tt0903747",
+                                    "Tmdb": "1396",
+                                    "Tvdb": "81189"
+                                }
+                            }]
+                        }))
+                    } else {
+                        Json(json!({
+                            "Items": [{
+                                "Id": ids,
+                                "Type": "Episode",
+                                "Name": "Pilot",
+                                "SeriesId": "ser-parent-bb",
+                                "SeriesName": "Breaking Bad",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 1,
+                                "RunTimeTicks": 35_000_000_000_i64,
+                                "ProviderIds": {
+                                    "Imdb": "tt9999999",
+                                    "Tmdb": "99999",
+                                    "Tvdb": "77777"
+                                }
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/segments",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    if q.get("imdb_id").map(String::as_str) == Some("tt0903747") {
+                        Json(json!({
+                            "intro": { "start_ms": 10_000, "end_ms": 42_000, "confidence": 0.99 }
+                        }))
+                    } else {
+                        Json(json!({}))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_server).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "wk-d1-p1-6".into();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "emby-seg-key".into();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.introdb_enabled = true;
+            cfg.emby.media_segments.introdb_base_url = format!("http://{addr}");
+            cfg.emby.media_segments.todb_enabled = false;
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // 1. Direct `enrich_segment_meta_with_parent_ids` must overwrite episode-level IDs
+        let mut meta = SegmentItemMeta {
+            item_id: "ep-bb-direct".into(),
+            item_type: "Episode".into(),
+            series_id: "ser-parent-bb".into(),
+            series_key: "tmdb:99999".into(),
+            series_name: "Breaking Bad".into(),
+            episode_name: "Pilot".into(),
+            imdb_id: "tt9999999".into(),
+            tmdb_id: 99999,
+            tvdb_id: 77777,
+            season_number: 1,
+            episode_number: 1,
+            run_time_ms: 0,
+        };
+        assert!(enrich_segment_meta_with_parent_ids(&state, &mut meta).await);
+        assert_eq!(meta.imdb_id, "tt0903747");
+        assert_eq!(meta.tmdb_id, 1396);
+        assert_eq!(meta.tvdb_id, 81189);
+        assert_eq!(meta.series_key, "tmdb:1396");
+
+        // 2. Episode webhook carrying episode-level IMDb/TMDB must still enrich with parent Series IDs
+        let (st, resp) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-d1-p1-6",
+            None,
+            Some(json!({
+                "Event": "playback.start",
+                "User": { "Id": "u-bb", "Name": "tester" },
+                "Session": { "Id": "sess-bb" },
+                "Item": {
+                    "Id": "ep-bb-webhook",
+                    "Name": "Pilot",
+                    "Type": "Episode",
+                    "SeriesId": "ser-parent-bb",
+                    "SeriesName": "Breaking Bad",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 1,
+                    "ProviderIds": {
+                        "Imdb": "tt9999999",
+                        "Tmdb": "99999"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "webhook failed: {resp}");
+        assert_eq!(resp["segment_enqueued"], true);
+
+        let mut resolved_row: Option<(String, i64)> = None;
+        for _ in 0..80 {
+            let row: Option<(String, i64)> = sqlx::query_as(
+                "SELECT imdb_id, tmdb_id FROM segment_backfill_queue WHERE item_id = 'ep-bb-webhook'",
+            )
+            .fetch_optional(state.store.pool())
+            .await
+            .unwrap();
+            if let Some((imdb, tmdb)) = row
+                && imdb == "tt0903747"
+                && tmdb == 1396
+            {
+                resolved_row = Some((imdb, tmdb));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            resolved_row,
+            Some(("tt0903747".into(), 1396)),
+            "webhook backfill must override episode-level IDs with parent Series IDs"
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_p2_4_segment_config_view_reports_effective_enabled_flags() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.media_segments.enabled = true;
+            cfg.emby.media_segments.introdb_enabled = true;
+            cfg.emby.media_segments.todb_enabled = false;
+            cfg.emby.media_segments.todb_api_key = "todb-secret-key".into();
+            cfg.emby.media_segments.merge_chapters = true;
+        }
+
+        let (st, resp) =
+            send_json(&app, "GET", "/api/emby/segments/status", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resp["config"]["enabled"], true);
+        assert_eq!(resp["config"]["introdb_enabled"], true);
+        assert_eq!(resp["config"]["todb_enabled"], true);
+        assert_eq!(resp["config"]["todb_api_key_set"], true);
+        assert_eq!(resp["config"]["merge_chapters"], true);
+
+        let todb_circuit = resp["circuits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["source"] == "todb")
+            .unwrap();
+        assert_eq!(todb_circuit["enabled"], resp["config"]["todb_enabled"]);
+
+        // When master switch `enabled` is false, all effective flags must report false
+        let disabled_cfg = hexgate_core::MediaSegmentsConfig {
+            enabled: false,
+            introdb_enabled: true,
+            todb_enabled: true,
+            todb_api_key: "todb-secret-key".into(),
+            merge_chapters: true,
+            ..Default::default()
+        };
+        let view = segment_config_view(&disabled_cfg);
+        assert_eq!(view["enabled"], false);
+        assert_eq!(view["introdb_enabled"], false);
+        assert_eq!(view["todb_enabled"], false);
+        assert_eq!(view["merge_chapters"], false);
+    }
+
+    #[tokio::test]
+    async fn d5_p2_7_register_invite_accepts_go_format_same_day_future_timestamp() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let mock_emby = Router::new()
+            .route("/Users", get(|| async { Json(json!([])) }))
+            .route(
+                "/Users/New",
+                post(|Json(body): Json<Value>| async move {
+                    let name = body["Name"].as_str().unwrap_or("u");
+                    Json(json!({ "Id": format!("emby-{name}"), "Name": name }))
+                }),
+            )
+            .route(
+                "/Users/{uid}",
+                get(|AxumPath(uid): AxumPath<String>| async move {
+                    Json(json!({
+                        "Id": uid,
+                        "Name": "u",
+                        "Policy": { "IsDisabled": false, "EnableAllFolders": true }
+                    }))
+                }),
+            )
+            .route(
+                "/Users/{uid}/Password",
+                post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/Users/{uid}/Policy",
+                post(|| async { StatusCode::NO_CONTENT }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "emby-key".into();
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let (st, created) = send_json(
+            &app,
+            "POST",
+            "/api/emby/invites",
+            Some(&tok),
+            Some(json!({ "max_uses": 5, "valid_hours": 24 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let raw_token = created["invite_token"].as_str().unwrap().to_owned();
+        let code = created["code"].as_str().unwrap().to_owned();
+
+        // 1. Go/GORM `+08:00` space-separated future timestamp must be accepted
+        let tz8 = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let go_cst_future = (Utc::now() + ChronoDuration::hours(1))
+            .with_timezone(&tz8)
+            .format("%Y-%m-%d %H:%M:%S+08:00")
+            .to_string();
+        sqlx::query("UPDATE emby_invites SET expires_at = ? WHERE code = ?")
+            .bind(&go_cst_future)
+            .bind(&code)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+
+        let (st_cst, res_cst) = send_json(
+            &app,
+            "POST",
+            &format!("/api/public/emby-invites/{raw_token}/register"),
+            None,
+            Some(json!({ "username": "go_cst_user", "password": "Password123!" })),
+        )
+        .await;
+        assert_eq!(st_cst, StatusCode::OK, "Go +08:00 future timestamp failed: {res_cst}");
+
+        // 2. Same-day space-separated future timestamp whose string is lexicographically < UTC RFC3339
+        let now_utc = Utc::now();
+        let future_utc = now_utc + ChronoDuration::minutes(30);
+        let go_same_day_future = if future_utc.date_naive() == now_utc.date_naive() {
+            future_utc.format("%Y-%m-%d %H:%M:%S+00:00").to_string()
+        } else {
+            let tz_minus2 = chrono::FixedOffset::west_opt(2 * 3600).unwrap();
+            future_utc
+                .with_timezone(&tz_minus2)
+                .format("%Y-%m-%d %H:%M:%S-02:00")
+                .to_string()
+        };
+        assert!(
+            go_same_day_future < now_utc.to_rfc3339(),
+            "test fixture must trigger the old lexicographical bug"
+        );
+        sqlx::query("UPDATE emby_invites SET expires_at = ? WHERE code = ?")
+            .bind(&go_same_day_future)
+            .bind(&code)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+
+        let (st_same_day, res_same_day) = send_json(
+            &app,
+            "POST",
+            &format!("/api/public/emby-invites/{raw_token}/register"),
+            None,
+            Some(json!({ "username": "go_same_day_user", "password": "Password123!" })),
+        )
+        .await;
+        assert_eq!(
+            st_same_day,
+            StatusCode::OK,
+            "same-day Go-format future timestamp must NOT be rejected: {res_same_day}"
+        );
+
+        // 3. Go/GORM `+08:00` past timestamp must still be rejected with 410 Gone
+        let go_cst_past = (Utc::now() - ChronoDuration::minutes(5))
+            .with_timezone(&tz8)
+            .format("%Y-%m-%d %H:%M:%S+08:00")
+            .to_string();
+        sqlx::query("UPDATE emby_invites SET expires_at = ? WHERE code = ?")
+            .bind(&go_cst_past)
+            .bind(&code)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+
+        let (st_past, _) = send_json(
+            &app,
+            "POST",
+            &format!("/api/public/emby-invites/{raw_token}/register"),
+            None,
+            Some(json!({ "username": "go_past_user", "password": "Password123!" })),
+        )
+        .await;
+        assert_eq!(st_past, StatusCode::GONE);
     }
 }

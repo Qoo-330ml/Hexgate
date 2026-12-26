@@ -806,7 +806,8 @@ struct Non115InflightGuard {
 
 impl Drop for Non115InflightGuard {
     fn drop(&mut self) {
-        self.map.remove(&self.key);
+        self.map
+            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.notify));
         self.notify.notify_waiters();
     }
 }
@@ -1147,6 +1148,22 @@ pub(crate) async fn resolve_source_with_context(
                     && let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name)
                 {
                     return Ok(hit);
+                }
+                // D1-P2-1: Verify the leader is still the active entry in `non115_inflight` AFTER
+                // `enable()`. If the leader already removed itself (e.g. finished/failed before
+                // we registered), immediately retry instead of stalling for 30s on `notified`!
+                let still_inflight = state
+                    .non115_inflight
+                    .get(&sf_key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur.value(), &notify));
+                if !still_inflight {
+                    if let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name) {
+                        return Ok(hit);
+                    }
+                    if wait_round == 1 {
+                        break;
+                    }
+                    continue;
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(30), notified).await;
                 if let Some(hit) = lookup_non115_cache(state, &cache_key, driver_name) {
@@ -2605,6 +2622,181 @@ mod tests {
             cl,
             Some(CDN_FAILURE_BODY_PEEK),
             "Content-Length MUST match the truncated peeked 403 body length"
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_p2_1_non115_singleflight_guard_drop_and_early_leader_exit_no_stall() {
+        use async_trait::async_trait;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use hexgate_db::Database;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Guard drop MUST NOT remove a newer leader that replaced the map entry!
+        let map: Arc<DashMap<String, Arc<tokio::sync::Notify>>> = Arc::new(DashMap::new());
+        let key = "sf-key-guard-test".to_owned();
+        let notify_old = Arc::new(tokio::sync::Notify::new());
+        let notify_new = Arc::new(tokio::sync::Notify::new());
+        map.insert(key.clone(), notify_old.clone());
+        let old_guard = Non115InflightGuard {
+            map: map.clone(),
+            key: key.clone(),
+            notify: notify_old,
+        };
+        // Simulate newer leader taking over the key
+        map.insert(key.clone(), notify_new.clone());
+        drop(old_guard);
+        let remaining = map
+            .get(&key)
+            .expect("dropping old guard must NOT remove newer leader's entry");
+        assert!(
+            Arc::ptr_eq(remaining.value(), &notify_new),
+            "remaining entry must still be notify_new"
+        );
+        drop(remaining);
+
+        // Dropping matching guard DOES remove its own entry
+        let new_guard = Non115InflightGuard {
+            map: map.clone(),
+            key: key.clone(),
+            notify: notify_new,
+        };
+        drop(new_guard);
+        assert!(map.get(&key).is_none());
+
+        // 2. Follower MUST NOT stall for 30s when leader exits early without populating cache
+        struct FastMockDriver {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl StorageDriver for FastMockDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "sfdrv"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "f1".into(),
+                    name: "Movie.mkv".into(),
+                    path: "/Movie.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/" {
+                    return Ok(VfsFile {
+                        id: "/".into(),
+                        name: "/".into(),
+                        path: "/".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(DownloadInfo {
+                    url: "https://cdn.sf.test/Movie.mkv".into(),
+                    file_name: "Movie.mkv".into(),
+                    file_size: 1024,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _p: &str,
+                _m: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _r: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _f: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _l: usize,
+                _o: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        state.drivers.register(
+            "sfdrv",
+            Arc::new(FastMockDriver {
+                calls: calls.clone(),
+            }),
+        );
+
+        let sf_key = "sfdrv|/Movie.mkv|TestUA".to_owned();
+        let leader_notify = Arc::new(tokio::sync::Notify::new());
+        state
+            .non115_inflight
+            .insert(sf_key.clone(), leader_notify.clone());
+
+        // Simulate leader finishing early (e.g. error without caching) after 25ms
+        let inflight_bg = state.non115_inflight.clone();
+        let sf_key_bg = sf_key.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            inflight_bg.remove_if(&sf_key_bg, |_, v| Arc::ptr_eq(v, &leader_notify));
+            leader_notify.notify_waiters();
+        });
+
+        let ctx = PlaybackRouteContext {
+            user_agent: "TestUA".into(),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let res = resolve_source_with_context(&state, "sfdrv", "/Movie.mkv", None, &ctx, false)
+            .await
+            .expect("follower must recover promptly and resolve after leader exits");
+        assert_eq!(res.url, "https://cdn.sf.test/Movie.mkv");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "follower must not stall for 30s when leader exits early, took {:?}",
+            t0.elapsed()
         );
     }
 }

@@ -719,7 +719,15 @@ pub fn build_epay_pay_url(
         .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    format!("{}/submit.php?{qs}", gateway_base.trim().trim_end_matches('/'))
+    let mut base = gateway_base.trim().trim_end_matches('/');
+    const SUBMIT_SUFFIX: &[u8] = b"/submit.php";
+    let base_bytes = base.as_bytes();
+    if base_bytes.len() >= SUBMIT_SUFFIX.len()
+        && base_bytes[base_bytes.len() - SUBMIT_SUFFIX.len()..].eq_ignore_ascii_case(SUBMIT_SUFFIX)
+    {
+        base = base[..base_bytes.len() - SUBMIT_SUFFIX.len()].trim_end_matches('/');
+    }
+    format!("{base}/submit.php?{qs}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2872,20 +2880,35 @@ impl PaymentService {
     /// - Credits cashback + 10% inviter first-pay rebate via `EconomyService::on_order_fulfilled`.
     /// - Wipes `provisioning_payload_enc` and records `payment_events`.
     pub async fn grant_order(&self, order_id: &str) -> Result<bool> {
+        self.grant_order_with_options(order_id, false).await
+    }
+
+    /// Idempotently fulfill a paid order, optionally allowing `grant_status = 'manual_review'`
+    /// to be claimed and fulfilled by explicit admin retry (D5-P1-4).
+    pub async fn grant_order_with_options(
+        &self,
+        order_id: &str,
+        allow_manual_review: bool,
+    ) -> Result<bool> {
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
 
-        // 1. Atomic CAS claim: none/failed -> pending
-        let claimed = sqlx::query(
+        // 1. Atomic CAS claim: none/failed (and optionally manual_review) -> pending
+        let claim_sql = if allow_manual_review {
             r#"UPDATE payment_orders
                SET grant_status = 'pending', grant_attempts = grant_attempts + 1, updated_at = ?
-               WHERE order_id = ? AND pay_status = 'paid' AND grant_status IN ('none', 'failed')"#,
-        )
-        .bind(&now_iso)
-        .bind(order_id)
-        .execute(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
+               WHERE order_id = ? AND pay_status = 'paid' AND grant_status IN ('none', 'failed', 'manual_review')"#
+        } else {
+            r#"UPDATE payment_orders
+               SET grant_status = 'pending', grant_attempts = grant_attempts + 1, updated_at = ?
+               WHERE order_id = ? AND pay_status = 'paid' AND grant_status IN ('none', 'failed')"#
+        };
+        let claimed = sqlx::query(claim_sql)
+            .bind(&now_iso)
+            .bind(order_id)
+            .execute(self.store.pool())
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
 
         if claimed.rows_affected() == 0 {
             return Ok(false);
@@ -3107,45 +3130,41 @@ impl PaymentService {
         library_scope: &str,
         allowed_lib_ids: &[String],
     ) -> Result<(Value, Option<String>)> {
+        let Some(client) = self.emby_client() else {
+            return Err(HexError::Config("Emby 服务未配置，无法创建账号".into()));
+        };
         let key = self.provisioning_key();
         let payload = decrypt_provisioning_payload(&key, prov_enc)?;
         let days = if duration_days > 0 { duration_days } else { 30 };
 
-        let (user_id, user_name) = if let Some(client) = self.emby_client() {
-            // Check remote duplicate username before creating
-            if let Ok(remote_users) = client.list_users().await
-                && remote_users
-                    .iter()
-                    .any(|u| u.name.eq_ignore_ascii_case(payload.username.trim()))
-            {
-                return Err(HexError::InvalidInput(format!(
-                    "Emby 用户名已存在: {}",
-                    payload.username
-                )));
-            }
-            let created = client
-                .create_user(&payload.username, &payload.password)
-                .await?;
-            let enable_all = !library_scope.eq_ignore_ascii_case("selected");
-            if let Err(policy_err) = client
-                .set_user_library_policy(&created.id, enable_all, allowed_lib_ids)
-                .await
-            {
-                // Rollback half-created user so unrestricted accounts are never left behind!
-                let _ = client
-                    .delete_user_for_provisioning_rollback(&created.id)
-                    .await;
-                return Err(HexError::Other(format!(
-                    "写入媒体库权限失败，已安全回滚 Emby 用户: {policy_err}"
-                )));
-            }
-            (created.id, created.name)
-        } else {
-            (
-                format!("usr_{}", &Uuid::now_v7().simple().to_string()[..12]),
-                payload.username.clone(),
-            )
-        };
+        // Check remote duplicate username before creating
+        if let Ok(remote_users) = client.list_users().await
+            && remote_users
+                .iter()
+                .any(|u| u.name.eq_ignore_ascii_case(payload.username.trim()))
+        {
+            return Err(HexError::InvalidInput(format!(
+                "Emby 用户名已存在: {}",
+                payload.username
+            )));
+        }
+        let created = client
+            .create_user(&payload.username, &payload.password)
+            .await?;
+        let enable_all = !library_scope.eq_ignore_ascii_case("selected");
+        if let Err(policy_err) = client
+            .set_user_library_policy(&created.id, enable_all, allowed_lib_ids)
+            .await
+        {
+            // Rollback half-created user so unrestricted accounts are never left behind!
+            let _ = client
+                .delete_user_for_provisioning_rollback(&created.id)
+                .await;
+            return Err(HexError::Other(format!(
+                "写入媒体库权限失败，已安全回滚 Emby 用户: {policy_err}"
+            )));
+        }
+        let (user_id, user_name) = (created.id, created.name);
 
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
@@ -3591,7 +3610,11 @@ impl PaymentService {
                 }
                 continue;
             }
-            if self.close_order(&order_id).await.unwrap_or(false) {
+            if self
+                .expire_order(&order_id, "system", "订单支付超时自动过期")
+                .await
+                .unwrap_or(false)
+            {
                 expired += 1;
             }
         }
@@ -5669,5 +5692,191 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(granted_done, "background spawned grant_order must complete asynchronously");
+    }
+
+    #[tokio::test]
+    async fn d5_p1_4_grant_order_with_options_allows_manual_review_retry() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"d5-p1-4-secret",
+        )
+        .unwrap();
+        pay.seed_default_products().await.unwrap();
+        eco.ensure_user_account("u-mr", "manual_reviewer")
+            .await
+            .unwrap();
+
+        let ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-mr".into(),
+                emby_user_name: "manual_reviewer".into(),
+                provider: "xorpay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Simulate late payment booked as paid + manual_review
+        sqlx::query(
+            "UPDATE payment_orders SET pay_status = 'paid', grant_status = 'manual_review' WHERE order_id = ?",
+        )
+        .bind(&ord.order_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Default `grant_order` MUST skip `manual_review`
+        assert!(!pay.grant_order(&ord.order_id).await.unwrap());
+        assert_eq!(
+            pay.get_order(&ord.order_id).await.unwrap().unwrap().grant_status,
+            "manual_review"
+        );
+
+        // Explicit `grant_order_with_options(..., true)` MUST claim and fulfill `manual_review`
+        assert!(pay.grant_order_with_options(&ord.order_id, true).await.unwrap());
+        let fulfilled = pay.get_order(&ord.order_id).await.unwrap().unwrap();
+        assert_eq!(fulfilled.grant_status, "done");
+        assert!(fulfilled.granted_at.as_deref().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn d5_p1_6_fulfill_plan_new_without_emby_errors_and_preserves_provisioning_payload() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"d5-p1-6-secret",
+        )
+        .unwrap();
+        pay.set_notify_async_fulfill(false);
+        pay.seed_default_products().await.unwrap();
+
+        let created = pay
+            .create_order_full(&CreateOrderFullRequest {
+                product_id: "prod_new_month".into(),
+                emby_user_id: String::new(),
+                emby_user_name: "brandnewuser".into(),
+                password: "StrongPassword123".into(),
+                email: "new@example.com".into(),
+                client_ip: "203.0.113.5".into(),
+                points_used: 0,
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                call_gateway: false,
+            })
+            .await
+            .unwrap();
+        let oid = created.summary.order_id;
+        let (enc_before,): (String,) =
+            sqlx::query_as("SELECT provisioning_payload_enc FROM payment_orders WHERE order_id = ?")
+                .bind(&oid)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(!enc_before.is_empty());
+
+        sqlx::query("UPDATE payment_orders SET pay_status = 'paid' WHERE order_id = ?")
+            .bind(&oid)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let err = pay.grant_order(&oid).await.unwrap_err();
+        assert!(matches!(err, HexError::Config(_)));
+        assert!(err.to_string().contains("Emby 服务未配置"));
+
+        let ord = pay.get_order(&oid).await.unwrap().unwrap();
+        assert_eq!(ord.grant_status, "failed");
+        assert!(
+            !ord.emby_user_id.starts_with("usr_"),
+            "must never fabricate fake usr_<uuid> when Emby is unconfigured"
+        );
+        let (enc_after,): (String,) =
+            sqlx::query_as("SELECT provisioning_payload_enc FROM payment_orders WHERE order_id = ?")
+                .bind(&oid)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            enc_after, enc_before,
+            "provisioning_payload_enc must be preserved for retry on Emby config failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn d5_p2_3_and_p2_4_epay_url_dedup_submit_php_and_expire_unpaid_marks_expired() {
+        let req = CreatePayRequest {
+            order_id: "ORD_EPAY_1".into(),
+            name: "月卡".into(),
+            amount_cents: 1500,
+            pay_type: "alipay".into(),
+            notify_url: "https://shop.example.com/notify".into(),
+            order_uid: "u1".into(),
+            more: String::new(),
+            expire_seconds: 900,
+        };
+        let u1 = build_epay_pay_url("https://epay.example.com/submit.php", "1001", "sec", &req, "");
+        let u2 = build_epay_pay_url("https://epay.example.com/SUBMIT.PHP/", "1001", "sec", &req, "");
+        let u3 = build_epay_pay_url("https://epay.example.com/", "1001", "sec", &req, "");
+        let u4 = build_epay_pay_url("https://epay.example.com/支付", "1001", "sec", &req, "");
+        assert!(u1.starts_with("https://epay.example.com/submit.php?"));
+        assert!(!u1.contains("/submit.php/submit.php"));
+        assert_eq!(u1, u2);
+        assert_eq!(u1, u3);
+        assert!(u4.starts_with("https://epay.example.com/支付/submit.php?"));
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"d5-p2-4-secret",
+        )
+        .unwrap();
+        pay.seed_default_products().await.unwrap();
+        let ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-exp".into(),
+                emby_user_name: "expuser".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE payment_orders SET expires_at = '2020-01-01T00:00:00Z' WHERE order_id = ?")
+            .bind(&ord.order_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        assert_eq!(pay.expire_unpaid_orders(10).await.unwrap(), 1);
+        let row = pay.get_order(&ord.order_id).await.unwrap().unwrap();
+        assert_eq!(row.pay_status, "expired");
+        let events = store.list_payment_events_by_order(&ord.order_id).await.unwrap();
+        assert!(events.iter().any(|e| e.event_type == EVENT_EXPIRED));
     }
 }

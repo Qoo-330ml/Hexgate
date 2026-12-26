@@ -608,7 +608,6 @@ fn parse_flexible_pubdate(raw: &str) -> i64 {
 /// and marking all public anime BT items with `download_factor = Some(0.0)` & `hit_and_run = Some(false)`.
 pub fn parse_anime_rss_items(xml: &str, site: AnimeSite) -> Result<Vec<SourceItem>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut out = Vec::new();
     let mut in_item = false;
@@ -699,13 +698,58 @@ pub fn parse_anime_rss_items(xml: &str, site: AnimeSite) -> Result<Vec<SourceIte
                             "link" => link.push_str(&txt),
                             "author" => author.push_str(&txt),
                             "pubdate" => pub_date.push_str(&txt),
-                            "category" => categories.push(txt),
+                            "category" => {
+                                let t = txt.trim();
+                                if !t.is_empty() {
+                                    categories.push(t.to_owned());
+                                }
+                            }
                             "nyaa:seeders" | "seeders" => nyaa_seeders.push_str(&txt),
                             "nyaa:leechers" | "leechers" => nyaa_leechers.push_str(&txt),
                             "nyaa:infohash" | "infohash" => nyaa_infohash.push_str(&txt),
                             "nyaa:categoryid" | "categoryid" => nyaa_cat_id.push_str(&txt),
                             "nyaa:category" => nyaa_cat.push_str(&txt),
                             "nyaa:size" => nyaa_size.push_str(&txt),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if in_item {
+                    let resolved = match e.resolve_char_ref() {
+                        Ok(Some(ch)) => ch.to_string(),
+                        _ => match e.decode().unwrap_or_default().as_ref() {
+                            "amp" => "&".to_owned(),
+                            "lt" => "<".to_owned(),
+                            "gt" => ">".to_owned(),
+                            "quot" => "\"".to_owned(),
+                            "apos" => "'".to_owned(),
+                            other => format!("&{other};"),
+                        },
+                    };
+                    if in_torrent {
+                        match cur_tag.as_str() {
+                            "link" => torrent_link.push_str(&resolved),
+                            "pubdate" => torrent_pubdate.push_str(&resolved),
+                            _ => {}
+                        }
+                    } else {
+                        match cur_tag.as_str() {
+                            "title" => title.push_str(&resolved),
+                            "guid" => guid.push_str(&resolved),
+                            "link" => link.push_str(&resolved),
+                            "author" => author.push_str(&resolved),
+                            "pubdate" => pub_date.push_str(&resolved),
+                            "category" => {
+                                if let Some(last) = categories.last_mut() {
+                                    last.push_str(&resolved);
+                                } else {
+                                    categories.push(resolved);
+                                }
+                            }
+                            "nyaa:category" => nyaa_cat.push_str(&resolved),
+                            "nyaa:size" => nyaa_size.push_str(&resolved),
                             _ => {}
                         }
                     }
@@ -858,7 +902,10 @@ fn extract_enclosure(e: &quick_xml::events::BytesStart<'_>) -> (String, i64, Str
     let mut ty = String::new();
     for attr in e.attributes().flatten() {
         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-        let v = String::from_utf8_lossy(&attr.value);
+        let v = attr
+            .unescape_value()
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
         match k.as_str() {
             "url" => url = v.trim().to_owned(),
             "length" => len = v.trim().parse::<i64>().unwrap_or(0),
@@ -908,10 +955,14 @@ pub fn parse_rss_items(xml: &str, source_kind: &str) -> Result<Vec<CandidateInpu
             fingerprint: make_fingerprint(source_kind, &it.download_url),
             source_instance_id: String::new(),
             source_kind: source_kind.to_owned(),
+            provider: it.provider,
+            category: it.category,
             external_id: it.external_id,
             title: it.title,
+            subtitle: it.subtitle,
             download_url: it.download_url,
             receive_code: String::new(),
+            info_hash: it.info_hash,
             size_bytes: it.size_bytes,
             seeders: it.seeders,
             hit_and_run: if source_kind == "anime" {
@@ -924,6 +975,7 @@ pub fn parse_rss_items(xml: &str, source_kind: &str) -> Result<Vec<CandidateInpu
             } else {
                 it.download_factor
             },
+            ..Default::default()
         })
         .collect())
 }
@@ -947,14 +999,19 @@ impl ResourceSource for AnimeRssSource {
                 fingerprint: make_fingerprint("anime", &it.download_url),
                 source_instance_id: self.id.clone(),
                 source_kind: "anime".into(),
+                provider: it.provider,
+                category: it.category,
                 external_id: it.external_id,
                 title: it.title,
+                subtitle: it.subtitle,
                 download_url: it.download_url,
                 receive_code: String::new(),
+                info_hash: it.info_hash,
                 size_bytes: it.size_bytes,
                 seeders: it.seeders,
                 hit_and_run: Some(false),
                 download_factor: Some(0.0),
+                ..Default::default()
             })
             .collect())
     }
@@ -1117,5 +1174,28 @@ mod tests {
         assert_eq!(nyaa_items[0].size_bytes, 1_610_612_736);
         assert_eq!(nyaa_items[0].download_factor, Some(0.0));
         assert_eq!(nyaa_items[0].hit_and_run, Some(false));
+    }
+
+    #[test]
+    fn anime_rss_unescapes_xml_entities_in_text_and_enclosure_url() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Tom &amp; Jerry - 01 [1080p]</title>
+            <link>https://example.org/view?id=10&amp;passkey=secret123</link>
+            <enclosure url="https://example.org/dl.torrent?id=10&amp;passkey=secret123" length="123456" type="application/x-bittorrent" />
+          </item>
+        </channel></rss>"#;
+        let items = parse_anime_rss_items(xml, AnimeSite::Mikan).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Tom & Jerry - 01 [1080p]");
+        assert_eq!(
+            items[0].download_url,
+            "https://example.org/dl.torrent?id=10&passkey=secret123"
+        );
+        assert_eq!(
+            items[0].detail_url,
+            "https://example.org/view?id=10&passkey=secret123"
+        );
     }
 }

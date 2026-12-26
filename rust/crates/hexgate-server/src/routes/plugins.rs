@@ -121,6 +121,7 @@ struct OAuthStartMeta {
 #[derive(Clone)]
 struct PluginUiTicketEntry {
     plugin_id: String,
+    entry_path: String,
     created_at: Instant,
     expires_at: Instant,
 }
@@ -553,6 +554,37 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                             "fields": [
                                 { "key": "urls", "label": "下载链接", "type": "text", "required": true, "placeholder": "支持换行分隔多个链接" },
                                 { "key": "dir_id", "label": "目标目录 ID", "type": "text", "default": "0" }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "offline_list",
+                        "title": "离线任务列表",
+                        "description": "分页查询 115 离线下载任务状态与配额",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "page", "label": "页码", "type": "number", "default": 1 }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "offline_delete",
+                        "title": "删除离线任务",
+                        "description": "按 info_hash 批量删除 115 离线任务",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "hashes", "label": "任务 Hash 列表", "type": "text", "required": true },
+                                { "key": "delete_files", "label": "同时删除源文件", "type": "boolean", "default": false }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "offline_clear",
+                        "title": "清理离线任务",
+                        "description": "按状态标志清理 115 离线任务（0=已完成,1=全部,2=失败,3=进行中,4=已完成含文件,5=全部含文件）",
+                        "input_schema": {
+                            "fields": [
+                                { "key": "clear_flag", "label": "清理标志", "type": "number", "default": 0 }
                             ]
                         }
                     },
@@ -5838,6 +5870,89 @@ fn json_string_slice(params: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn json_value_as_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| v.as_f64().map(|f| f as i64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn push_offline_url_lines(raw: &str, split_commas: bool, dst: &mut Vec<String>) {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if split_commas {
+        for part in normalized.split(['\n', ',']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                dst.push(trimmed.to_owned());
+            }
+        }
+    } else {
+        for part in normalized.split('\n') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                dst.push(trimmed.to_owned());
+            }
+        }
+    }
+}
+
+fn parse_p115_offline_urls(params: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match params.get("urls") {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_offline_url_lines(s, false, &mut out);
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            push_offline_url_lines(s, true, &mut out);
+        }
+        _ => {}
+    }
+    if out.is_empty() {
+        match params.get("url") {
+            Some(Value::String(s)) => push_offline_url_lines(s, false, &mut out),
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_offline_url_lines(s, false, &mut out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_p115_offline_hashes(params: &Value) -> Vec<String> {
+    let mut hashes = json_string_slice(params, "hashes");
+    if hashes.is_empty()
+        && let Some(raw) = params.get("hashes").and_then(Value::as_str)
+    {
+        for part in raw.split(['\n', ',', ';']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                hashes.push(trimmed.to_owned());
+            }
+        }
+    }
+    if hashes.is_empty()
+        && let Some(raw) = params
+            .get("info_hash")
+            .or_else(|| params.get("hash"))
+            .and_then(Value::as_str)
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            hashes.push(trimmed.to_owned());
+        }
+    }
+    hashes
+}
+
 fn clean_distinct_sorted_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut set: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -6294,38 +6409,113 @@ async fn dispatch_p115_action(
             }))
         }
         "offline_add" => {
-            let urls = params
-                .get("urls")
-                .or_else(|| params.get("url"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if urls.is_empty() {
+            let list = parse_p115_offline_urls(params);
+            if list.is_empty() {
                 return api_err(StatusCode::BAD_REQUEST, "下载链接不能为空");
             }
             let dir_id = params
                 .get("dir_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("0");
-            let storage = account_hint.unwrap_or("115");
-            let list: Vec<String> = urls
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .unwrap_or_else(|| "0".to_owned());
+            let resolved_storage = resolve_p115_driver(state, account_hint)
+                .map(|d| d.account_name().to_owned());
+            let storage = resolved_storage
+                .as_deref()
+                .or(account_hint)
+                .unwrap_or("115");
             match state
                 .services
                 .filemanager
-                .add_offline_batch(storage, &list, dir_id)
+                .add_offline_batch(storage, &list, &dir_id)
                 .await
             {
                 Ok(hashes) => api_ok(json!({
                     "ok": true,
-                    "message": format!("已提交 {} 条 115 离线任务", hashes.len()),
+                    "message": format!("已提交 {} 条 115 离线任务", list.len()),
                     "data": { "hashes": hashes },
+                })),
+                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+        "offline_list" => {
+            let page = params
+                .get("page")
+                .and_then(json_value_as_i64)
+                .unwrap_or(1)
+                .max(1) as u64;
+            let Some(drv) = resolve_p115_driver(state, account_hint) else {
+                return api_err(StatusCode::NOT_FOUND, "未找到可用的 115 Cookie 账号");
+            };
+            match drv.offline_list(page).await {
+                Ok(resp) => api_ok(json!({
+                    "ok": true,
+                    "data": {
+                        "tasks": resp.tasks,
+                        "count": resp.count,
+                        "page": resp.page,
+                        "page_count": resp.page_count,
+                        "page_row": resp.page_row,
+                        "total": resp.total,
+                        "quota_total": resp.quota_total,
+                        "quota_remain": resp.quota_remain,
+                    },
+                })),
+                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+        "offline_delete" => {
+            let hashes = parse_p115_offline_hashes(params);
+            if hashes.is_empty() {
+                return api_err(StatusCode::BAD_REQUEST, "hashes 不能为空");
+            }
+            let delete_files = params
+                .get("delete_files")
+                .or_else(|| params.get("delete_source_files"))
+                .and_then(|v| {
+                    v.as_bool().or_else(|| {
+                        v.as_str().map(|s| {
+                            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+                        })
+                    })
+                })
+                .unwrap_or(false);
+            let Some(drv) = resolve_p115_driver(state, account_hint) else {
+                return api_err(StatusCode::NOT_FOUND, "未找到可用的 115 Cookie 账号");
+            };
+            match drv.offline_delete(&hashes, delete_files).await {
+                Ok(()) => api_ok(json!({
+                    "ok": true,
+                    "message": "离线任务已删除",
+                    "data": {
+                        "deleted": hashes.len(),
+                        "delete_files": delete_files,
+                    },
+                })),
+                Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+            }
+        }
+        "offline_clear" => {
+            let clear_flag = params
+                .get("clear_flag")
+                .or_else(|| params.get("flag"))
+                .and_then(json_value_as_i64)
+                .unwrap_or(0);
+            let Some(drv) = resolve_p115_driver(state, account_hint) else {
+                return api_err(StatusCode::NOT_FOUND, "未找到可用的 115 Cookie 账号");
+            };
+            match drv.offline_clear(clear_flag).await {
+                Ok(()) => api_ok(json!({
+                    "ok": true,
+                    "message": "离线任务已清理",
+                    "data": {
+                        "clear_flag": clear_flag,
+                    },
                 })),
                 Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
@@ -7059,7 +7249,7 @@ fn dian115_normalize_big_package_detail_data(
         shares.push(json!({
             "share_id": share_id,
             "resource_id": sh_res_id,
-            "external_id": format!("dian115:share:{share_id}:res:{sh_res_id}"),
+            "external_id": hexgate_sources::dian115::format_external_id(share_id, sh_res_id),
             "source_kind": source_kind,
             "provider": provider,
             "share_kind": share_kind,
@@ -7254,7 +7444,7 @@ fn dian115_normalize_collection_detail_data(raw: &Value, base_url: &str) -> Valu
             String::new()
         };
         let ext_id = if share_id > 0 {
-            format!("dian115:share:{share_id}:res:{res_id}")
+            hexgate_sources::dian115::format_external_id(share_id, res_id)
         } else {
             String::new()
         };
@@ -8770,16 +8960,20 @@ fn prune_expired_ui_tickets() {
 
 fn manifest_has_ui_entry(manifest: &Value) -> Option<(Value, String)> {
     let ui_entry = manifest.get("ui_entry").filter(|v| v.is_object())?;
-    let enabled = ui_entry
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let explicit_enabled = ui_entry.get("enabled").and_then(Value::as_bool);
+    if explicit_enabled == Some(false) {
+        return None;
+    }
     let raw_entry = ui_entry
         .get("entry_path")
+        .or_else(|| ui_entry.get("entry"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if !enabled || raw_entry.is_empty() {
+    if raw_entry.is_empty() {
+        if explicit_enabled == Some(true) {
+            return Some((ui_entry.clone(), "index.html".to_owned()));
+        }
         return None;
     }
     Some((ui_entry.clone(), raw_entry.to_owned()))
@@ -8839,6 +9033,7 @@ async fn issue_ui_ticket(
         hash_ui_ticket(&raw_ticket),
         PluginUiTicketEntry {
             plugin_id: plugin_id.clone(),
+            entry_path: entry_path.clone(),
             created_at: now,
             expires_at: now + PLUGIN_UI_TICKET_TTL,
         },
@@ -9227,12 +9422,12 @@ async fn serve_plugin_ui_asset_inner(
     prune_expired_ui_tickets();
     let hashed = hash_ui_ticket(raw_ticket);
     let now = Instant::now();
-    let consumed = PLUGIN_UI_TICKETS
+    let Some(ticket_entry) = PLUGIN_UI_TICKETS
         .remove_if(&hashed, |_, entry| {
             entry.plugin_id == plugin_id && entry.expires_at > now
         })
-        .is_some();
-    if !consumed {
+        .map(|(_, entry)| entry)
+    else {
         let reason = PLUGIN_UI_TICKETS
             .get(&hashed)
             .map(|entry| (entry.plugin_id.clone(), entry.expires_at));
@@ -9246,9 +9441,19 @@ async fn serve_plugin_ui_asset_inner(
                 ui_asset_unauthorized("UI 票据已过期")
             }
         };
-    }
+    };
 
-    let clean_path = match sanitize_ui_asset_path(raw_filepath) {
+    let effective_raw = if raw_filepath.trim().trim_start_matches('/').is_empty() {
+        let ticket_entry_path = ticket_entry.entry_path.trim().trim_start_matches('/');
+        if ticket_entry_path.is_empty() {
+            "index.html"
+        } else {
+            ticket_entry_path
+        }
+    } else {
+        raw_filepath
+    };
+    let clean_path = match sanitize_ui_asset_path(effective_raw) {
         Ok(p) => p,
         Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
     };
@@ -9314,7 +9519,7 @@ async fn serve_ui_asset_root(
     Path(id): Path<String>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &id, "index.html", &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &id, "", &q.ticket).await
 }
 
 async fn serve_ui_asset(
@@ -9330,7 +9535,7 @@ async fn serve_third_party_plugin_asset_root(
     Path(id): Path<String>,
     Query(q): Query<UiAssetQuery>,
 ) -> Response {
-    serve_plugin_ui_asset_inner(&state, &id, "index.html", &q.ticket).await
+    serve_plugin_ui_asset_inner(&state, &id, "", &q.ticket).await
 }
 
 async fn serve_third_party_plugin_asset(
@@ -12528,8 +12733,9 @@ mod tests {
             .filter(|(_, p, _)| p == "/api/portal/me/entitlements")
             .count();
         assert_eq!(
-            after_ent_me_calls, before_ent_me_calls,
-            "entitlements MUST NOT trigger a redundant /api/portal/me call"
+            after_ent_me_calls,
+            before_ent_me_calls + 1,
+            "entitlements aligns with Go handleEntitlementsAction by refreshing /api/portal/me once per account"
         );
         assert_eq!(
             after_ent_calls,
@@ -12571,7 +12777,7 @@ mod tests {
         let bpdv: Value = serde_json::from_str(&body_bpd).unwrap();
         assert_eq!(bpdv["data"]["resource"]["resource_id"], 88);
         assert_eq!(bpdv["data"]["shares"][0]["share_id"], 501);
-        assert_eq!(bpdv["data"]["shares"][0]["title"], "Ghibli 4K Pack [中字]");
+        assert_eq!(bpdv["data"]["shares"][0]["title"], "Ghibli 4K Pack [简繁中字]");
         assert_eq!(bpdv["data"]["shares"][0]["is_big_package"], true);
 
         // list_collections (items_range translation)
@@ -13598,6 +13804,615 @@ mod tests {
         assert_eq!(st_g2, StatusCode::OK, "html_g2={html_g2}");
         assert!(html_g2.contains("通用回调已转发外置插件"));
         assert_eq!(cb_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        state.shutdown_runtime_plugins().await;
+    }
+
+    #[test]
+    fn w18_d4_p1_1_dian115_big_package_and_collection_detail_emit_canonical_parseable_external_id() {
+        // 1. big_package_detail: explicit resource_id + fallback to outer resource_id
+        let bp_raw = json!({
+            "resource": {
+                "id": 500,
+                "title": "Demo Pack"
+            },
+            "shares": [
+                {
+                    "share_id": 12345,
+                    "resource_id": 67890,
+                    "title": "Part A"
+                },
+                {
+                    "id": 22222,
+                    "title": "Part B"
+                }
+            ]
+        });
+        let bp_norm = dian115_normalize_big_package_detail_data(
+            &bp_raw,
+            500,
+            "https://dian115.example",
+        );
+        let bp_shares = bp_norm["shares"].as_array().unwrap();
+        assert_eq!(bp_shares.len(), 2);
+        let ext_a = bp_shares[0]["external_id"].as_str().unwrap();
+        assert_eq!(ext_a, "dian115:12345:67890");
+        assert_eq!(
+            hexgate_sources::dian115::parse_external_id(ext_a),
+            Some((12345, 67890))
+        );
+        let ext_b = bp_shares[1]["external_id"].as_str().unwrap();
+        assert_eq!(ext_b, "dian115:22222:500");
+        assert_eq!(
+            hexgate_sources::dian115::parse_external_id(ext_b),
+            Some((22222, 500))
+        );
+
+        // big_package_detail without resource_id -> canonical "dian115:{share_id}"
+        let bp_no_res_raw = json!({
+            "resource": { "title": "No Res Pack" },
+            "shares": [{ "share_id": 33333, "title": "Bare" }]
+        });
+        let bp_no_res = dian115_normalize_big_package_detail_data(
+            &bp_no_res_raw,
+            0,
+            "https://dian115.example",
+        );
+        let ext_c = bp_no_res["shares"][0]["external_id"].as_str().unwrap();
+        assert_eq!(ext_c, "dian115:33333");
+        assert_eq!(
+            hexgate_sources::dian115::parse_external_id(ext_c),
+            Some((33333, 0))
+        );
+
+        // 2. collection_detail: share_id+resource_id, share_id-only, and missing share_id
+        let col_raw = json!({
+            "collection": {
+                "id": 9,
+                "title": "Top Picks"
+            },
+            "items": [
+                {
+                    "item_id": 1,
+                    "share_id": 888,
+                    "resource_id": 999,
+                    "resource_title": "Movie"
+                },
+                {
+                    "item_id": 2,
+                    "share_id": 777,
+                    "resource_id": 0,
+                    "resource_title": "Bare Share"
+                },
+                {
+                    "item_id": 3,
+                    "share_id": 0,
+                    "resource_id": 555,
+                    "resource_title": "Unlinked"
+                }
+            ]
+        });
+        let col_norm =
+            dian115_normalize_collection_detail_data(&col_raw, "https://dian115.example");
+        let col_items = col_norm["items"].as_array().unwrap();
+        assert_eq!(col_items.len(), 3);
+        let col_ext_0 = col_items[0]["external_id"].as_str().unwrap();
+        assert_eq!(col_ext_0, "dian115:888:999");
+        assert_eq!(
+            hexgate_sources::dian115::parse_external_id(col_ext_0),
+            Some((888, 999))
+        );
+        let col_ext_1 = col_items[1]["external_id"].as_str().unwrap();
+        assert_eq!(col_ext_1, "dian115:777");
+        assert_eq!(
+            hexgate_sources::dian115::parse_external_id(col_ext_1),
+            Some((777, 0))
+        );
+        assert_eq!(col_items[2]["external_id"].as_str().unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn w18_d4_p1_3_update_plugin_instance_removes_omitted_non_secret_extra_while_preserving_secrets() {
+        let (_dir, state, app, tok) = test_app_and_token().await;
+
+        let (st_create, _, body_create) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/pt/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-extra-prune",
+                "name": "PT Extra Prune",
+                "plugin_type": "pt",
+                "enabled": false,
+                "base_url": "https://tracker.example.com",
+                "password": "pw-initial",
+                "token": "cookie-initial",
+                "extra": {
+                    "site_id": "hdsky",
+                    "proxy_url": "http://127.0.0.1:7890",
+                    "rss_url": "https://tracker.example.com/rss.php?key=1",
+                    "passkey": "pk-initial-secret",
+                    "api_key": "ak-initial-secret"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_create, StatusCode::OK, "create={body_create}");
+
+        // PUT omitting non-secret optional extra keys (`proxy_url`, `rss_url`) while
+        // echoing masked sentinels for secrets and omitting `api_key`.
+        let (st_put, _, body_put) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/pt/instances/pt-extra-prune",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-extra-prune",
+                "name": "PT Extra Prune",
+                "plugin_type": "pt",
+                "enabled": false,
+                "base_url": "https://tracker.example.com",
+                "password": BULLET_SECRET_SENTINEL,
+                "token": "********",
+                "extra": {
+                    "site_id": "hdsky",
+                    "passkey": BULLET_SECRET_SENTINEL
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::OK, "put={body_put}");
+        let put_val: Value = serde_json::from_str(&body_put).unwrap();
+        let resp_extra = put_val["instance"]["extra"].as_object().unwrap();
+        assert!(!resp_extra.contains_key("proxy_url"));
+        assert!(!resp_extra.contains_key("rss_url"));
+        assert_eq!(resp_extra["site_id"], "hdsky");
+        assert_eq!(resp_extra["passkey"], BULLET_SECRET_SENTINEL);
+        assert_eq!(resp_extra["api_key"], BULLET_SECRET_SENTINEL);
+
+        {
+            let cfg = state.config.read().clone();
+            let inst = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "pt-extra-prune")
+                .unwrap();
+            assert!(!inst.extra.contains_key("proxy_url"));
+            assert!(!inst.extra.contains_key("rss_url"));
+            assert_eq!(extra_str(inst, "site_id"), "hdsky");
+            assert_eq!(inst.password, "pw-initial");
+            assert_eq!(inst.token, "cookie-initial");
+            assert_eq!(extra_str(inst, "passkey"), "pk-initial-secret");
+            assert_eq!(extra_str(inst, "api_key"), "ak-initial-secret");
+        }
+
+        // Explicit CLEAR_SECRET_SENTINEL still clears ONLY the targeted secret while
+        // keeping removed non-secret keys absent and other secrets intact.
+        let (st_clear, _, body_clear) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/pt/instances/pt-extra-prune",
+            Some(&tok),
+            Some(json!({
+                "id": "pt-extra-prune",
+                "name": "PT Extra Prune",
+                "plugin_type": "pt",
+                "enabled": false,
+                "base_url": "https://tracker.example.com",
+                "password": "",
+                "token": "",
+                "extra": {
+                    "site_id": "hdsky",
+                    "passkey": BULLET_SECRET_SENTINEL,
+                    "api_key": CLEAR_SECRET_SENTINEL
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_clear, StatusCode::OK, "clear={body_clear}");
+        {
+            let cfg = state.config.read().clone();
+            let inst = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "pt-extra-prune")
+                .unwrap();
+            assert!(!inst.extra.contains_key("proxy_url"));
+            assert!(!inst.extra.contains_key("rss_url"));
+            assert_eq!(inst.password, "pw-initial");
+            assert_eq!(inst.token, "cookie-initial");
+            assert_eq!(extra_str(inst, "passkey"), "pk-initial-secret");
+            assert_eq!(extra_str(inst, "api_key"), "");
+        }
+    }
+
+    #[tokio::test]
+    async fn w18_d4_p1_6_p115_offline_actions_support_array_urls_and_list_delete_clear() {
+        // 1. Unit-verify offline URL parsing across JSON array, comma/newline string, and single `url`
+        assert_eq!(
+            parse_p115_offline_urls(&json!({
+                "urls": [
+                    "  magnet:?xt=urn:btih:aaa  ",
+                    "magnet:?xt=urn:btih:bbb\r\nmagnet:?xt=urn:btih:ccc",
+                    "   "
+                ]
+            })),
+            vec![
+                "magnet:?xt=urn:btih:aaa".to_owned(),
+                "magnet:?xt=urn:btih:bbb".to_owned(),
+                "magnet:?xt=urn:btih:ccc".to_owned(),
+            ]
+        );
+        assert_eq!(
+            parse_p115_offline_urls(&json!({
+                "urls": "magnet:?xt=1, https://example.com/a.torrent\n  magnet:?xt=2  "
+            })),
+            vec![
+                "magnet:?xt=1".to_owned(),
+                "https://example.com/a.torrent".to_owned(),
+                "magnet:?xt=2".to_owned(),
+            ]
+        );
+        assert_eq!(
+            parse_p115_offline_urls(&json!({ "url": "  magnet:?xt=onlyone  " })),
+            vec!["magnet:?xt=onlyone".to_owned()]
+        );
+        assert!(parse_p115_offline_urls(&json!({ "urls": [" ", ""] })).is_empty());
+
+        // 2. End-to-end HTTP dispatch against mock 115 offline endpoints
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let (mock_base, recorded) = spawn_mock_http(move |_method, path, _body| {
+            if path.starts_with("/offline/space") {
+                return (
+                    200,
+                    "application/json",
+                    json!({ "state": true, "sign": "mock-sign", "time": "1700000115" }).to_string(),
+                );
+            }
+            if path.starts_with("/offline/add_batch") {
+                return (
+                    200,
+                    "application/json",
+                    json!({
+                        "state": true,
+                        "result": [
+                            { "state": true, "info_hash": "hash_arr_1" },
+                            { "state": true, "info_hash": "hash_arr_2" }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if path.starts_with("/offline/add_single") {
+                return (
+                    200,
+                    "application/json",
+                    json!({ "state": true, "info_hash": "hash_single_1" }).to_string(),
+                );
+            }
+            if path.starts_with("/offline/list") {
+                return (
+                    200,
+                    "application/json",
+                    json!({
+                        "state": true,
+                        "page": 2,
+                        "page_count": 3,
+                        "page_row": 10,
+                        "count": 21,
+                        "total": 100,
+                        "quota": 80,
+                        "tasks": [
+                            {
+                                "info_hash": "hash_arr_1",
+                                "name": "Sample.mkv",
+                                "size": 4096,
+                                "url": "magnet:?xt=urn:btih:aaa",
+                                "status": 2,
+                                "percentDone": 100.0,
+                                "file_id": "fid1",
+                                "wp_path_id": "999"
+                            }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if path.starts_with("/offline/del") || path.starts_with("/offline/clear") {
+                return (
+                    200,
+                    "application/json",
+                    json!({ "state": true }).to_string(),
+                );
+            }
+            (404, "application/json", json!({ "state": false }).to_string())
+        })
+        .await;
+
+        {
+            let mut cfg = state.config.read().clone();
+            cfg.cookies.main_cookies.push(hexgate_core::config::CookieAccount {
+                name: "offline-main".into(),
+                cookie: "UID=3003_A1_1700; CID=c3; SEID=s3".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, cfg).unwrap();
+            state.sync_runtime_from_config().unwrap();
+        }
+        let drv = state.pool115.primary_driver().unwrap();
+        let mut eps = drv.client().api_endpoints();
+        eps.offline_space = format!("{mock_base}/offline/space");
+        eps.offline_add_single = format!("{mock_base}/offline/add_single");
+        eps.offline_add_batch = format!("{mock_base}/offline/add_batch");
+        eps.offline_list = format!("{mock_base}/offline/list");
+        eps.offline_del = format!("{mock_base}/offline/del");
+        eps.offline_clear = format!("{mock_base}/offline/clear");
+        drv.client().set_api_endpoints(eps);
+
+        // offline_add with JSON array `urls`
+        let (st_add, _, body_add) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/actions/offline_add",
+            Some(&tok),
+            Some(json!({
+                "urls": ["magnet:?xt=urn:btih:aaa", "magnet:?xt=urn:btih:bbb"],
+                "dir_id": "999"
+            })),
+        )
+        .await;
+        assert_eq!(st_add, StatusCode::OK, "offline_add={body_add}");
+        let add_val: Value = serde_json::from_str(&body_add).unwrap();
+        assert_eq!(add_val["ok"], true);
+        assert_eq!(add_val["data"]["hashes"], json!(["hash_arr_1", "hash_arr_2"]));
+
+        // offline_add with empty array -> 400
+        let (st_empty, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/actions/offline_add",
+            Some(&tok),
+            Some(json!({ "urls": ["  "] })),
+        )
+        .await;
+        assert_eq!(st_empty, StatusCode::BAD_REQUEST);
+
+        // offline_list
+        let (st_list, _, body_list) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/actions/offline_list",
+            Some(&tok),
+            Some(json!({ "page": 2 })),
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "offline_list={body_list}");
+        let list_val: Value = serde_json::from_str(&body_list).unwrap();
+        assert_eq!(list_val["ok"], true);
+        assert_eq!(list_val["data"]["page"], 2);
+        assert_eq!(list_val["data"]["count"], 21);
+        assert_eq!(list_val["data"]["tasks"][0]["info_hash"], "hash_arr_1");
+        assert_eq!(list_val["data"]["tasks"][0]["name"], "Sample.mkv");
+
+        // offline_delete
+        let (st_del, _, body_del) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/actions/offline_delete",
+            Some(&tok),
+            Some(json!({
+                "hashes": ["hash_arr_1", "hash_arr_2"],
+                "delete_files": true
+            })),
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::OK, "offline_delete={body_del}");
+        let del_val: Value = serde_json::from_str(&body_del).unwrap();
+        assert_eq!(del_val["ok"], true);
+        assert_eq!(del_val["data"]["deleted"], 2);
+        assert_eq!(del_val["data"]["delete_files"], true);
+
+        // offline_clear
+        let (st_clr, _, body_clr) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/actions/offline_clear",
+            Some(&tok),
+            Some(json!({ "clear_flag": 4 })),
+        )
+        .await;
+        assert_eq!(st_clr, StatusCode::OK, "offline_clear={body_clr}");
+        let clr_val: Value = serde_json::from_str(&body_clr).unwrap();
+        assert_eq!(clr_val["ok"], true);
+        assert_eq!(clr_val["data"]["clear_flag"], 4);
+
+        let reqs = recorded.lock().unwrap();
+        assert!(reqs.iter().any(|(_, p, b)| {
+            p.starts_with("/offline/add_batch")
+                && b.contains("wp_path_id=999")
+                && b.contains("url%5B0%5D=")
+                && b.contains("url%5B1%5D=")
+        }));
+        assert!(reqs.iter().any(|(_, p, _)| p == "/offline/list?page=2"));
+        assert!(reqs.iter().any(|(_, p, b)| {
+            p.starts_with("/offline/del")
+                && b.contains("hash%5B0%5D=hash_arr_1")
+                && b.contains("hash%5B1%5D=hash_arr_2")
+                && b.contains("flag=1")
+        }));
+        assert!(reqs
+            .iter()
+            .any(|(_, p, b)| p.starts_with("/offline/clear") && b.contains("flag=4")));
+    }
+
+    #[tokio::test]
+    async fn w18_d4_p2_6_ui_asset_root_serves_ticket_custom_entry_path() {
+        use tokio::net::UnixListener;
+
+        let (dir, state, app, tok) = test_app_and_token().await;
+        let sock_path = dir.path().join("mock_customui.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status_line, ct, body) = if first_line.starts_with("GET /v1/health") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "status": "ok",
+                                "plugin_id": "customui",
+                                "api_version": "vfs.v1",
+                                "boot_id": "boot-customui-1"
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/manifest") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "id": "customui",
+                                "category": "source",
+                                "display_name": "Custom UI Plugin",
+                                "version": "1.0.0",
+                                "api_version": "vfs.v1",
+                                "ui_entry": {
+                                    "enabled": true,
+                                    "entry_path": "/app/panel.html"
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.starts_with("GET /v1/ui-assets/app/panel.html") {
+                        (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "<h1>Custom Panel Entry</h1>".to_owned(),
+                        )
+                    } else if first_line.starts_with("GET /v1/ui-assets/app/sub.js") {
+                        (
+                            "200 OK",
+                            "application/javascript; charset=utf-8",
+                            "console.log('custom-sub');".to_owned(),
+                        )
+                    } else {
+                        (
+                            "404 Not Found",
+                            "application/json",
+                            json!({ "error": format!("unexpected asset: {first_line}") }).to_string(),
+                        )
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        state
+            .plugin_host
+            .attach_socket("customui", &sock_path)
+            .await
+            .expect("attach customui socket");
+
+        // Mint ticket #1 and hit `/api/plugins/customui/ui-assets?ticket=...` root URL
+        let (st_t1, _, body_t1) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/customui/ui-ticket",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_t1, StatusCode::OK, "t1={body_t1}");
+        let v_t1: Value = serde_json::from_str(&body_t1).unwrap();
+        assert_eq!(v_t1["entry_path"], "app/panel.html");
+        assert!(v_t1["entry_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("/api/plugins/customui/ui-assets/app/panel.html?ticket="));
+        let tk1 = v_t1["ticket"].as_str().unwrap();
+
+        let (st_root, hdr_root, body_root) = send_req(
+            &app,
+            "GET",
+            &format!("/api/plugins/customui/ui-assets?ticket={tk1}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_root, StatusCode::OK, "root={body_root}");
+        assert!(hdr_root
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        assert!(body_root.contains("<h1>Custom Panel Entry</h1>"));
+
+        // Mint ticket #2 and hit `/third-party-tools/plugin/customui?ticket=...` root URL
+        let (st_t2, _, body_t2) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/customui/ui-ticket",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_t2, StatusCode::OK, "t2={body_t2}");
+        let tk2 = serde_json::from_str::<Value>(&body_t2).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (st_tp, _, body_tp) = send_req(
+            &app,
+            "GET",
+            &format!("/third-party-tools/plugin/customui?ticket={tk2}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_tp, StatusCode::OK, "third_party_root={body_tp}");
+        assert!(body_tp.contains("<h1>Custom Panel Entry</h1>"));
+
+        // Mint ticket #3 and verify explicit sub-asset still resolves directly
+        let (st_t3, _, body_t3) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/customui/ui-ticket",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_t3, StatusCode::OK, "t3={body_t3}");
+        let tk3 = serde_json::from_str::<Value>(&body_t3).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (st_sub, _, body_sub) = send_req(
+            &app,
+            "GET",
+            &format!("/api/plugins/customui/ui-assets/app/sub.js?ticket={tk3}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_sub, StatusCode::OK, "sub={body_sub}");
+        assert!(body_sub.contains("console.log('custom-sub');"));
 
         state.shutdown_runtime_plugins().await;
     }

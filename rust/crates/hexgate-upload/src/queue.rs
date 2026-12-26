@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -587,22 +587,35 @@ fn format_system_time_rfc3339(t: Option<SystemTime>) -> String {
 
 struct UploadProgressTracker {
     task_index: usize,
+    run_id: u64,
     progress_by_task: Arc<Mutex<HashMap<usize, UploadTaskProgress>>>,
-    running_tasks: Arc<Mutex<HashSet<usize>>>,
+    running_tasks: Arc<Mutex<HashMap<usize, u64>>>,
     finished: bool,
 }
 
 impl UploadProgressTracker {
-    fn start(queue: &UploadQueue, task_index: usize, task_name: &str) -> Self {
+    /// Atomically acquire exclusive execution ownership for `task_index`.
+    /// Rejects concurrent runs on the same `task_index` with a clear error instead of
+    /// overwriting running state or clobbering progress snapshots.
+    fn try_start(queue: &UploadQueue, task_index: usize, task_name: &str) -> Result<Self> {
+        let run_id = queue.next_run_id.fetch_add(1, Ordering::Relaxed);
         let now = Utc::now().to_rfc3339();
         {
             let mut running = queue
                 .running_tasks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            running.insert(task_index);
-        }
-        {
+            if running.contains_key(&task_index) {
+                let label = if task_name.trim().is_empty() {
+                    format!("#{task_index}")
+                } else {
+                    task_name.trim().to_owned()
+                };
+                return Err(HexError::InvalidInput(format!(
+                    "上传任务 {label} (index={task_index}) 正在运行中，请勿并发启动"
+                )));
+            }
+            running.insert(task_index, run_id);
             let mut map = queue
                 .progress_by_task
                 .lock()
@@ -619,15 +632,23 @@ impl UploadProgressTracker {
                 },
             );
         }
-        Self {
+        Ok(Self {
             task_index,
+            run_id,
             progress_by_task: queue.progress_by_task.clone(),
             running_tasks: queue.running_tasks.clone(),
             finished: false,
-        }
+        })
     }
 
     fn update(&self, f: impl FnOnce(&mut UploadTaskProgress)) {
+        let running = self
+            .running_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if running.get(&self.task_index) != Some(&self.run_id) {
+            return;
+        }
         let mut map = self
             .progress_by_task
             .lock()
@@ -849,13 +870,14 @@ impl UploadProgressTracker {
         }
         self.finished = true;
         let now = Utc::now().to_rfc3339();
-        {
-            let mut running = self
-                .running_tasks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            running.remove(&self.task_index);
+        let mut running = self
+            .running_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if running.get(&self.task_index) != Some(&self.run_id) {
+            return;
         }
+        running.remove(&self.task_index);
         let mut map = self
             .progress_by_task
             .lock()
@@ -913,7 +935,8 @@ pub struct UploadQueue {
     task_cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     deferred_by_task: Arc<Mutex<HashMap<String, Vec<DeferredRapidItem>>>>,
     progress_by_task: Arc<Mutex<HashMap<usize, UploadTaskProgress>>>,
-    running_tasks: Arc<Mutex<HashSet<usize>>>,
+    running_tasks: Arc<Mutex<HashMap<usize, u64>>>,
+    next_run_id: Arc<AtomicU64>,
     retrying_records: Arc<Mutex<HashSet<i64>>>,
 }
 
@@ -932,7 +955,8 @@ impl UploadQueue {
             task_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             deferred_by_task: Arc::new(Mutex::new(HashMap::new())),
             progress_by_task: Arc::new(Mutex::new(HashMap::new())),
-            running_tasks: Arc::new(Mutex::new(HashSet::new())),
+            running_tasks: Arc::new(Mutex::new(HashMap::new())),
+            next_run_id: Arc::new(AtomicU64::new(1)),
             retrying_records: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -1022,7 +1046,7 @@ impl UploadQueue {
         self.running_tasks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&task_index)
+            .contains_key(&task_index)
     }
 
     /// Returns `true` if any upload task at or after `task_index` is currently running
@@ -1031,7 +1055,7 @@ impl UploadQueue {
         self.running_tasks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .keys()
             .any(|&idx| idx >= task_index)
     }
 
@@ -1221,6 +1245,9 @@ impl UploadQueue {
         let conflict_mode = ConflictMode::from_task(task);
         let filter = UploadTaskFilter::from_task(&self.filters, task);
 
+        let mut progress_tracker =
+            UploadProgressTracker::try_start(self, effective_task_index, &task.name)?;
+
         // Attach runtime handle (explicit > auto-registered when registry is attached)
         let owned_handle = if opts.task_handle.is_some() {
             None
@@ -1242,9 +1269,6 @@ impl UploadQueue {
             .clone()
             .or_else(|| task_handle.as_ref().map(TaskHandle::cancel_token))
             .unwrap_or_else(|| TaskCancelToken::pair().1);
-
-        let mut progress_tracker =
-            UploadProgressTracker::start(self, effective_task_index, &task.name);
 
         let mut summary = UploadTaskSummary {
             task_name: task.name.clone(),
@@ -2181,7 +2205,7 @@ impl UploadQueue {
         let effective_task_index = opts.resolve_task_index();
         let conflict_mode = ConflictMode::from_task(task);
         let mut progress_tracker =
-            UploadProgressTracker::start(self, effective_task_index, &task.name);
+            UploadProgressTracker::try_start(self, effective_task_index, &task.name)?;
         let file_name = local_file
             .file_name()
             .and_then(|n| n.to_str())
@@ -4591,5 +4615,103 @@ mod tests {
         assert_eq!(events[1].strm_task_index, 3);
         assert_eq!(events[1].uploaded_files.len(), 1);
         assert!(events[1].uploaded_files[0].deleted_local);
+    }
+
+    #[tokio::test]
+    async fn concurrent_runs_on_same_task_index_are_mutually_excluded_without_clobbering_progress()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+        let queue = UploadQueue::new(db.store(), EventBus::new(32), 2);
+        let tmp = tempfile::tempdir().unwrap();
+        let f1 = tmp.path().join("slow_a.mkv");
+        tokio::fs::write(&f1, b"payload-slow-a").await.unwrap();
+
+        let driver = Arc::new(MockUploadDriver {
+            upload_delay: Duration::from_millis(120),
+            rapid_result: false,
+            ..MockUploadDriver::new()
+        });
+        let task = UploadTaskConfig {
+            name: "mutex-task".into(),
+            local_dir: tmp.path().to_string_lossy().into_owned(),
+            remote_dir: "/Uploads/Mutex".into(),
+            ..Default::default()
+        };
+
+        let q1 = queue.clone();
+        let d1 = driver.clone();
+        let t1 = task.clone();
+        let first_run = tokio::spawn(async move {
+            q1.run_task_with_options(
+                d1,
+                &t1,
+                1,
+                UploadRunOptions::default().with_task_index(4),
+            )
+            .await
+        });
+
+        // Wait until first run acquires task_index = 4
+        let mut started = false;
+        for _ in 0..40 {
+            if queue.is_task_running(4) {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(started, "first run should enter running state");
+
+        // Second concurrent run on the SAME task_index = 4 must be rejected immediately
+        // and must NOT clear running_tasks or clobber the first run's progress!
+        let conflict = queue
+            .run_task_with_options(
+                driver.clone(),
+                &task,
+                1,
+                UploadRunOptions::default().with_task_index(4),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflict, HexError::InvalidInput(_)),
+            "expected InvalidInput conflict error, got {conflict:?}"
+        );
+        assert!(
+            queue.is_task_running(4),
+            "rejected concurrent run must leave first run active"
+        );
+        let mid_prog = queue.task_progress(4).expect("active progress snapshot");
+        assert!(mid_prog.running);
+        assert_eq!(mid_prog.task_name, "mutex-task");
+
+        // First run finishes cleanly and clears running state
+        let summary = first_run.await.unwrap().unwrap();
+        assert_eq!(summary.uploaded_oss, 1);
+        assert!(!queue.is_task_running(4));
+        let done_prog = queue.task_progress(4).expect("completed progress snapshot");
+        assert!(!done_prog.running);
+        assert_eq!(done_prog.uploaded_files, 1);
+
+        // Verify generation guard: a stale tracker with a different run_id cannot clobber a newer run
+        let mut active_tracker = UploadProgressTracker::try_start(&queue, 7, "new-run").unwrap();
+        let mut stale_tracker = UploadProgressTracker {
+            task_index: 7,
+            run_id: active_tracker.run_id.wrapping_sub(1),
+            progress_by_task: queue.progress_by_task.clone(),
+            running_tasks: queue.running_tasks.clone(),
+            finished: false,
+        };
+        stale_tracker.finish(true, Some("stale".into()));
+        assert!(
+            queue.is_task_running(7),
+            "stale tracker finish must not clear active run"
+        );
+        let prog7 = queue.task_progress(7).unwrap();
+        assert!(prog7.running);
+        assert!(prog7.last_error.is_none());
+
+        active_tracker.finish(false, None);
+        assert!(!queue.is_task_running(7));
     }
 }

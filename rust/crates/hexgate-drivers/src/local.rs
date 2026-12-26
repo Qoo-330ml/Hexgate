@@ -384,11 +384,12 @@ impl StorageDriver for LocalFsDriver {
     }
 
     async fn batch_rename(&self, renames: &HashMap<String, String>) -> Result<()> {
-        for (old_id, new_name) in renames {
-            validate_single_name(new_name)?;
-            let src = self.resolve_non_root(old_id)?;
+        let ordered = crate::dual115::sort_rename_keys_deepest_first(renames);
+        for (old_id, new_name) in ordered {
+            validate_single_name(&new_name)?;
+            let src = self.resolve_non_root(&old_id)?;
             if let Some(parent) = src.parent() {
-                let dst = parent.join(new_name);
+                let dst = parent.join(&new_name);
                 self.verify_within_root(&dst)?;
                 fs::rename(&src, dst).await?;
             }
@@ -612,5 +613,34 @@ Filesystem           1K-blocks      Used Available Use% Mounted on\n\
         assert_eq!(parsed_linux.total_bytes, 104857600 * 1024);
         assert_eq!(parsed_linux.used_bytes, 20971520 * 1024);
         assert_eq!(parsed_linux.free_bytes, 78643200 * 1024);
+    }
+
+    #[tokio::test]
+    async fn batch_rename_renames_nested_children_before_parent_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("drive");
+        fs::create_dir_all(root.join("Show/Season 1")).await.unwrap();
+        fs::write(root.join("Show/Season 1/ep01.mkv"), b"episode-1")
+            .await
+            .unwrap();
+
+        let drv = LocalFsDriver::new("local", &root);
+
+        // Repeat multiple times with different HashMap insertion shapes to ensure ordering is
+        // deterministic regardless of random HashMap iteration order.
+        let mut renames = HashMap::new();
+        renames.insert("/Show".into(), "ShowRenamed".into());
+        renames.insert("/Show/Season 1".into(), "S01".into());
+        renames.insert("/Show/Season 1/ep01.mkv".into(), "S01E01.mkv".into());
+
+        drv.batch_rename(&renames).await.unwrap();
+
+        assert!(!root.join("Show").exists());
+        assert_eq!(
+            fs::read(root.join("ShowRenamed/S01/S01E01.mkv"))
+                .await
+                .unwrap(),
+            b"episode-1"
+        );
     }
 }

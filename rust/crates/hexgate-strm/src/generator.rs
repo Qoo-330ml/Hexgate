@@ -1015,22 +1015,31 @@ impl StrmGenerator {
 
     /// Safely remove a single `.strm` file corresponding to `cloud_path` (with canonical path
     /// confinement inside `task.output_dir`). Returns `Ok(true)` if a file was deleted.
+    ///
+    /// Prefer [`Self::remove_single_file_with_config`] when `task.output_dir` may be empty and
+    /// needs to inherit `global_cfg.output_dir`.
     pub async fn remove_single_file(
         &self,
         task: &StrmTaskConfig,
         cloud_path: &str,
     ) -> Result<bool> {
-        let output_root = PathBuf::from(&task.output_dir);
-        if !fs::try_exists(&output_root).await.unwrap_or(false) {
-            return Ok(false);
-        }
-        let root_path = normalize_cloud_path(&task.path);
-        let Some((_rel, out_path)) =
-            resolve_strm_output_path(&output_root, cloud_path, &root_path, task.strip_prefix)?
-        else {
-            return Ok(false);
-        };
-        remove_confined_file(&output_root, &out_path).await
+        self.remove_single_file_with_config(&StrmConfig::default(), task, cloud_path)
+            .await
+    }
+
+    /// Safely remove a single `.strm` file corresponding to `cloud_path`, falling back to
+    /// `global_cfg.output_dir` when `task.output_dir` is empty (with canonical path confinement).
+    /// Returns `Ok(true)` if a file was deleted.
+    pub async fn remove_single_file_with_config(
+        &self,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        cloud_path: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .remove_single_file_with_path(global_cfg, task, cloud_path)
+            .await?
+            .is_some())
     }
 
     pub(crate) async fn remove_single_file_with_path(
@@ -3390,5 +3399,53 @@ mod tests {
             written_t,
             "http://127.0.0.1:2083/strm/api/302?storage=MyWebDAV&path=%2FMovies%2FTest.mkv"
         );
+    }
+
+    #[tokio::test]
+    async fn remove_single_file_with_config_falls_back_to_global_output_dir() {
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store(), EventBus::new(16));
+        let tmp = tempfile::tempdir().unwrap();
+
+        let strm_path = tmp.path().join("Movies/Inception.strm");
+        tokio::fs::create_dir_all(strm_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            &strm_path,
+            "http://127.0.0.1:2083/strm/api/302?pickcode=pc1",
+        )
+        .await
+        .unwrap();
+
+        let global_cfg = StrmConfig {
+            output_dir: tmp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        // Empty task.output_dir must inherit global_cfg.output_dir
+        let task = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Media".into(),
+            output_dir: String::new(),
+            strip_prefix: 0,
+            ..Default::default()
+        };
+
+        let removed = generator
+            .remove_single_file_with_config(&global_cfg, &task, "/Media/Movies/Inception.mkv")
+            .await
+            .unwrap();
+        assert!(
+            removed,
+            "expected .strm file to be removed via global output_dir fallback"
+        );
+        assert!(!strm_path.exists());
+
+        // Second removal returns Ok(false) cleanly
+        let removed_again = generator
+            .remove_single_file_with_config(&global_cfg, &task, "/Media/Movies/Inception.mkv")
+            .await
+            .unwrap();
+        assert!(!removed_again);
     }
 }

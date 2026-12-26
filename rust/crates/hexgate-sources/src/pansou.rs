@@ -649,14 +649,21 @@ impl ResourceSource for PanSouSource {
                 fingerprint: make_fingerprint("pansou", &it.download_url),
                 source_instance_id: self.id.clone(),
                 source_kind: "pansou".into(),
+                provider: it.provider,
+                category: it.category,
                 external_id: it.external_id,
                 title: it.title,
+                subtitle: it.subtitle,
+                tmdb_id: it.tmdb_id,
+                imdb_id: it.imdb_id,
+                douban_id: it.douban_id,
                 download_url: it.download_url,
                 receive_code: it.receive_code,
+                ed2k: it.ed2k,
+                info_hash: it.info_hash,
+                files_hint: it.files_hint,
                 size_bytes: it.size_bytes,
-                seeders: None,
-                hit_and_run: None,
-                download_factor: None,
+                ..Default::default()
             })
             .collect())
     }

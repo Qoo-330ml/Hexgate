@@ -457,9 +457,9 @@ impl MediaSegmentsService {
         Ok(out)
     }
 
-    /// Resolve episode external IDs (`imdb_id`, `tmdb_id`, `tvdb_id`), falling back to fetching
-    /// the parent Series `get_item_detail(&series_id)` via `EmbyHttpClient` whenever an episode
-    /// lacks direct `Imdb` or `Tmdb` in its own `ProviderIds`.
+    /// Resolve episode external IDs (`imdb_id`, `tmdb_id`, `tvdb_id`), unconditionally preferring
+    /// parent Series `ProviderIds` via `get_item_detail(&series_id)` whenever `series_id` is
+    /// non-empty (overwriting episode-level IDs so IntroDB/TheIntroDB lookups target the Series).
     pub async fn resolve_episode_external_ids(
         &self,
         item: &EmbyItemDetail,
@@ -470,26 +470,25 @@ impl MediaSegmentsService {
         let mut from_parent_series = false;
 
         let series_id = item.series_id.trim();
-        if (imdb_id.is_empty() || tmdb_id <= 0)
-            && !series_id.is_empty()
+        if !series_id.is_empty()
             && let Some(emby) = self.emby_client()
             && let Some(series) = emby.get_item_detail(series_id).await?
         {
             let parent_imdb =
                 normalize_imdb_id(&provider_id_ignore_case(&series.provider_ids, "Imdb"));
-            if imdb_id.is_empty() && !parent_imdb.is_empty() {
+            if !parent_imdb.is_empty() {
                 imdb_id = parent_imdb;
                 from_parent_series = true;
             }
             let parent_tmdb =
                 parse_i64_safe(&provider_id_ignore_case(&series.provider_ids, "Tmdb"));
-            if tmdb_id <= 0 && parent_tmdb > 0 {
+            if parent_tmdb > 0 {
                 tmdb_id = parent_tmdb;
                 from_parent_series = true;
             }
             let parent_tvdb =
                 parse_i64_safe(&provider_id_ignore_case(&series.provider_ids, "Tvdb"));
-            if tvdb_id <= 0 && parent_tvdb > 0 {
+            if parent_tvdb > 0 {
                 tvdb_id = parent_tvdb;
                 from_parent_series = true;
             }
@@ -1613,10 +1612,12 @@ impl MediaSegmentBackfillWorker {
             run_time_ms: 0,
         };
 
-        // Enrich missing external IDs or runtime from Emby when configured; on `manual_recheck`,
-        // always refresh Series-level ProviderIds from Emby to repair stale episode-level IDs.
+        // Enrich missing external IDs or runtime from Emby when configured; whenever the item
+        // belongs to a parent Series (or on `manual_recheck`), unconditionally overwrite
+        // episode-level IMDb/TMDB/TVDB IDs with parent Series IDs regardless of enqueue reason.
         let is_manual_recheck = job.reason.eq_ignore_ascii_case("manual_recheck");
         if (is_manual_recheck
+            || !meta.series_id.is_empty()
             || !meta.can_fetch_external()
             || meta.series_name.is_empty()
             || meta.run_time_ms <= 0
@@ -1624,7 +1625,9 @@ impl MediaSegmentBackfillWorker {
             && let Some(emby) = self.service.emby_client()
             && let Ok(Some(detail)) = emby.item_detail_metadata(&meta.item_id).await
         {
-            if is_manual_recheck {
+            let prefer_series_ids =
+                is_manual_recheck || !meta.series_id.is_empty() || !detail.series_id.is_empty();
+            if prefer_series_ids {
                 if !detail.imdb_id.is_empty() {
                     meta.imdb_id = normalize_imdb_id(&detail.imdb_id);
                 }
@@ -1634,6 +1637,19 @@ impl MediaSegmentBackfillWorker {
                 if detail.tvdb_id > 0 {
                     meta.tvdb_id = detail.tvdb_id;
                 }
+            } else {
+                if meta.imdb_id.is_empty() && !detail.imdb_id.is_empty() {
+                    meta.imdb_id = normalize_imdb_id(&detail.imdb_id);
+                }
+                if meta.tmdb_id <= 0 {
+                    meta.tmdb_id = detail.tmdb_id;
+                }
+                if meta.tvdb_id <= 0 {
+                    meta.tvdb_id = detail.tvdb_id;
+                }
+            }
+
+            if is_manual_recheck {
                 if detail.season_number > 0 {
                     meta.season_number = detail.season_number;
                 }
@@ -1652,17 +1668,7 @@ impl MediaSegmentBackfillWorker {
                 if !detail.name.is_empty() {
                     meta.episode_name = detail.name;
                 }
-                meta.series_key = meta.canonical_series_key();
             } else {
-                if meta.imdb_id.is_empty() {
-                    meta.imdb_id = detail.imdb_id;
-                }
-                if meta.tmdb_id <= 0 {
-                    meta.tmdb_id = detail.tmdb_id;
-                }
-                if meta.tvdb_id <= 0 {
-                    meta.tvdb_id = detail.tvdb_id;
-                }
                 if meta.season_number <= 0 {
                     meta.season_number = detail.season_number;
                 }
@@ -1681,6 +1687,10 @@ impl MediaSegmentBackfillWorker {
                 if meta.episode_name.is_empty() {
                     meta.episode_name = detail.name;
                 }
+            }
+
+            if prefer_series_ids {
+                meta.series_key = meta.canonical_series_key();
             }
         }
 
@@ -2301,5 +2311,159 @@ mod tests {
         assert_eq!(chapters[2]["StartPositionTicks"], 900_000_000);
         assert_eq!(chapters[3]["MarkerType"], "CreditsStart");
         assert_eq!(chapters[3]["StartPositionTicks"], 24_000_000_000_i64);
+    }
+
+    #[tokio::test]
+    async fn d1_p1_6_unconditionally_prefers_parent_series_ids_for_episodes() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let introdb_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let queries_srv = introdb_queries.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let queries = queries_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("").to_owned();
+                    let body = if first_line.contains("Ids=series-100") {
+                        json!({
+                            "Items": [{
+                                "Id": "series-100",
+                                "Type": "Series",
+                                "Name": "Parent Show",
+                                "ProviderIds": { "Imdb": "tt1111111", "Tmdb": "11111", "Tvdb": "77777" }
+                            }]
+                        })
+                        .to_string()
+                    } else if first_line.contains("Ids=ep-1") || first_line.contains("Ids=ep-2") {
+                        let ep_id = if first_line.contains("Ids=ep-2") {
+                            "ep-2"
+                        } else {
+                            "ep-1"
+                        };
+                        json!({
+                            "Items": [{
+                                "Id": ep_id,
+                                "Type": "Episode",
+                                "Name": "Pilot",
+                                "SeriesId": "series-100",
+                                "SeriesName": "Parent Show",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": 1,
+                                "RunTimeTicks": 30_000_000_000_i64,
+                                "ProviderIds": { "Imdb": "tt9999999", "Tmdb": "99999", "Tvdb": "88888" }
+                            }]
+                        })
+                        .to_string()
+                    } else if first_line.contains("/segments") || first_line.contains("/intro") {
+                        queries.lock().unwrap().push(first_line.clone());
+                        json!({
+                            "intro": { "start_sec": 10.0, "end_sec": 90.0, "confidence": 0.95 }
+                        })
+                        .to_string()
+                    } else {
+                        "{}".to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let base_url = format!("http://{addr}");
+        let svc = MediaSegmentsService::new(db.store())
+            .with_emby_config(EmbyConfig {
+                url: base_url.clone(),
+                api_key: "emby-key".into(),
+                ..Default::default()
+            })
+            .with_config(
+                MediaSegmentsConfig {
+                    enabled: true,
+                    introdb_enabled: true,
+                    introdb_base_url: base_url,
+                    todb_enabled: false,
+                    ..Default::default()
+                },
+                None,
+            );
+
+        // 1. `resolve_episode_external_ids` must overwrite episode-level IDs with parent Series IDs
+        let mut ep_pids = HashMap::new();
+        ep_pids.insert("Imdb".into(), "tt9999999".into());
+        ep_pids.insert("Tmdb".into(), "99999".into());
+        ep_pids.insert("Tvdb".into(), "88888".into());
+        let resolved = svc
+            .resolve_episode_external_ids(&EmbyItemDetail {
+                id: "ep-1".into(),
+                series_id: "series-100".into(),
+                provider_ids: ep_pids,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(resolved.from_parent_series);
+        assert_eq!(resolved.imdb_id, "tt1111111");
+        assert_eq!(resolved.tmdb_id, 11111);
+        assert_eq!(resolved.tvdb_id, 77777);
+
+        // 2. `MediaSegmentBackfillWorker::process_one` must override episode IDs for BOTH
+        //    `webhook_library_new` and `webhook_playback` (not only `manual_recheck`)
+        let worker = MediaSegmentBackfillWorker::new(svc.clone());
+        for (ep_id, reason) in [("ep-1", "webhook_library_new"), ("ep-2", "webhook_playback")] {
+            worker
+                .enqueue(
+                    &SegmentItemMeta {
+                        item_id: ep_id.into(),
+                        item_type: "Episode".into(),
+                        series_id: "series-100".into(),
+                        series_key: "tmdb:99999".into(),
+                        series_name: "Parent Show".into(),
+                        episode_name: "Pilot".into(),
+                        imdb_id: "tt9999999".into(),
+                        tmdb_id: 99999,
+                        tvdb_id: 88888,
+                        season_number: 1,
+                        episode_number: 1,
+                        run_time_ms: 0,
+                    },
+                    reason,
+                    10,
+                    true,
+                )
+                .await
+                .unwrap();
+            let outcome = worker.process_one().await.unwrap().expect("job processed");
+            assert_eq!(outcome.status, "done");
+            assert!(outcome.saved_segments >= 1);
+        }
+
+        let recorded = introdb_queries.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        for q in &recorded {
+            assert!(
+                q.contains("tt1111111"),
+                "expected parent Series IMDb ID tt1111111 in query: {q}"
+            );
+            assert!(
+                !q.contains("tt9999999"),
+                "episode-level IMDb ID tt9999999 must be overwritten: {q}"
+            );
+        }
+
+        server.abort();
     }
 }

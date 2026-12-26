@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::util::{
-    TtlMap, build_http_client, extra_map_json, hash_file_md5_hex, hash_file_range_md5,
+    TtlMap, build_http_client_with_proxy, extra_map_json, hash_file_md5_hex, hash_file_range_md5,
     json_param_bool, json_param_str, legacy_state_key_hash, load_json_state_with_legacy,
     parse_flexible_datetime, resolve_driver_state_paths, resolve_plugin_access_token,
-    resolve_plugin_root_path, save_json_state, state_key_hash,
+    resolve_plugin_proxy_url, resolve_plugin_root_path, save_json_state, state_key_hash,
     stream_file_range_body, validate_entry_name,
 };
 
@@ -49,6 +49,7 @@ pub struct Pan123Config {
     pub use_direct_link: bool,
     pub stream_mode: String,
     pub insecure_tls: bool,
+    pub proxy_url: String,
     pub state_dir: Option<PathBuf>,
     pub state_path: Option<PathBuf>,
     pub on_token_refresh: Option<Pan123TokenCallback>,
@@ -69,6 +70,7 @@ impl Default for Pan123Config {
             use_direct_link: false,
             stream_mode: "redirect".to_owned(),
             insecure_tls: false,
+            proxy_url: String::new(),
             state_dir: None,
             state_path: None,
             on_token_refresh: None,
@@ -98,6 +100,7 @@ impl Pan123Config {
             use_direct_link: json_param_bool(&extra, "use_direct_link", false),
             stream_mode: inst.stream_mode.clone(),
             insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
+            proxy_url: resolve_plugin_proxy_url(&extra),
             state_dir,
             ..Default::default()
         };
@@ -105,6 +108,20 @@ impl Pan123Config {
             cfg.base_url = inst.base_url.trim().to_owned();
         }
         cfg
+    }
+
+    pub fn with_proxy(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url.unwrap_or_default().trim().to_owned();
+        self
+    }
+
+    pub fn with_proxy_fallback(mut self, proxy_url: Option<&str>) -> Self {
+        if self.proxy_url.trim().is_empty()
+            && let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.proxy_url = p.to_owned();
+        }
+        self
     }
 }
 
@@ -250,15 +267,17 @@ impl Pan123Driver {
             "redirect".to_owned()
         };
 
-        let http = build_http_client(
+        let http = build_http_client_with_proxy(
             Some(Duration::from_secs(60)),
             cfg.insecure_tls,
             reqwest::redirect::Policy::limited(10),
+            Some(cfg.proxy_url.as_str()),
         );
-        let upload_http = build_http_client(
+        let upload_http = build_http_client_with_proxy(
             None,
             cfg.insecure_tls,
             reqwest::redirect::Policy::limited(10),
+            Some(cfg.proxy_url.as_str()),
         );
 
         Self {

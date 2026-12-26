@@ -883,6 +883,12 @@ impl FileManagerService {
         Ok(trimmed.to_owned())
     }
 
+    fn is_bare_numeric_dir_id(norm_key: &str) -> bool {
+        !norm_key.is_empty()
+            && !norm_key.starts_with('/')
+            && norm_key.bytes().all(|b| b.is_ascii_digit())
+    }
+
     fn cache_driver_key(storage: &str) -> String {
         let s = normalize_storage_id(storage);
         if s.is_empty() {
@@ -892,33 +898,65 @@ impl FileManagerService {
         }
     }
 
-    fn cache_storage_prefix(storage: &str) -> String {
-        format!("{}|", Self::cache_driver_key(storage))
+    /// Resolve the canonical cache key for a storage identifier so reads and invalidations
+    /// across aliases (`""`, `"115"`, `"115:<account>"`, `"p115:<account>"`, `"<account>"`)
+    /// target the same L1/L2 cache namespace (D2-P2-9).
+    pub fn resolve_canonical_driver_key(&self, storage: &str) -> String {
+        if let Ok(driver) = self.resolve_driver(storage) {
+            let acct = driver.account_name().trim();
+            if !acct.is_empty() {
+                return acct.to_owned();
+            }
+        }
+        let s = normalize_storage_id(storage);
+        let stripped = strip_prefix_ignore_ascii_case(s, "115:")
+            .or_else(|| strip_prefix_ignore_ascii_case(s, "p115:"))
+            .unwrap_or(s)
+            .trim();
+        if stripped.is_empty() {
+            "default".to_owned()
+        } else {
+            stripped.to_owned()
+        }
     }
 
     fn invalidate_storage_cache(&self, storage: &str) {
-        let prefix = Self::cache_storage_prefix(storage);
-        self.list_cache
-            .retain(|k, _| !k.starts_with(&prefix) && !k.starts_with("default|"));
+        let canonical_prefix = format!("{}|", self.resolve_canonical_driver_key(storage));
+        let raw_prefix = format!("{}|", Self::cache_driver_key(storage));
+        self.list_cache.retain(|k, _| {
+            !k.starts_with(&canonical_prefix)
+                && !k.starts_with(&raw_prefix)
+                && !k.starts_with("default|")
+        });
     }
 
     /// Clear both in-memory L1 cache and SQLite persistent `remote_dir_cache` / `remote_folder_cache`
     /// / `remote_file_cache` for a storage driver.
     pub async fn clear_remote_cache(&self, storage: &str) -> Result<u64> {
         self.invalidate_storage_cache(storage);
-        let driver_key = Self::cache_driver_key(storage);
+        let canonical_key = self.resolve_canonical_driver_key(storage);
+        let raw_key = Self::cache_driver_key(storage);
         let store = self.store();
-        let dir_cleared = store.clear_remote_dir_cache_for_driver(&driver_key).await?;
-        let other_cleared = store.purge_driver_remote_caches(&driver_key).await?;
-        Ok(dir_cleared + other_cleared)
+        let mut total = store.clear_remote_dir_cache_for_driver(&canonical_key).await?
+            + store.purge_driver_remote_caches(&canonical_key).await?;
+        if raw_key != canonical_key {
+            total += store.clear_remote_dir_cache_for_driver(&raw_key).await?
+                + store.purge_driver_remote_caches(&raw_key).await?;
+        }
+        Ok(total)
     }
 
     async fn invalidate_storage_cache_persistent(&self, storage: &str) {
         self.invalidate_storage_cache(storage);
-        let driver_key = Self::cache_driver_key(storage);
+        let canonical_key = self.resolve_canonical_driver_key(storage);
+        let raw_key = Self::cache_driver_key(storage);
         let store = self.store();
-        let _ = store.clear_remote_dir_cache_for_driver(&driver_key).await;
-        let _ = store.purge_driver_remote_caches(&driver_key).await;
+        let _ = store.clear_remote_dir_cache_for_driver(&canonical_key).await;
+        let _ = store.purge_driver_remote_caches(&canonical_key).await;
+        if raw_key != canonical_key {
+            let _ = store.clear_remote_dir_cache_for_driver(&raw_key).await;
+            let _ = store.purge_driver_remote_caches(&raw_key).await;
+        }
     }
 
     pub async fn list(&self, storage: &str, path: &str) -> Result<Vec<VfsFile>> {
@@ -965,7 +1003,8 @@ impl FileManagerService {
         } else {
             trimmed_path.to_owned()
         };
-        let driver_key = Self::cache_driver_key(storage);
+        let is_bare_cid = Self::is_bare_numeric_dir_id(&norm_key);
+        let driver_key = self.resolve_canonical_driver_key(storage);
         let cache_key = format!("{driver_key}|{norm_key}");
         let mem_ttl = self.host_policies.cache_ttl_for(storage, LIST_CACHE_TTL);
 
@@ -984,9 +1023,11 @@ impl FileManagerService {
             });
         }
 
-        // 2. L2 SQLite persistent cache (survives restarts)
+        // 2. L2 SQLite persistent cache (survives restarts; skipped for bare numeric `cid` keys
+        //    so synthetic paths like `/12345/Movies` are never read from or written to SQLite)
         let store = self.store();
         if !force_refresh
+            && !is_bare_cid
             && let Ok(Some(file_dir)) = store
                 .get_remote_file_dir_cache(&driver_key, &norm_key)
                 .await
@@ -1066,76 +1107,80 @@ impl FileManagerService {
         let now_iso = Utc::now().to_rfc3339();
         let driver_type = driver.kind().as_str().to_owned();
 
-        // Persist directory mapping + child folders + child files into SQLite
-        let _ = store
-            .upsert_remote_dir_cache(&driver_key, &driver_type, &norm_key, &dir_id)
-            .await;
+        // Persist directory mapping + child folders + child files into SQLite ONLY for real
+        // normalized paths (NEVER persist bare numeric `cid` keys, which would pollute L2 cache
+        // tables with synthetic paths like `/12345/Movies`).
+        if !is_bare_cid {
+            let _ = store
+                .upsert_remote_dir_cache(&driver_key, &driver_type, &norm_key, &dir_id)
+                .await;
 
-        let mut folder_rows = Vec::new();
-        let mut file_rows = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let child_path = if !entry.path.trim().is_empty() {
-                hexgate_core::normalize_cloud_path(&entry.path)
-            } else {
-                join_cloud_child_path(&norm_key, &entry.name)
-            };
-            if entry.is_dir {
-                folder_rows.push(RemoteFolderCacheRow {
+            let mut folder_rows = Vec::new();
+            let mut file_rows = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                let child_path = if !entry.path.trim().is_empty() {
+                    hexgate_core::normalize_cloud_path(&entry.path)
+                } else {
+                    join_cloud_child_path(&norm_key, &entry.name)
+                };
+                if entry.is_dir {
+                    folder_rows.push(RemoteFolderCacheRow {
+                        id: 0,
+                        driver_name: driver_key.clone(),
+                        driver_type: driver_type.clone(),
+                        parent_path: norm_key.clone(),
+                        path: child_path.clone(),
+                        folder_id: entry.id.clone(),
+                        name: entry.name.clone(),
+                        updated_at: now_iso.clone(),
+                    });
+                }
+                file_rows.push(RemoteFileCacheRow {
                     id: 0,
                     driver_name: driver_key.clone(),
-                    driver_type: driver_type.clone(),
                     parent_path: norm_key.clone(),
-                    path: child_path.clone(),
-                    folder_id: entry.id.clone(),
+                    path: child_path,
+                    file_id: entry.id.clone(),
+                    parent_id: if entry.parent_id.is_empty() {
+                        dir_id.clone()
+                    } else {
+                        entry.parent_id.clone()
+                    },
                     name: entry.name.clone(),
+                    is_dir: entry.is_dir,
+                    size: entry.size,
+                    modified_at: entry.modified_at.map_or(0, |dt| dt.timestamp()),
+                    pick_code: entry.pick_code.clone(),
+                    sha1: entry.sha1.clone(),
                     updated_at: now_iso.clone(),
                 });
             }
-            file_rows.push(RemoteFileCacheRow {
-                id: 0,
-                driver_name: driver_key.clone(),
-                parent_path: norm_key.clone(),
-                path: child_path,
-                file_id: entry.id.clone(),
-                parent_id: if entry.parent_id.is_empty() {
-                    dir_id.clone()
-                } else {
-                    entry.parent_id.clone()
-                },
-                name: entry.name.clone(),
-                is_dir: entry.is_dir,
-                size: entry.size,
-                modified_at: entry.modified_at.map_or(0, |dt| dt.timestamp()),
-                pick_code: entry.pick_code.clone(),
-                sha1: entry.sha1.clone(),
-                updated_at: now_iso.clone(),
-            });
+            let _ = store
+                .replace_remote_folder_children(
+                    &RemoteDirCacheRow {
+                        id: 0,
+                        driver_name: driver_key.clone(),
+                        driver_type,
+                        path: norm_key.clone(),
+                        folder_id: dir_id.clone(),
+                        updated_at: now_iso.clone(),
+                    },
+                    &folder_rows,
+                )
+                .await;
+            let _ = store
+                .replace_remote_file_children(
+                    &RemoteFileDirCacheRow {
+                        id: 0,
+                        driver_name: driver_key,
+                        path: norm_key.clone(),
+                        folder_id: dir_id.clone(),
+                        updated_at: now_iso.clone(),
+                    },
+                    &file_rows,
+                )
+                .await;
         }
-        let _ = store
-            .replace_remote_folder_children(
-                &RemoteDirCacheRow {
-                    id: 0,
-                    driver_name: driver_key.clone(),
-                    driver_type,
-                    path: norm_key.clone(),
-                    folder_id: dir_id.clone(),
-                    updated_at: now_iso.clone(),
-                },
-                &folder_rows,
-            )
-            .await;
-        let _ = store
-            .replace_remote_file_children(
-                &RemoteFileDirCacheRow {
-                    id: 0,
-                    driver_name: driver_key,
-                    path: norm_key.clone(),
-                    folder_id: dir_id.clone(),
-                    updated_at: now_iso.clone(),
-                },
-                &file_rows,
-            )
-            .await;
 
         self.insert_mem_list_cache(
             cache_key,
@@ -3824,5 +3869,141 @@ mod tests {
             fm.resolve_target_dir_id(&c189_fallback, "/").await.unwrap(),
             "-11"
         );
+    }
+
+    #[tokio::test]
+    async fn d2_p2_9_numeric_cid_skips_l2_persistence_and_canonical_driver_key_unifies_cache() {
+        struct CidMockDriver {
+            list_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl StorageDriver for CidMockDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "main115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: "12345".into(),
+                    name: "Movies".into(),
+                    path: path.into(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![
+                    VfsFile {
+                        id: "67890".into(),
+                        parent_id: "12345".into(),
+                        name: "Movies".into(),
+                        path: String::new(), // empty path would previously synthesize `/12345/Movies`
+                        is_dir: true,
+                        ..Default::default()
+                    },
+                    VfsFile {
+                        id: "f_99".into(),
+                        parent_id: "12345".into(),
+                        name: "Film.mkv".into(),
+                        path: String::new(),
+                        size: 1024,
+                        is_dir: false,
+                        ..Default::default()
+                    },
+                ])
+            }
+            async fn list_flat_tree(&self, _d: &str, _r: &str, _t: Option<u8>) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("new".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let drv = Arc::new(CidMockDriver {
+            list_calls: AtomicUsize::new(0),
+        });
+        let reg = DriverRegistry::new();
+        reg.register("main115", drv.clone());
+        let fm = FileManagerService::new(reg, store.clone());
+
+        // 1. Listing by bare numeric cid `"12345"` MUST NOT pollute L2 SQLite cache tables
+        let cid_res = fm.list_with_cache("115:main115", "12345", false).await.unwrap();
+        assert_eq!(cid_res.entries.len(), 2);
+        assert_eq!(cid_res.cache_source, "live");
+        assert!(
+            store
+                .get_remote_dir_cache("main115", "12345")
+                .await
+                .unwrap()
+                .is_none(),
+            "numeric cid must not be stored in remote_dir_cache"
+        );
+        assert!(
+            store
+                .list_remote_folder_cache("main115", "12345")
+                .await
+                .unwrap()
+                .is_empty(),
+            "numeric cid must not synthesize /12345/Movies in remote_folder_cache"
+        );
+        assert!(
+            store
+                .list_remote_file_children("main115", "12345")
+                .await
+                .unwrap()
+                .is_empty(),
+            "numeric cid must not synthesize /12345/... in remote_file_cache"
+        );
+        let (synthetic_rows,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM remote_file_cache WHERE path LIKE '/12345/%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(synthetic_rows, 0);
+
+        // 2. Canonical driver key unifies `115:main115` and `main115` for both reads & invalidations
+        assert_eq!(fm.resolve_canonical_driver_key("115:main115"), "main115");
+        assert_eq!(fm.resolve_canonical_driver_key("main115"), "main115");
+        let calls_before = drv.list_calls.load(Ordering::SeqCst);
+        let first = fm.list_with_cache("115:main115", "/Movies", false).await.unwrap();
+        assert!(!first.cached);
+        let second = fm.list_with_cache("main115", "/Movies", false).await.unwrap();
+        assert!(second.cached, "alias `main115` must hit cache populated via `115:main115`");
+        assert_eq!(drv.list_calls.load(Ordering::SeqCst), calls_before + 1);
+
+        // Invalidating via `main115` must also invalidate `115:main115`
+        fm.clear_remote_cache("main115").await.unwrap();
+        let after_clear = fm.list_with_cache("115:main115", "/Movies", false).await.unwrap();
+        assert!(!after_clear.cached);
+        assert_eq!(drv.list_calls.load(Ordering::SeqCst), calls_before + 2);
     }
 }

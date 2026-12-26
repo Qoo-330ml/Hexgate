@@ -256,9 +256,9 @@ impl EmbyHttpClient {
     }
 
     fn base_without_emby_suffix(&self) -> &str {
-        let len = self.base_url.len();
-        if len >= 5 && self.base_url[len - 5..].eq_ignore_ascii_case("/emby") {
-            &self.base_url[..len - 5]
+        let bytes = self.base_url.as_bytes();
+        if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"/emby") {
+            &self.base_url[..bytes.len() - 5]
         } else {
             &self.base_url
         }
@@ -277,7 +277,7 @@ impl EmbyHttpClient {
             let owned = format!("/{clean}");
             return self.url_for_prefix_mode(&owned, use_emby_prefix);
         }
-        if clean.len() >= 6 && clean[..6].eq_ignore_ascii_case("/emby/") {
+        if clean.len() >= 6 && clean.as_bytes()[..6].eq_ignore_ascii_case(b"/emby/") {
             clean = &clean[5..];
         } else if clean.eq_ignore_ascii_case("/emby") {
             clean = "";
@@ -1888,4 +1888,39 @@ pub fn parse_i64_safe(raw: &str) -> i64 {
         return 0;
     }
     s.parse::<i64>().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d6_p0_3_utf8_safe_base_and_path_endpoint_building() {
+        let client_prefixed = EmbyHttpClient::new("http://localhost/影音", "key").with_emby_prefix(true);
+        assert_eq!(client_prefixed.base_without_emby_suffix(), "http://localhost/影音");
+        assert_eq!(
+            client_prefixed.endpoint("/测试"),
+            "http://localhost/影音/emby/测试"
+        );
+        assert_eq!(
+            client_prefixed.endpoint("/Emby/测试"),
+            "http://localhost/影音/emby/测试"
+        );
+
+        let client_root = EmbyHttpClient::new("http://localhost/影音", "key").with_emby_prefix(false);
+        assert_eq!(client_root.endpoint("/测试"), "http://localhost/影音/测试");
+        assert_eq!(client_root.endpoint("/emby/测试"), "http://localhost/影音/测试");
+
+        let client_with_suffix =
+            EmbyHttpClient::new("http://localhost/影音/Emby", "key").with_emby_prefix(false);
+        assert_eq!(client_with_suffix.base_without_emby_suffix(), "http://localhost/影音");
+        assert_eq!(
+            client_with_suffix.endpoint("/测试"),
+            "http://localhost/影音/测试"
+        );
+
+        // Unset prefix mode delegates to join_emby_endpoint without panicking on UTF-8
+        let client_auto = EmbyHttpClient::new("http://localhost/影音", "key");
+        assert_eq!(client_auto.endpoint("/测试"), "http://localhost/影音/测试");
+    }
 }

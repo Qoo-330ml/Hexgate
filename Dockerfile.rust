@@ -75,7 +75,7 @@ EXPOSE 2083 2084
 VOLUME ["/data", "/strm", "/media"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${SERVER_PORT:-2084}/healthz" >/dev/null || exit 1
+    CMD p="${SERVER_PORT:-2084}"; p="${p##*:}"; curl -fsS "http://127.0.0.1:${p:-2084}/healthz" >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
 CMD ["/usr/local/bin/hexgate-rs"]

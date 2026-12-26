@@ -25,7 +25,7 @@ use hexgate_db::{
     MediaPipelineJobRow, MediaSeasonRow, ShareTransferSnapshotRow, SystemLogQuery,
 };
 use hexgate_organizer::MEDIA_ERROR_SNAPSHOT_MISSING;
-use hexgate_services::hexpool::HexPoolPurityFilter;
+use hexgate_services::hexpool::{HexPoolPurityFilter, ERR_CODE_ASSIST_DISABLED};
 use hexgate_services::{
     build_ws_url, builtin_pt_site_catalog, fetch_cookiecloud, find_pt_preset_by_id,
     match_pt_preset_by_host, sync_cookies_to_pt_instances, verify_webhook_signature,
@@ -34,17 +34,22 @@ use hexgate_services::{
     ReceiveBatchResult, ReceiveItemInput, RegisterNodeRequest, ResourceMetadata,
     HEXPOOL_HEADER_SIGNATURE, HEXPOOL_HEADER_TIMESTAMP,
 };
+use hexgate_sources::anime::{AnimeRssConfig, AnimeRssSource, AnimeSite};
+use hexgate_sources::bencode::{
+    extract_magnet_info_hash, parse_torrent_metadata, TorrentMetadata,
+};
 use hexgate_sources::downloaders::{
     detect_path_mapping, AddTorrentOptions, DownloaderClient, DownloaderLimits,
     DownloaderQueueAction, DownloaderShareLimits, DownloaderTaskLimits, DownloaderTaskOptions,
-    PathDetectOptions, QBittorrentClient, TagUpdateMode, TrackerAction, TransmissionClient,
+    PathDetectOptions, QBittorrentClient, SubmitTorrentResult, TagUpdateMode, TrackerAction,
+    TransmissionClient,
 };
 use hexgate_sources::pt::{fetch_pt_rss_feed, PtRssFeedItem, PtSource, PtSourceConfig};
 use hexgate_sources::ptadapter::{
     execute_preview, parse_package_json, AdapterCredentials, AdapterPackage, AdapterPreviewResult,
     ExecutionInput, RuntimeOptions, SettingField, AI_GUIDE_MARKDOWN,
 };
-use hexgate_sources::ptcatalog;
+use hexgate_sources::ptcatalog::{self, DRIVER_CUSTOM_SCRIPT, DRIVER_MTEAM_API};
 use hexgate_sources::SearchQuery;
 use hexgate_strm::{
     resolve_account_key, resolve_effective_task_for_driver, scoped_baseline_task_key,
@@ -365,6 +370,18 @@ async fn hexpool_challenge(
             "hexpool callback_secret is not configured",
         );
     }
+    if !hp_cfg.enabled || !hp_cfg.assist_enabled {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error_code": ERR_CODE_ASSIST_DISABLED,
+                "error_msg": "node assist is disabled",
+                "error": "node assist is disabled",
+            })),
+        )
+            .into_response();
+    }
 
     let ts_raw = headers
         .get(HEXPOOL_HEADER_TIMESTAMP)
@@ -403,6 +420,7 @@ async fn hexpool_challenge(
     };
 
     // `handle_challenge_protocol` returns `ChallengeResponse` which omits `pick_code` by design (P0-07).
+    state.services.hexpool.update_config(hp_cfg).await;
     state.record_hexpool_ws_event();
     let resp = state.services.hexpool.handle_challenge_protocol(&req).await;
     Json(resp).into_response()
@@ -575,7 +593,7 @@ fn build_hexpool_share_scopes(cfg: &hexgate_core::HexgateConfig) -> (Vec<Value>,
         if !is_115 || task.path.trim().is_empty() {
             continue;
         }
-        let is_excluded = filter.is_excluded_dir(&norm_path);
+        let is_excluded = task.hexpool_exclude || filter.is_excluded_dir(&norm_path);
         let driver_name = if !sn.is_empty() {
             sn.to_owned()
         } else {
@@ -1671,6 +1689,9 @@ fn collect_hexpool_scan_roots(
     let filter = HexPoolPurityFilter::from_config(&cfg.hexpool);
 
     for task in &cfg.strm.tasks {
+        if task.hexpool_exclude {
+            continue;
+        }
         let st = task.storage_type.trim();
         let sn = task.storage_name.trim();
         let is_115 = (st.is_empty()
@@ -2225,9 +2246,16 @@ async fn hexpool_toggle_published(
                 .publish_batch(&[ResourceMetadata::from(&updated)])
                 .await;
         } else if !updated.sha1.trim().is_empty() {
-            let _ = gateway
-                .unpublish_batch(std::slice::from_ref(&updated.sha1))
-                .await;
+            let still_held = state
+                .store
+                .find_other_enabled_hexpool_sha1s(std::slice::from_ref(&updated.sha1), &[id])
+                .await
+                .unwrap_or_default();
+            if !still_held.contains(&updated.sha1.trim().to_ascii_uppercase()) {
+                let _ = gateway
+                    .unpublish_batch(std::slice::from_ref(&updated.sha1))
+                    .await;
+            }
         }
     }
 
@@ -6911,10 +6939,13 @@ fn mask_secret_preview(raw: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    if s.len() <= 8 {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 8 {
         return "****".to_owned();
     }
-    format!("{}****{}", &s[..4], &s[s.len() - 4..])
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}****{tail}")
 }
 
 fn build_pt_cookie_sync_config_view(cfg: &hexgate_core::HexgateConfig) -> Value {
@@ -8661,6 +8692,10 @@ struct AddTorrentJsonReq {
     payload_token: String,
     #[serde(default, alias = "payload_b64", alias = "torrent")]
     torrent_base64: String,
+    #[serde(default, alias = "source_id")]
+    source_instance_id: String,
+    #[serde(default)]
+    external_id: String,
     #[serde(default)]
     save_path: Option<String>,
     #[serde(default)]
@@ -8679,15 +8714,488 @@ struct AddTorrentJsonReq {
     download_limit: Option<i64>,
 }
 
-fn redeem_submitted_url(state: &AppState, raw: &str) -> Result<String, String> {
+const MAX_DOWNLOADER_TORRENT_FETCH_BYTES: usize = 8 * 1024 * 1024;
+
+enum DownloaderFetchedPayload {
+    Torrent {
+        bytes: Vec<u8>,
+        meta: TorrentMetadata,
+    },
+    Magnet {
+        url: String,
+        info_hash: String,
+    },
+}
+
+fn redeem_submitted_url(state: &AppState, raw: &str) -> Result<(String, bool), String> {
     let trimmed = raw.trim();
     if trimmed.starts_with("hexgate-payload://") {
         state
             .resolve_payload_token(trimmed)
+            .map(|u| (u, true))
             .ok_or_else(|| "PT 下载令牌已过期或无效，请重新搜索获取".to_owned())
     } else {
-        Ok(trimmed.to_owned())
+        Ok((trimmed.to_owned(), false))
     }
+}
+
+fn plugin_extra_str(inst: &PluginInstanceConfig, key: &str) -> String {
+    inst.extra
+        .get(key)
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn is_mteam_plugin_instance(inst: &PluginInstanceConfig) -> bool {
+    let kind = inst.plugin_type.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "pt" | "torznab") {
+        return false;
+    }
+    let drv = plugin_extra_str(inst, "driver");
+    if drv.eq_ignore_ascii_case(DRIVER_MTEAM_API) {
+        return true;
+    }
+    let site_id = plugin_extra_str(inst, "site_id");
+    if !site_id.is_empty()
+        && find_pt_preset_by_id(&site_id)
+            .is_some_and(|p| p.driver.eq_ignore_ascii_case(DRIVER_MTEAM_API))
+    {
+        return true;
+    }
+    if !inst.id.trim().is_empty()
+        && find_pt_preset_by_id(inst.id.trim())
+            .is_some_and(|p| p.driver.eq_ignore_ascii_case(DRIVER_MTEAM_API))
+    {
+        return true;
+    }
+    let haystacks = [
+        site_id.to_ascii_lowercase(),
+        inst.id.to_ascii_lowercase(),
+        inst.name.to_ascii_lowercase(),
+        inst.base_url.to_ascii_lowercase(),
+        plugin_extra_str(inst, "api_url").to_ascii_lowercase(),
+    ];
+    haystacks
+        .iter()
+        .any(|s| s.contains("mteam") || s.contains("m-team"))
+}
+
+fn find_plugin_instance_for_downloader_submit<'a>(
+    cfg: &'a hexgate_core::HexgateConfig,
+    source_id: &str,
+    url: &str,
+) -> Option<&'a PluginInstanceConfig> {
+    let sid = source_id.trim();
+    if !sid.is_empty()
+        && let Some(inst) = cfg.plugins.instances.iter().find(|i| {
+            i.enabled && (i.id.eq_ignore_ascii_case(sid) || i.name.eq_ignore_ascii_case(sid))
+        })
+    {
+        return Some(inst);
+    }
+    if url.trim().to_ascii_lowercase().starts_with("mteam-id://")
+        && let Some(inst) = cfg
+            .plugins
+            .instances
+            .iter()
+            .find(|i| i.enabled && is_mteam_plugin_instance(i))
+    {
+        return Some(inst);
+    }
+    let parsed_url = reqwest::Url::parse(url.trim()).ok();
+    if let Some(ref parsed) = parsed_url
+        && let Some(host) = parsed.host_str().map(str::to_ascii_lowercase)
+    {
+        let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+        for inst in cfg.plugins.instances.iter().filter(|i| i.enabled) {
+            let api_url = plugin_extra_str(inst, "api_url");
+            for candidate_base in [inst.base_url.trim(), api_url.as_str()] {
+                if !candidate_base.is_empty()
+                    && let Ok(base) = reqwest::Url::parse(candidate_base)
+                    && base
+                        .host_str()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&host))
+                    && (!is_loopback
+                        || base.port_or_known_default() == parsed.port_or_known_default())
+                {
+                    return Some(inst);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_pt_source_for_downloader_submit(
+    state: &AppState,
+    inst: &PluginInstanceConfig,
+    state_dir: &FsPath,
+    global_proxy: &str,
+) -> Option<PtSource> {
+    let extra_bool = |key: &str, def: bool| -> bool {
+        inst.extra
+            .get(key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(def)
+    };
+    let token = if !inst.token.trim().is_empty() {
+        inst.token.clone()
+    } else {
+        let cookie = plugin_extra_str(inst, "cookie");
+        if !cookie.is_empty() {
+            cookie
+        } else {
+            plugin_extra_str(inst, "api_key")
+        }
+    };
+    let proxy_url = {
+        let p = plugin_extra_str(inst, "proxy_url");
+        if !p.is_empty() {
+            p
+        } else {
+            let p2 = plugin_extra_str(inst, "proxy");
+            if !p2.is_empty() {
+                p2
+            } else {
+                global_proxy.to_owned()
+            }
+        }
+    };
+    let id = if inst.id.trim().is_empty() {
+        inst.name.trim().to_owned()
+    } else {
+        inst.id.trim().to_owned()
+    };
+    let mut cfg = PtSourceConfig {
+        id: id.clone(),
+        site_id: {
+            let s = plugin_extra_str(inst, "site_id");
+            if !s.is_empty() { s } else { id }
+        },
+        driver: plugin_extra_str(inst, "driver"),
+        base_url: inst.base_url.clone(),
+        api_url: plugin_extra_str(inst, "api_url"),
+        token,
+        passkey: plugin_extra_str(inst, "passkey"),
+        rss_url: plugin_extra_str(inst, "rss_url"),
+        feed_mode: plugin_extra_str(inst, "feed_mode"),
+        auto_confirm_announcement: extra_bool("auto_confirm_announcement", true),
+        user_agent: plugin_extra_str(inst, "user_agent"),
+        proxy_url,
+        insecure_tls: inst.insecure_tls,
+        state_dir: Some(state_dir.to_path_buf()),
+        site_config_yaml: plugin_extra_str(inst, "site_config_yaml"),
+    };
+    match state.resolve_custom_pt_adapter_for_instance(inst) {
+        Ok(Some((resolved_id, pkg, settings))) => {
+            cfg.driver = DRIVER_CUSTOM_SCRIPT.to_owned();
+            if cfg.site_id.trim().is_empty() || cfg.site_id.eq_ignore_ascii_case(&cfg.id) {
+                cfg.site_id = resolved_id;
+            }
+            PtSource::from_config_with_custom_adapter(
+                cfg,
+                Some(pkg),
+                settings,
+                plugin_extra_str(inst, "authorization"),
+            )
+            .ok()
+        }
+        Ok(None) => PtSource::from_config(cfg).ok(),
+        Err(_) => None,
+    }
+}
+
+fn build_anime_source_for_downloader_submit(
+    inst: &PluginInstanceConfig,
+    global_proxy: &str,
+) -> Option<AnimeRssSource> {
+    let kind = inst.plugin_type.trim().to_ascii_lowercase();
+    let site_hint = {
+        let s = plugin_extra_str(inst, "site");
+        if !s.is_empty() {
+            s
+        } else if matches!(kind.as_str(), "mikan" | "nyaa" | "dmhy") {
+            kind
+        } else {
+            "mikan".to_owned()
+        }
+    };
+    let proxy_url = {
+        let p = plugin_extra_str(inst, "proxy_url");
+        if !p.is_empty() {
+            p
+        } else {
+            global_proxy.to_owned()
+        }
+    };
+    AnimeRssSource::from_config(AnimeRssConfig {
+        id: inst.id.clone(),
+        site: AnimeSite::parse_str(&site_hint),
+        base_url: inst.base_url.clone(),
+        custom_rss_url: plugin_extra_str(inst, "custom_rss_url"),
+        proxy_url,
+        insecure_tls: inst.insecure_tls,
+        ..Default::default()
+    })
+    .ok()
+}
+
+async fn fetch_downloader_torrent_payload(
+    state: &AppState,
+    source_id: &str,
+    external_id: &str,
+    download_url: &str,
+) -> hexgate_core::Result<DownloaderFetchedPayload> {
+    let trimmed = download_url.trim();
+    if trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+        return Ok(DownloaderFetchedPayload::Magnet {
+            info_hash: extract_magnet_info_hash(trimmed).unwrap_or_default(),
+            url: trimmed.to_owned(),
+        });
+    }
+
+    let cfg = state.config_snapshot();
+    let global_proxy = cfg.system.proxy.trim().to_owned();
+    let state_dir = state.data_dir().join("plugins").join("state");
+
+    // 1. Prefer authoritative plugin-level fetch (handles M-Team API, site cookies, announcement confirm)
+    if let Some(inst) = find_plugin_instance_for_downloader_submit(&cfg, source_id, trimmed) {
+        let kind = inst.plugin_type.trim().to_ascii_lowercase();
+        if matches!(kind.as_str(), "pt" | "torznab")
+            && let Some(pt) =
+                build_pt_source_for_downloader_submit(state, inst, &state_dir, &global_proxy)
+        {
+            let payload = pt.fetch_torrent_payload(trimmed, external_id).await?;
+            if payload.kind.eq_ignore_ascii_case("magnet") || !payload.magnet.trim().is_empty() {
+                let mag = if !payload.magnet.trim().is_empty() {
+                    payload.magnet
+                } else {
+                    payload.url
+                };
+                return Ok(DownloaderFetchedPayload::Magnet {
+                    info_hash: if !payload.info_hash.trim().is_empty() {
+                        payload.info_hash
+                    } else {
+                        extract_magnet_info_hash(&mag).unwrap_or_default()
+                    },
+                    url: mag,
+                });
+            }
+            if payload.payload_b64.trim().is_empty() {
+                return Err(HexError::Parse("PT 插件返回的种子载荷为空".into()));
+            }
+            let bytes = decode_base64_bytes(&payload.payload_b64)
+                .map_err(|e| HexError::Parse(format!("PT 插件返回的种子 Base64 载荷无效: {e}")))?;
+            let meta = parse_torrent_metadata(&bytes)?;
+            return Ok(DownloaderFetchedPayload::Torrent { bytes, meta });
+        }
+        if matches!(kind.as_str(), "anime" | "rss" | "mikan" | "nyaa" | "dmhy")
+            && let Some(anime) = build_anime_source_for_downloader_submit(inst, &global_proxy)
+        {
+            let payload = anime.fetch_torrent_payload(trimmed).await?;
+            if payload.kind.eq_ignore_ascii_case("magnet") || !payload.magnet.trim().is_empty() {
+                let mag = if !payload.magnet.trim().is_empty() {
+                    payload.magnet
+                } else {
+                    payload.url
+                };
+                return Ok(DownloaderFetchedPayload::Magnet {
+                    info_hash: if !payload.info_hash.trim().is_empty() {
+                        payload.info_hash
+                    } else {
+                        extract_magnet_info_hash(&mag).unwrap_or_default()
+                    },
+                    url: mag,
+                });
+            }
+            if !payload.payload_b64.trim().is_empty() {
+                let bytes = decode_base64_bytes(&payload.payload_b64).map_err(|e| {
+                    HexError::Parse(format!("番剧源返回的种子 Base64 载荷无效: {e}"))
+                })?;
+                let meta = parse_torrent_metadata(&bytes)?;
+                return Ok(DownloaderFetchedPayload::Torrent { bytes, meta });
+            }
+        }
+    }
+
+    if trimmed.to_ascii_lowercase().starts_with("mteam-id://") {
+        return Err(HexError::InvalidInput(
+            "未找到已启用的 M-Team PT 插件实例，无法解析 mteam-id:// 种子链接".into(),
+        ));
+    }
+
+    // 2. Generic HTTP(S) .torrent binary fetch (honoring system proxy, 3xx -> magnet:?, 8 MiB cap)
+    let parsed_url = reqwest::Url::parse(trimmed)
+        .map_err(|_| HexError::InvalidInput("无效的种子下载 URL".into()))?;
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return Err(HexError::InvalidInput(
+            "仅支持 http/https 协议的种子链接".into(),
+        ));
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20));
+    if !global_proxy.is_empty()
+        && !matches!(
+            global_proxy.to_ascii_lowercase().as_str(),
+            "direct" | "none" | "off"
+        )
+        && let Ok(proxy) = reqwest::Proxy::all(&global_proxy)
+    {
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| HexError::Network(format!("构建下载种子 HTTP 客户端失败: {e}")))?;
+
+    let mut cur_url = trimmed.to_owned();
+    for hop in 0..=8 {
+        let resp = client
+            .get(&cur_url)
+            .header("User-Agent", "Hexgate/1.0")
+            .send()
+            .await
+            .map_err(|e| HexError::Network(format!("下载种子文件失败: {e}")))?;
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .trim();
+            if loc.to_ascii_lowercase().starts_with("magnet:?") {
+                return Ok(DownloaderFetchedPayload::Magnet {
+                    info_hash: extract_magnet_info_hash(loc).unwrap_or_default(),
+                    url: loc.to_owned(),
+                });
+            }
+            if hop >= 8 || loc.is_empty() {
+                return Err(HexError::upstream(format!(
+                    "下载种子重定向过多或缺少 Location (HTTP {status})"
+                )));
+            }
+            cur_url = reqwest::Url::parse(&cur_url)
+                .and_then(|b| b.join(loc))
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| loc.to_owned());
+            continue;
+        }
+        if status == 401 || status == 403 {
+            return Err(HexError::Auth(format!("站点拒绝下载种子: HTTP {status}")));
+        }
+        if status == 429 {
+            return Err(HexError::RateLimited(
+                "下载种子触发站点限流: HTTP 429".into(),
+            ));
+        }
+        if status >= 400 {
+            return Err(HexError::upstream(format!("下载种子失败: HTTP {status}")));
+        }
+        let raw = resp
+            .bytes()
+            .await
+            .map_err(|e| HexError::Network(format!("读取种子响应体失败: {e}")))?;
+        if raw.len() > MAX_DOWNLOADER_TORRENT_FETCH_BYTES {
+            return Err(HexError::InvalidInput("种子文件超过 8 MiB 安全上限".into()));
+        }
+        let bytes = raw.to_vec();
+        let meta = parse_torrent_metadata(&bytes)?;
+        return Ok(DownloaderFetchedPayload::Torrent { bytes, meta });
+    }
+    Err(HexError::upstream("下载种子失败：重定向未收敛"))
+}
+
+async fn submit_url_to_downloader(
+    state: &AppState,
+    dl: &dyn DownloaderClient,
+    raw_url: &str,
+    source_id: &str,
+    external_id: &str,
+    opts: &AddTorrentOptions,
+) -> Result<SubmitTorrentResult, (StatusCode, String)> {
+    let (resolved, from_payload_token) =
+        redeem_submitted_url(state, raw_url).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    let trimmed = resolved.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "下载链接不能为空".into()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ed2k://") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "ED2K 链接不支持推送 BT 下载器，请使用 115 云端离线".into(),
+        ));
+    }
+    if lower.starts_with("magnet:?") {
+        return dl
+            .add_url_with_options(trimmed, opts)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()));
+    }
+
+    let is_mteam = lower.starts_with("mteam-id://");
+    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+    if from_payload_token || is_mteam || is_http {
+        let is_authoritative_pt = {
+            let cfg = state.config_snapshot();
+            from_payload_token
+                || is_mteam
+                || find_plugin_instance_for_downloader_submit(&cfg, source_id, trimmed).is_some_and(
+                    |inst| {
+                        matches!(
+                            inst.plugin_type.trim().to_ascii_lowercase().as_str(),
+                            "pt" | "torznab"
+                        )
+                    },
+                )
+        };
+        return match fetch_downloader_torrent_payload(state, source_id, external_id, trimmed).await
+        {
+            Ok(DownloaderFetchedPayload::Torrent { bytes, meta }) => {
+                match dl.add_torrent_bytes(&bytes, opts).await {
+                    Ok(mut res) => {
+                        if res.info_hash.trim().is_empty() && !meta.info_hash.trim().is_empty() {
+                            res.info_hash = meta.info_hash.trim().to_ascii_lowercase();
+                        }
+                        if res.name.trim().is_empty() && !meta.name.trim().is_empty() {
+                            res.name = meta.name;
+                        }
+                        Ok(res)
+                    }
+                    Err(HexError::Unsupported(_)) if !is_authoritative_pt => dl
+                        .add_url_with_options(trimmed, opts)
+                        .await
+                        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string())),
+                    Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
+                }
+            }
+            Ok(DownloaderFetchedPayload::Magnet {
+                url: mag,
+                info_hash,
+            }) => match dl.add_url_with_options(&mag, opts).await {
+                Ok(mut res) => {
+                    if res.info_hash.trim().is_empty() && !info_hash.trim().is_empty() {
+                        res.info_hash = info_hash.trim().to_ascii_lowercase();
+                    }
+                    Ok(res)
+                }
+                Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
+            },
+            Err(e) => Err((StatusCode::BAD_GATEWAY, format!("拉取种子载荷失败: {e}"))),
+        };
+    }
+
+    dl.add_url_with_options(trimmed, opts)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
 }
 
 fn clean_opt_nonempty(v: Option<String>) -> Option<String> {
@@ -8770,7 +9278,7 @@ async fn downloader_add_torrent_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    let (torrent_bytes, urls_raw, is_batch, opts) = if content_type
+    let (torrent_bytes, urls_raw, is_batch, opts, source_id, external_id) = if content_type
         .to_ascii_lowercase()
         .starts_with("multipart/form-data")
     {
@@ -8839,7 +9347,13 @@ async fn downloader_add_torrent_inner(
                 urls.push(format!("hexgate-payload://{ptok}"));
             }
         }
-        (file_bytes, urls, false, opts)
+        let source_id = fields
+            .get("source_instance_id")
+            .or_else(|| fields.get("source_id"))
+            .cloned()
+            .unwrap_or_default();
+        let external_id = fields.get("external_id").cloned().unwrap_or_default();
+        (file_bytes, urls, false, opts, source_id, external_id)
     } else {
         let req: AddTorrentJsonReq = match serde_json::from_slice(&body) {
             Ok(r) => r,
@@ -8883,7 +9397,14 @@ async fn downloader_add_torrent_inner(
                 urls.push(format!("hexgate-payload://{ptok}"));
             }
         }
-        (decoded, urls, has_batch_magnets, opts)
+        (
+            decoded,
+            urls,
+            has_batch_magnets,
+            opts,
+            req.source_instance_id,
+            req.external_id,
+        )
     };
 
     if let Some(bytes) = torrent_bytes {
@@ -8914,16 +9435,18 @@ async fn downloader_add_torrent_inner(
         let mut results = Vec::with_capacity(urls_raw.len());
         let mut errors = Vec::new();
         for raw in urls_raw {
-            let resolved = match redeem_submitted_url(&state, &raw) {
-                Ok(u) => u,
-                Err(msg) => {
-                    errors.push(msg);
-                    continue;
-                }
-            };
-            match dl.add_url_with_options(&resolved, &opts).await {
+            match submit_url_to_downloader(
+                &state,
+                dl.as_ref(),
+                &raw,
+                &source_id,
+                &external_id,
+                &opts,
+            )
+            .await
+            {
                 Ok(res) => results.push(res),
-                Err(e) => errors.push(e.to_string()),
+                Err((_, msg)) => errors.push(msg),
             }
         }
         if results.is_empty() && !errors.is_empty() {
@@ -8948,11 +9471,16 @@ async fn downloader_add_torrent_inner(
     }
 
     // Single URL / magnet / hexgate-payload:// token submission
-    let resolved = match redeem_submitted_url(&state, &urls_raw[0]) {
-        Ok(u) => u,
-        Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
-    };
-    match dl.add_url_with_options(&resolved, &opts).await {
+    match submit_url_to_downloader(
+        &state,
+        dl.as_ref(),
+        &urls_raw[0],
+        &source_id,
+        &external_id,
+        &opts,
+    )
+    .await
+    {
         Ok(res) => api_ok(json!({
             "ok": true,
             "submitted": 1,
@@ -8963,7 +9491,7 @@ async fn downloader_add_torrent_inner(
             "result": res,
             "data": res,
         })),
-        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err((status, msg)) => api_err(status, msg),
     }
 }
 
@@ -13085,6 +13613,7 @@ async fn dispatch_mcp_tool(
                                 seeders: Some(item.online_holders_count.max(1) as i32),
                                 hit_and_run: Some(false),
                                 download_factor: Some(0.0),
+                                ..Default::default()
                             });
                         }
                     }
@@ -16412,6 +16941,7 @@ function download(ctx) {
                     seeders: Some(42),
                     hit_and_run: Some(false),
                     download_factor: Some(0.0),
+                    ..Default::default()
                 }],
             }),
         );
@@ -17069,5 +17599,461 @@ function download(ctx) {
             strm_content.contains("storage=my-webdav"),
             "non-115 STRM URL must contain storage=my-webdav via resolve_effective_task_for_driver: {strm_content}"
         );
+    }
+
+    #[test]
+    fn wave18_d6_p0_1_mask_secret_preview_utf8_cjk_no_panic() {
+        assert_eq!(mask_secret_preview(""), "");
+        assert_eq!(mask_secret_preview("   "), "");
+        assert_eq!(mask_secret_preview("中文令牌测试"), "****");
+        assert_eq!(mask_secret_preview("中文令牌测试12345"), "中文令牌****2345");
+        assert_eq!(mask_secret_preview("12345678"), "****");
+        assert_eq!(mask_secret_preview("123456789"), "1234****6789");
+    }
+
+    #[test]
+    fn wave18_d5_p1_2_hexpool_respects_strm_task_hexpool_exclude() {
+        let mut cfg = hexgate_core::HexgateConfig::default();
+        cfg.strm.tasks.push(StrmTaskConfig {
+            name: "Shared Movies".into(),
+            storage_type: "115".into(),
+            storage_name: "115".into(),
+            path: "/Movies/Shared".into(),
+            enabled: true,
+            hexpool_exclude: false,
+            ..Default::default()
+        });
+        cfg.strm.tasks.push(StrmTaskConfig {
+            name: "Private Movies".into(),
+            storage_type: "115".into(),
+            storage_name: "115".into(),
+            path: "/Movies/Private".into(),
+            enabled: true,
+            hexpool_exclude: true,
+            ..Default::default()
+        });
+
+        let (share_scopes, excluded_scopes) = build_hexpool_share_scopes(&cfg);
+        assert_eq!(share_scopes.len(), 1);
+        assert_eq!(share_scopes[0]["path"], "/Movies/Shared");
+        assert_eq!(share_scopes[0]["excluded"], false);
+        assert_eq!(excluded_scopes.len(), 1);
+        assert_eq!(excluded_scopes[0]["path"], "/Movies/Private");
+        assert_eq!(excluded_scopes[0]["excluded"], true);
+
+        let roots = collect_hexpool_scan_roots(&cfg, &[]);
+        assert_eq!(roots, vec!["/Movies/Shared".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn wave18_d5_p1_3_hexpool_challenge_rejects_when_disabled() {
+        let (_dir, state, app, _tok) = setup_test_app().await;
+
+        let cb_secret = "cb-secret-wave18-test";
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.enabled = false;
+            next.hexpool.assist_enabled = true;
+            next.hexpool.callback_secret = cb_secret.into();
+            state.persist_config(None, next).unwrap();
+        }
+
+        let payload = serde_json::to_vec(&json!({
+            "request_id": "req-disabled-1",
+            "sha1": "A".repeat(40),
+            "sign_check": "0-1023"
+        }))
+        .unwrap();
+        let ts = Utc::now().timestamp();
+        let sig = hexgate_services::compute_webhook_signature(cb_secret, ts, &payload);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/hexpool/callback/challenge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(HEXPOOL_HEADER_TIMESTAMP, ts.to_string())
+            .header(HEXPOOL_HEADER_SIGNATURE, sig.clone())
+            .body(Body::from(payload.clone()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error_code"], ERR_CODE_ASSIST_DISABLED);
+
+        // Also reject when enabled=true but assist_enabled=false
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.enabled = true;
+            next.hexpool.assist_enabled = false;
+            next.hexpool.callback_secret = cb_secret.into();
+            state.persist_config(None, next).unwrap();
+        }
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/api/hexpool/callback/challenge")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(HEXPOOL_HEADER_TIMESTAMP, ts.to_string())
+            .header(HEXPOOL_HEADER_SIGNATURE, sig)
+            .body(Body::from(payload))
+            .unwrap();
+        let resp2 = app.clone().oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body2: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp2.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body2["ok"], false);
+        assert_eq!(body2["error_code"], ERR_CODE_ASSIST_DISABLED);
+    }
+
+    #[tokio::test]
+    async fn wave18_d5_p2_6_hexpool_toggle_published_skips_remote_unpublish_if_other_row_enabled() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let revoked_shas = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let revoked_srv = revoked_shas.clone();
+        let mock_gw = Router::new().route(
+            "/hexpool/v1/resources/batch-delete",
+            post(move |Json(body): Json<Value>| {
+                let revoked = revoked_srv.clone();
+                async move {
+                    let shas: Vec<String> = body["sha1s"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let n = shas.len();
+                    revoked.lock().extend(shas);
+                    Json(json!({ "deleted": n }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_gw).await;
+        });
+
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.enabled = true;
+            next.hexpool.pool_url = format!("http://{gw_addr}");
+            next.hexpool.node_id = "node_dup".into();
+            next.hexpool.node_token = "tok_dup".into();
+            state.persist_config(None, next).unwrap();
+        }
+
+        let dup_sha1 = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let row1 = state
+            .store
+            .upsert_hexpool_published_file(&HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115-acct-a".into(),
+                sha1: dup_sha1.into(),
+                file_size: 200 * 1024 * 1024,
+                file_name: "Dup.Movie.2024.1080p.mkv".into(),
+                file_path: "/Movies/Copy1/Dup.Movie.2024.1080p.mkv".into(),
+                pick_code: "pc_dup_1".into(),
+                media_type: "movie".into(),
+                tmdb_id: 1001,
+                tmdb_title: "Dup Movie".into(),
+                tmdb_year: 2024,
+                season: 0,
+                episode: 0,
+                quality: "1080P".into(),
+                source: "WEB-DL".into(),
+                video_codec: "HEVC".into(),
+                publish_origin: "scan".into(),
+                enabled: true,
+                user_disabled: false,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let row2 = state
+            .store
+            .upsert_hexpool_published_file(&HexPoolPublishedFileRow {
+                id: 0,
+                driver_name: "115-acct-b".into(),
+                sha1: dup_sha1.into(),
+                file_size: 200 * 1024 * 1024,
+                file_name: "Dup.Movie.2024.1080p.mkv".into(),
+                file_path: "/Movies/Copy2/Dup.Movie.2024.1080p.mkv".into(),
+                pick_code: "pc_dup_2".into(),
+                media_type: "movie".into(),
+                tmdb_id: 1001,
+                tmdb_title: "Dup Movie".into(),
+                tmdb_year: 2024,
+                season: 0,
+                episode: 0,
+                quality: "1080P".into(),
+                source: "WEB-DL".into(),
+                video_codec: "HEVC".into(),
+                publish_origin: "scan".into(),
+                enabled: true,
+                user_disabled: false,
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_ne!(row1.id, row2.id);
+
+        // Disabling only the first row MUST NOT call remote unpublish_batch while row2 is still enabled
+        let (st1, body1) = call_json(
+            &app,
+            "PUT",
+            &format!("/api/hexpool/published/{}", row1.id),
+            Some(&tok),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "body1={body1}");
+        assert!(
+            revoked_shas.lock().is_empty(),
+            "remote unpublish_batch must NOT be called while another enabled row holds the same SHA1"
+        );
+
+        // Disabling the last remaining enabled row MUST call remote unpublish_batch
+        let (st2, body2) = call_json(
+            &app,
+            "PUT",
+            &format!("/api/hexpool/published/{}", row2.id),
+            Some(&tok),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "body2={body2}");
+        assert_eq!(revoked_shas.lock().as_slice(), &[dup_sha1.to_owned()]);
+    }
+
+    struct BytesRecordingDownloader {
+        id: String,
+        added_bytes: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
+        added_urls: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl DownloaderClient for BytesRecordingDownloader {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn kind(&self) -> &str {
+            "qbittorrent"
+        }
+        async fn list_tasks(&self) -> hexgate_core::Result<Vec<DownloaderTask>> {
+            Ok(Vec::new())
+        }
+        async fn add_url(
+            &self,
+            url: &str,
+            _save_path: Option<&str>,
+            _category: Option<&str>,
+        ) -> hexgate_core::Result<()> {
+            self.added_urls.lock().push(url.to_owned());
+            Ok(())
+        }
+        async fn add_torrent_bytes(
+            &self,
+            torrent_bytes: &[u8],
+            _opts: &AddTorrentOptions,
+        ) -> hexgate_core::Result<SubmitTorrentResult> {
+            self.added_bytes.lock().push(torrent_bytes.to_vec());
+            let meta = parse_torrent_metadata(torrent_bytes)?;
+            Ok(SubmitTorrentResult {
+                info_hash: meta.info_hash,
+                name: meta.name,
+                already_exists: false,
+            })
+        }
+        async fn add_url_with_options(
+            &self,
+            url: &str,
+            _opts: &AddTorrentOptions,
+        ) -> hexgate_core::Result<SubmitTorrentResult> {
+            self.added_urls.lock().push(url.to_owned());
+            Ok(SubmitTorrentResult {
+                info_hash: extract_magnet_info_hash(url).unwrap_or_default(),
+                name: String::new(),
+                already_exists: false,
+            })
+        }
+        async fn get_version_and_free_space(&self) -> hexgate_core::Result<DownloaderStatus> {
+            Ok(DownloaderStatus::default())
+        }
+        async fn pause(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+        async fn resume(&self, _hashes: &[String]) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, _hashes: &[String], _delete_files: bool) -> hexgate_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wave18_d4_p1_9_downloader_submit_fetches_torrent_bytes_server_side() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let (torrent_bytes, expected_hash) = hexgate_sources::bencode::build_probe_torrent(
+            "Wave18.Test.Movie.2024.1080p",
+            16 * 1024,
+            &[hexgate_sources::bencode::ProbeTorrentFile {
+                name: "movie.mkv".into(),
+                payload: hexgate_sources::bencode::build_probe_file_payload("wave18", 0, 16 * 1024),
+            }],
+        );
+        let torrent_bytes_mteam = torrent_bytes.clone();
+        let torrent_bytes_http = torrent_bytes.clone();
+
+        let mteam_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mteam_addr = mteam_listener.local_addr().unwrap();
+        let mteam_base = format!("http://{mteam_addr}");
+        let dl_url_mteam = format!("{mteam_base}/dl/778899.torrent");
+
+        let mock_mteam = Router::new()
+            .route(
+                "/api/torrent/genDlToken",
+                post(move || {
+                    let u = dl_url_mteam.clone();
+                    async move { Json(json!({ "code": "0", "data": u })) }
+                }),
+            )
+            .route(
+                "/dl/778899.torrent",
+                get(move || {
+                    let b = torrent_bytes_mteam.clone();
+                    async move { ([(header::CONTENT_TYPE, "application/x-bittorrent")], b) }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(mteam_listener, mock_mteam).await;
+        });
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_base = format!("http://{http_addr}");
+        let redirect_magnet =
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Redirected";
+
+        let mock_http = Router::new()
+            .route(
+                "/download.php",
+                get(move || {
+                    let b = torrent_bytes_http.clone();
+                    async move { ([(header::CONTENT_TYPE, "application/x-bittorrent")], b) }
+                }),
+            )
+            .route(
+                "/redirect-magnet.torrent",
+                get(move || async move {
+                    (StatusCode::FOUND, [(header::LOCATION, redirect_magnet)])
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(http_listener, mock_http).await;
+        });
+
+        {
+            let mut next = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String(DRIVER_MTEAM_API.into()),
+            );
+            extra.insert("site_id".into(), serde_yaml_ng::Value::String("mteam".into()));
+            extra.insert(
+                "api_url".into(),
+                serde_yaml_ng::Value::String(mteam_base.clone()),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "mteam-wave18".into(),
+                plugin_type: "pt".into(),
+                name: "M-Team Wave18".into(),
+                enabled: true,
+                base_url: mteam_base.clone(),
+                token: "mock-mteam-key".into(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        let added_bytes = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+        let added_urls = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        state.downloaders.insert(
+            "qb-wave18".into(),
+            Arc::new(BytesRecordingDownloader {
+                id: "qb-wave18".into(),
+                added_bytes: added_bytes.clone(),
+                added_urls: added_urls.clone(),
+            }),
+        );
+
+        // 1. hexgate-payload:// resolving to mteam-id://778899 MUST fetch .torrent bytes via M-Team PT plugin
+        let mteam_tok = state.issue_payload_token("mteam-id://778899".into());
+        let (st1, res1) = call_json(
+            &app,
+            "POST",
+            "/api/downloaders/qb-wave18/submit",
+            Some(&tok),
+            Some(json!({ "payload_token": mteam_tok })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "res1={res1}");
+        assert_eq!(
+            res1["info_hash"].as_str().unwrap().to_ascii_lowercase(),
+            expected_hash.to_ascii_lowercase()
+        );
+        assert_eq!(added_bytes.lock().len(), 1);
+        assert_eq!(added_bytes.lock()[0], torrent_bytes);
+        assert!(
+            added_urls.lock().is_empty(),
+            "mteam-id:// must NEVER be passed directly to add_url_with_options"
+        );
+
+        // 2. hexgate-payload:// resolving to HTTP download.php?passkey=secret MUST fetch .torrent bytes server-side
+        let http_tok =
+            state.issue_payload_token(format!("{http_base}/download.php?id=42&passkey=secret"));
+        let (st2, res2) = call_json(
+            &app,
+            "POST",
+            "/api/downloaders/qb-wave18/submit",
+            Some(&tok),
+            Some(json!({ "url": http_tok })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "res2={res2}");
+        assert_eq!(added_bytes.lock().len(), 2);
+        assert_eq!(added_bytes.lock()[1], torrent_bytes);
+        assert!(
+            added_urls.lock().is_empty(),
+            "passkey .torrent URL must NEVER be passed directly to add_url_with_options"
+        );
+
+        // 3. HTTP .torrent URL redirecting to magnet:? falls back to add_url_with_options(magnet)
+        let (st3, res3) = call_json(
+            &app,
+            "POST",
+            "/api/downloaders/qb-wave18/submit",
+            Some(&tok),
+            Some(json!({ "url": format!("{http_base}/redirect-magnet.torrent") })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "res3={res3}");
+        assert_eq!(added_bytes.lock().len(), 2);
+        assert_eq!(added_urls.lock().as_slice(), &[redirect_magnet.to_owned()]);
     }
 }

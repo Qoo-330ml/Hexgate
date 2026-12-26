@@ -161,7 +161,7 @@ pub struct InspectedLink {
 }
 
 static RE_115_SHARE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)https?://(?:115\.com|115cdn\.com|anxia\.com)/s/([a-z0-9]+)(?:\?[^\s]*password=([a-z0-9]{4}))?").unwrap()
+    Regex::new(r"(?i)https?://(?:115\.com|115cdn\.com|anxia\.com)/s/([a-z0-9_-]+)(?:\?[^\s]*password=([a-z0-9]{4}))?").unwrap()
 });
 static RE_PASSCODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:访问码|提取码|密码|password)[：:\s=]*([a-z0-9]{4})").unwrap()

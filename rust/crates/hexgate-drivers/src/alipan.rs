@@ -18,11 +18,10 @@ use sha1::Sha1;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::util::{
-    TtlMap, build_http_client, extra_map_json, hash_file_sha1_hex, json_param_bool, json_param_str,
-    load_json_state_migrating, parse_flexible_datetime, resolve_driver_state_paths,
-    resolve_plugin_access_token, resolve_plugin_root_path, save_json_state,
-    stream_file_range_body,
-    unwrap_auth_params, validate_entry_name,
+    TtlMap, build_http_client_with_proxy, extra_map_json, hash_file_sha1_hex, json_param_bool,
+    json_param_str, load_json_state_migrating, parse_flexible_datetime, resolve_driver_state_paths,
+    resolve_plugin_access_token, resolve_plugin_proxy_url, resolve_plugin_root_path,
+    save_json_state, stream_file_range_body, unwrap_auth_params, validate_entry_name,
 };
 
 pub const DEFAULT_ALIPAN_BASE_URL: &str = "https://openapi.alipan.com";
@@ -59,6 +58,7 @@ pub struct AlipanConfig {
     pub rapid_upload: bool,
     pub stream_mode: String,
     pub insecure_tls: bool,
+    pub proxy_url: String,
     pub state_dir: Option<PathBuf>,
     pub state_path: Option<PathBuf>,
     pub on_token_refresh: Option<AlipanTokenCallback>,
@@ -89,6 +89,7 @@ impl Default for AlipanConfig {
             rapid_upload: true,
             stream_mode: "redirect".to_owned(),
             insecure_tls: false,
+            proxy_url: String::new(),
             state_dir: None,
             state_path: None,
             on_token_refresh: None,
@@ -158,6 +159,7 @@ impl AlipanConfig {
             rapid_upload: json_param_bool(&extra, "rapid_upload", true),
             stream_mode: inst.stream_mode.clone(),
             insecure_tls: inst.insecure_tls || json_param_bool(&extra, "insecure_tls", false),
+            proxy_url: resolve_plugin_proxy_url(&extra),
             state_dir,
             legacy_oauth_token_url: json_param_str(&extra, "oauth_token_url"),
             ..Default::default()
@@ -185,9 +187,24 @@ impl AlipanConfig {
             client_secret,
             use_online_api: json_param_bool(p, "use_online_api", default_online),
             insecure_tls: json_param_bool(p, "insecure_tls", false),
+            proxy_url: resolve_plugin_proxy_url(p),
             state_dir,
             ..Default::default()
         }
+    }
+
+    pub fn with_proxy(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url.unwrap_or_default().trim().to_owned();
+        self
+    }
+
+    pub fn with_proxy_fallback(mut self, proxy_url: Option<&str>) -> Self {
+        if self.proxy_url.trim().is_empty()
+            && let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.proxy_url = p.to_owned();
+        }
+        self
     }
 }
 
@@ -428,15 +445,17 @@ impl AlipanDriver {
             }
         }
 
-        let http = build_http_client(
+        let http = build_http_client_with_proxy(
             Some(Duration::from_secs(60)),
             cfg.insecure_tls,
             reqwest::redirect::Policy::limited(10),
+            Some(cfg.proxy_url.as_str()),
         );
-        let upload_http = build_http_client(
+        let upload_http = build_http_client_with_proxy(
             None,
             cfg.insecure_tls,
             reqwest::redirect::Policy::limited(10),
+            Some(cfg.proxy_url.as_str()),
         );
 
         Self {

@@ -172,10 +172,14 @@ if [ "${CURRENT_UID}" -eq 0 ] && { [ "${PUID}" != "0" ] || [ "${PGID}" != "0" ];
 fi
 
 # 6. 启动横幅与运行信息
+case "${SERVER_PORT}" in
+    *:*) SERVER_LISTEN_DISPLAY="${SERVER_PORT}" ;;
+    *)   SERVER_LISTEN_DISPLAY=":${SERVER_PORT}" ;;
+esac
 echo "========================================================================"
 echo "◈ Hexgate Rust (hexgate-rs)"
 echo "  Architecture : Native Axum 302/Emby Proxy, Zero Caddy, Zero FFmpeg"
-echo "  Admin/Portal : :${SERVER_PORT} (默认账号 admin / admin123)"
+echo "  Admin/Portal : ${SERVER_LISTEN_DISPLAY} (默认账号 admin / admin123)"
 echo "  Playback 302 : ${HEXGATE_PLAYBACK_ADDR:-disabled}"
 echo "  Config File  : ${CONFIG_PATH}"
 echo "  SQLite DB    : ${HEXGATE_DB}"

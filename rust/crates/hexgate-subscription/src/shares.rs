@@ -2,10 +2,14 @@
 //! and persistent 7-day `subscription_share_list_cache` & `subscription_share_skips` integration.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use hexgate_core::{HexError, Result};
 use hexgate_db::{
     MediaSeasonRow, ResourceCandidateRow, Store, SubscriptionActivityRow, SubscriptionAttemptRow,
@@ -204,7 +208,19 @@ impl ShareCacheManager {
         let entries = if status == "ok" {
             match row.entries_gzip.as_deref() {
                 Some(bytes) if !bytes.is_empty() => {
-                    serde_json::from_slice::<Vec<ShareFileEntry>>(bytes).unwrap_or_default()
+                    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+                        let mut decoder = GzDecoder::new(bytes);
+                        let mut plain = Vec::new();
+                        if decoder.read_to_end(&mut plain).is_ok() {
+                            serde_json::from_slice::<Vec<ShareFileEntry>>(&plain)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        // Backward compatibility with legacy uncompressed Rust JSON blobs.
+                        serde_json::from_slice::<Vec<ShareFileEntry>>(bytes).unwrap_or_default()
+                    }
                 }
                 _ => Vec::new(),
             }
@@ -238,14 +254,21 @@ impl ShareCacheManager {
         };
         let row = match status {
             ShareListFetchStatus::Ok { title, entries } => {
-                let encoded = serde_json::to_vec(entries)
+                let raw_json = serde_json::to_vec(entries)
                     .map_err(|e| HexError::Other(format!("encode share entries: {e}")))?;
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                encoder
+                    .write_all(&raw_json)
+                    .map_err(|e| HexError::Other(format!("gzip share entries: {e}")))?;
+                let compressed = encoder
+                    .finish()
+                    .map_err(|e| HexError::Other(format!("finish gzip share entries: {e}")))?;
                 SubscriptionShareListCacheRow {
                     share_code: code,
                     provider: prov,
                     status: "ok".to_owned(),
                     share_title: title.clone(),
-                    entries_gzip: Some(encoded),
+                    entries_gzip: Some(compressed),
                     expires_at: (now + ChronoDuration::days(SHARE_LIST_CACHE_TTL_DAYS)).to_rfc3339(),
                     updated_at: now.to_rfc3339(),
                 }
@@ -1632,5 +1655,80 @@ mod tests {
             .unwrap()
             .expect("pinned share transfer must persist WantedSelectionState");
         assert_eq!(e2_sel.pipeline_job_id, Some(77));
+    }
+
+    #[tokio::test]
+    async fn share_cache_manager_round_trips_gzip_and_reads_legacy_uncompressed_json() {
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let mgr = ShareCacheManager::new(store.clone());
+        let now = Utc::now();
+
+        let entries = vec![ShareFileEntry {
+            id: "f100".into(),
+            name: "Severance.S02E01.2160p.WEB-DL.mkv".into(),
+            path: "/Severance/Severance.S02E01.2160p.WEB-DL.mkv".into(),
+            size: 4_500_000_000,
+            is_dir: false,
+        }];
+
+        // 1. Writing through ShareCacheManager MUST store gzip-compressed bytes (0x1f 0x8b magic)
+        mgr.save_share_list_cache(
+            "sw_gzip_ok",
+            "115",
+            &ShareListFetchStatus::Ok {
+                title: "Severance S02".into(),
+                entries: entries.clone(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        let raw_row = store
+            .get_share_list_cache("sw_gzip_ok")
+            .await
+            .unwrap()
+            .expect("cached row should exist");
+        let raw_bytes = raw_row
+            .entries_gzip
+            .as_deref()
+            .expect("entries_gzip must be populated");
+        assert!(
+            raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b,
+            "entries_gzip must be gzip compressed"
+        );
+
+        let loaded = mgr
+            .load_cached_share_list("sw_gzip_ok")
+            .await
+            .unwrap()
+            .expect("cached share list should load");
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].id, "f100");
+        assert_eq!(loaded.entries[0].name, "Severance.S02E01.2160p.WEB-DL.mkv");
+
+        // 2. Legacy uncompressed JSON blobs written by older Rust builds MUST remain readable
+        let legacy_json = serde_json::to_vec(&entries).unwrap();
+        store
+            .upsert_share_list_cache(&SubscriptionShareListCacheRow {
+                share_code: "sw_legacy_json".into(),
+                provider: "115".into(),
+                status: "ok".into(),
+                share_title: "Legacy Row".into(),
+                entries_gzip: Some(legacy_json),
+                expires_at: (now + ChronoDuration::days(7)).to_rfc3339(),
+                updated_at: now.to_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+        let loaded_legacy = mgr
+            .load_cached_share_list("sw_legacy_json")
+            .await
+            .unwrap()
+            .expect("legacy uncompressed row should still load");
+        assert_eq!(loaded_legacy.entries.len(), 1);
+        assert_eq!(loaded_legacy.entries[0].id, "f100");
     }
 }

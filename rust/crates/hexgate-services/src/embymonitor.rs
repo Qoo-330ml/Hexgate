@@ -986,13 +986,16 @@ impl EmbyMonitorService {
         cfg: &EmbyMonitorConfig,
     ) -> Result<PollSessionsSummary> {
         let mut summary = PollSessionsSummary::default();
-        let mut live_ids = HashSet::new();
         let ip_threshold = if cfg.max_concurrent_ips == 0 {
             2
         } else {
             cfg.max_concurrent_ips
         };
 
+        // Precompute live playing session IDs and prune ended sessions BEFORE evaluating risks
+        // (Go `internal/embymonitor/monitor.go:305-321`), so switching devices within a single
+        // poll window never falsely triggers `concurrent_stream` or `multi_ip`.
+        let mut live_ids = HashSet::new();
         for dto in raw_sessions {
             if !dto.has_now_playing {
                 continue;
@@ -1001,6 +1004,27 @@ impl EmbyMonitorService {
                 continue;
             }
             live_ids.insert(dto.id.clone());
+        }
+
+        let stale_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|e| !live_ids.contains(e.key()))
+            .map(|e| e.key().clone())
+            .collect();
+        for sid in stale_ids {
+            if self.stop_session_and_persist(&sid).await? {
+                summary.ended_sessions += 1;
+            }
+        }
+
+        for dto in raw_sessions {
+            if !dto.has_now_playing {
+                continue;
+            }
+            if dto.id.trim().is_empty() || dto.user_id.trim().is_empty() {
+                continue;
+            }
             summary.live_sessions += 1;
 
             let progress = if dto.runtime_ticks > 0 && dto.position_ticks > 0 {
@@ -1051,18 +1075,6 @@ impl EmbyMonitorService {
             }
         }
 
-        // End any previously tracked sessions no longer present in live Emby `/Sessions`.
-        let stale_ids: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|e| !live_ids.contains(e.key()))
-            .map(|e| e.key().clone())
-            .collect();
-        for sid in stale_ids {
-            if self.stop_session_and_persist(&sid).await? {
-                summary.ended_sessions += 1;
-            }
-        }
         Ok(summary)
     }
 
@@ -2146,5 +2158,78 @@ mod tests {
         let mirrored = monitor.get_user_by_id("u-remote-only").await.unwrap().expect("missing local mirror row must be created");
         assert!(!mirrored.enabled);
         assert_eq!(mirrored.emby_user_name, "remote_user");
+    }
+
+    #[tokio::test]
+    async fn d5_p1_1_switching_devices_between_polls_does_not_trigger_concurrent_or_multi_ip_risk() {
+        use hexgate_core::config::ConcurrentStreamControlConfig;
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let monitor = EmbyMonitorService::new(db.store());
+        let cfg = EmbyMonitorConfig {
+            enabled: true,
+            max_concurrent_ips: 2,
+            action: "ban".into(),
+            concurrent_stream: ConcurrentStreamControlConfig {
+                enabled: true,
+                max_streams: 1,
+                risk_action: "stop_session".into(),
+                cooldown_seconds: 60,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        monitor.update_monitor_config(cfg.clone());
+
+        let raw_s1 = EmbyRawSession {
+            id: "S1".into(),
+            user_id: "u-switch".into(),
+            user_name: "bob".into(),
+            client: "Infuse".into(),
+            device_name: "Device A".into(),
+            remote_end_point: "203.0.113.10".into(),
+            has_now_playing: true,
+            now_playing_item_id: "item-1".into(),
+            now_playing_item_name: "Movie A".into(),
+            ..Default::default()
+        };
+        let poll1 = monitor
+            .process_polled_sessions(&[raw_s1], &cfg)
+            .await
+            .unwrap();
+        assert_eq!(poll1.live_sessions, 1);
+        assert_eq!(poll1.ended_sessions, 0);
+        assert!(poll1.alerts.is_empty());
+
+        // Next poll: user stopped Device A (S1, IP1) and started Device B (S2, IP2)
+        let raw_s2 = EmbyRawSession {
+            id: "S2".into(),
+            user_id: "u-switch".into(),
+            user_name: "bob".into(),
+            client: "VidHub".into(),
+            device_name: "Device B".into(),
+            remote_end_point: "198.51.100.20".into(),
+            has_now_playing: true,
+            now_playing_item_id: "item-2".into(),
+            now_playing_item_name: "Movie B".into(),
+            ..Default::default()
+        };
+        let poll2 = monitor
+            .process_polled_sessions(&[raw_s2], &cfg)
+            .await
+            .unwrap();
+        assert_eq!(poll2.ended_sessions, 1, "S1 must be pruned before evaluating S2");
+        assert_eq!(poll2.live_sessions, 1);
+        assert!(
+            poll2.alerts.is_empty(),
+            "device switch within one poll window must NOT trigger concurrent_stream or multi_ip: {:?}",
+            poll2.alerts
+        );
+        assert_eq!(monitor.active_session_ids(), vec!["S2".to_owned()]);
+        assert!(
+            monitor.recent_risk_events(10).await.unwrap().is_empty(),
+            "no risk events should be recorded for normal device switching"
+        );
     }
 }

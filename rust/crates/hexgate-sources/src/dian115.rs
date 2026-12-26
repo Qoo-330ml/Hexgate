@@ -3528,17 +3528,40 @@ impl Dian115Source {
         let act = action_id.trim().to_ascii_lowercase();
         match act.as_str() {
             "checkin" | "signin" | "daily_signin" => {
+                let accounts = self.select_accounts(params)?;
                 let mode = params
                     .get("mode")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&self.signin_mode);
+                let skip_if_done_today = json_flex_bool(params.get("skip_if_done_today"));
                 let today = shanghai_date_key();
-                let mut results = Vec::new();
+                let mut results = Vec::with_capacity(accounts.len());
                 let mut total_delta = 0;
-                for acc in &self.accounts {
+                let mut any_ok = false;
+                for acc in &accounts {
+                    if skip_if_done_today {
+                        let (last_date, last_msg) = self.store.get_checkin_state(&acc.key);
+                        if last_date == today {
+                            any_ok = true;
+                            results.push(json!({
+                                "account_key": acc.key,
+                                "ok": true,
+                                "skipped": true,
+                                "already_signed": true,
+                                "points_delta": 0,
+                                "message": if last_msg.is_empty() {
+                                    "今日已签到（已跳过）".to_owned()
+                                } else {
+                                    last_msg
+                                },
+                            }));
+                            continue;
+                        }
+                    }
                     match acc.client.signin(mode).await {
                         Ok(r) => {
+                            any_ok = true;
                             total_delta += r.points_delta;
                             self.store.save_checkin_result(&acc.key, &today, &r.message);
                             results.push(json!({
@@ -3561,8 +3584,12 @@ impl Dian115Source {
                     }
                 }
                 Ok(SourceActionResponse {
-                    ok: true,
-                    message: format!("颠影签到完成（累计 +{total_delta} 积分）"),
+                    ok: any_ok,
+                    message: if any_ok {
+                        format!("颠影签到完成（累计 +{total_delta} 积分）")
+                    } else {
+                        "颠影签到失败".to_owned()
+                    },
                     data: json!({ "date": today, "mode": mode, "points_delta": total_delta, "accounts": results }),
                 })
             }
@@ -3627,12 +3654,31 @@ impl Dian115Source {
                         "in_risk_cooldown": in_cooldown,
                         "today_unlocks": today_unlocks,
                     });
-                    if let Some(pts) = acc.client.last_known_points() {
-                        total_points += i64::from(pts);
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert("points".into(), json!(pts));
-                        }
+                    if let Some(pts) = acc.client.last_known_points()
+                        && let Some(obj) = item.as_object_mut()
+                    {
+                        obj.insert("points".into(), json!(pts));
                     }
+                    let me_ok = match acc.client.get_me().await {
+                        Ok(me) => {
+                            total_points += i64::from(me.user.points);
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("points".into(), json!(me.user.points));
+                                obj.insert("vip".into(), json!(me.user.vip));
+                                obj.insert(
+                                    "nickname".into(),
+                                    json!(first_non_empty(&[&me.user.nickname, &me.user.username])),
+                                );
+                            }
+                            true
+                        }
+                        Err(_) => {
+                            if let Some(pts) = acc.client.last_known_points() {
+                                total_points += i64::from(pts);
+                            }
+                            false
+                        }
+                    };
                     match acc.client.get_entitlements(force).await {
                         Ok(ent) => {
                             ok_count += 1;
@@ -3664,9 +3710,14 @@ impl Dian115Source {
                         Err(e) => {
                             let err_s = e.to_string();
                             if let Some(obj) = item.as_object_mut() {
-                                obj.insert("ok".into(), json!(false));
-                                obj.insert("error".into(), json!(err_s));
                                 obj.insert("entitlements_error".into(), json!(err_s));
+                                if me_ok {
+                                    ok_count += 1;
+                                    obj.insert("ok".into(), json!(true));
+                                } else {
+                                    obj.insert("ok".into(), json!(false));
+                                    obj.insert("error".into(), json!(err_s));
+                                }
                             }
                         }
                     }
@@ -3913,6 +3964,7 @@ impl Dian115Source {
                     .unwrap_or_default();
 
                 let mut enriched_items = Vec::with_capacity(raw_items.len());
+                let mut to_remember = Vec::with_capacity(raw_items.len());
                 for mut item in raw_items {
                     if let Some(obj) = item.as_object_mut() {
                         let status = json_flex_str(obj.get("status")).to_ascii_lowercase();
@@ -3921,6 +3973,8 @@ impl Dian115Source {
                         }
                         let share_id = json_flex_i64(obj.get("share_id"));
                         let res_id = json_flex_i64(obj.get("resource_id"));
+                        let share_kind = json_flex_str(obj.get("share_kind"));
+                        let offline_type = json_flex_str(obj.get("offline_type"));
                         let mut cached_url = String::new();
                         let mut cached_rc = String::new();
                         let mut cached_unlocked = false;
@@ -3942,6 +3996,18 @@ impl Dian115Source {
                                 let rc_raw = json_flex_str(obj.get("receive_code"));
                                 let (u, rc) = normalize_unlocked_link(&inline_raw, &sc, &rc_raw);
                                 if !u.is_empty() {
+                                    self.store.save_unlocked(UnlockedShareRecord {
+                                        share_id,
+                                        resource_id: res_id,
+                                        account: String::new(),
+                                        share_kind: share_kind.clone(),
+                                        offline_type: offline_type.clone(),
+                                        url: u.clone(),
+                                        receive_code: rc.clone(),
+                                        cost_points: 0,
+                                        already_unlocked: true,
+                                        unlocked_at: Utc::now().timestamp(),
+                                    });
                                     cached_url = u;
                                     cached_rc = rc;
                                     cached_unlocked = true;
@@ -3951,6 +4017,16 @@ impl Dian115Source {
                                     cost = 0;
                                 }
                             }
+                            to_remember.push(PortalShare {
+                                id: share_id,
+                                resource_id: res_id,
+                                status: status.clone(),
+                                share_kind,
+                                offline_type,
+                                unlock_cost: cost as i32,
+                                is_unlocked: unlocked,
+                                ..Default::default()
+                            });
                             if json_flex_str(obj.get("external_id")).is_empty() {
                                 obj.insert(
                                     "external_id".into(),
@@ -3972,6 +4048,9 @@ impl Dian115Source {
                         obj.insert("unlock_cost".into(), json!(cost));
                     }
                     enriched_items.push(item);
+                }
+                if !to_remember.is_empty() {
+                    self.remember_shares(&to_remember, 0, false);
                 }
 
                 Ok(SourceActionResponse {
@@ -4390,14 +4469,21 @@ impl ResourceSource for Dian115Source {
                     fingerprint: make_fingerprint("dian115", &dl_or_ext),
                     source_instance_id: self.id.clone(),
                     source_kind: "dian115".into(),
+                    provider: it.provider,
+                    category: it.category,
                     external_id: it.external_id,
                     title: it.title,
+                    subtitle: it.subtitle,
+                    tmdb_id: it.tmdb_id,
+                    imdb_id: it.imdb_id,
+                    douban_id: it.douban_id,
                     download_url: it.download_url,
                     receive_code: it.receive_code,
+                    ed2k: it.ed2k,
+                    info_hash: it.info_hash,
+                    files_hint: it.files_hint,
                     size_bytes: it.size_bytes,
-                    seeders: None,
-                    hit_and_run: None,
-                    download_factor: None,
+                    ..Default::default()
                 }
             })
             .collect())
@@ -4509,12 +4595,27 @@ pub fn format_external_id(share_id: i64, resource_id: i64) -> String {
 }
 
 pub fn parse_external_id(raw: &str) -> Option<(i64, i64)> {
-    let s = raw.trim().strip_prefix("dian115:").unwrap_or(raw.trim());
-    let mut parts = s.split(':');
-    let sid = parts.next()?.trim().parse::<i64>().ok().filter(|&v| v > 0)?;
+    let trimmed = raw.trim();
+    let s = trimmed
+        .strip_prefix("dian115:")
+        .or_else(|| trimmed.strip_prefix("DIAN115:"))
+        .unwrap_or(trimmed);
+    let parts: Vec<&str> = s.split(':').map(str::trim).collect();
+    if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("share") {
+        let sid = parts[1].parse::<i64>().ok().filter(|&v| v > 0)?;
+        let rid = if parts.len() >= 4 && parts[2].eq_ignore_ascii_case("res") {
+            parts[3].parse::<i64>().ok().filter(|&v| v > 0).unwrap_or(0)
+        } else if parts.len() >= 3 {
+            parts[2].parse::<i64>().ok().filter(|&v| v > 0).unwrap_or(0)
+        } else {
+            0
+        };
+        return Some((sid, rid));
+    }
+    let sid = parts.first()?.parse::<i64>().ok().filter(|&v| v > 0)?;
     let rid = parts
-        .next()
-        .and_then(|p| p.trim().parse::<i64>().ok())
+        .get(1)
+        .and_then(|p| p.parse::<i64>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(0);
     Some((sid, rid))
@@ -4800,6 +4901,52 @@ fn account_dedup_key(email: &str, token: &str) -> String {
     "empty".into()
 }
 
+fn resolve_share_season(sh: &PortalShare, media_type: &str, fallback_season: i32) -> i32 {
+    if media_type != "tv" {
+        return 0;
+    }
+    if sh.season > 0 {
+        return sh.season;
+    }
+    if sh.seasons.len() == 1 && sh.seasons[0] > 0 {
+        return sh.seasons[0];
+    }
+    fallback_season
+}
+
+fn resolve_share_episode_range(sh: &PortalShare, base_title: &str) -> (i32, i32) {
+    if !sh.episodes.is_empty() {
+        let mut min_ep = 0i32;
+        let mut max_ep = 0i32;
+        for &ep in &sh.episodes {
+            if ep <= 0 {
+                continue;
+            }
+            if min_ep == 0 || ep < min_ep {
+                min_ep = ep;
+            }
+            if ep > max_ep {
+                max_ep = ep;
+            }
+        }
+        if min_ep > 0 && max_ep > min_ep {
+            return (min_ep, max_ep);
+        }
+    }
+    if sh.episode_count > 1 {
+        let lower = base_title.to_ascii_lowercase();
+        if lower.contains("e01") || base_title.contains("第01集") || base_title.contains("第1集") {
+            return (1, sh.episode_count);
+        }
+    }
+    (0, 0)
+}
+
+fn is_literal_bool_str(s: &str) -> bool {
+    let t = s.trim();
+    t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false")
+}
+
 fn build_share_title_and_subtitle(
     res: &PortalResource,
     sh: &PortalShare,
@@ -4819,12 +4966,14 @@ fn build_share_title_and_subtitle(
     let base_low = base_title.to_ascii_lowercase();
     let mut specs = Vec::new();
     if media_type == "tv" {
-        let s_num = if sh.season > 0 {
-            sh.season
-        } else {
-            query_season
-        };
-        if s_num > 0 {
+        let s_num = resolve_share_season(sh, media_type, query_season);
+        let (min_ep, max_ep) = resolve_share_episode_range(sh, &base_title);
+        if s_num > 0 && max_ep > min_ep {
+            let range_tag = format!("S{s_num:02}E{min_ep:02}-E{max_ep:02}");
+            if !base_low.contains(&range_tag.to_ascii_lowercase()) {
+                specs.push(range_tag);
+            }
+        } else if s_num > 0 {
             let s_tag = format!("S{s_num:02}");
             if !base_low.contains(&s_tag.to_ascii_lowercase())
                 && !base_title.contains(&format!("第{s_num}季"))
@@ -4835,7 +4984,7 @@ fn build_share_title_and_subtitle(
     }
     let mut add_spec = |val: &str| {
         let v = val.trim();
-        if v.is_empty() || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false") {
+        if v.is_empty() || is_literal_bool_str(v) {
             return;
         }
         if !base_low.contains(&v.to_ascii_lowercase()) {
@@ -4847,11 +4996,35 @@ fn build_share_title_and_subtitle(
     add_spec(&sh.tag_decoded.hdr);
     add_spec(&sh.tag_decoded.video_codec);
     add_spec(&sh.tag_decoded.audio_codec);
-    if (sh.has_chinese_subtitle || sh.tag_decoded.chn_sub == "true" || sh.tag_decoded.chn_sub == "1")
-        && !base_low.contains("中字")
-        && !base_low.contains("中英")
+    add_spec(&sh.tag_decoded.frame_rate);
+
+    let subtitle_label = sh.subtitle_label.trim();
+    let chn_sub_raw = sh.tag_decoded.chn_sub.trim();
+    let chn_sub_bool = chn_sub_raw.eq_ignore_ascii_case("true") || chn_sub_raw == "1";
+    let chn_sub_non_false =
+        !chn_sub_raw.is_empty() && !chn_sub_raw.eq_ignore_ascii_case("false") && chn_sub_raw != "0";
+    if sh.has_chinese_subtitle
+        || chn_sub_bool
+        || chn_sub_non_false
+        || subtitle_label.contains('中')
     {
-        specs.push("中字".into());
+        let sub_tag = if !chn_sub_raw.is_empty()
+            && !is_literal_bool_str(chn_sub_raw)
+            && chn_sub_raw != "1"
+            && chn_sub_raw != "0"
+        {
+            chn_sub_raw
+        } else if subtitle_label.contains('中') {
+            subtitle_label
+        } else {
+            "中字"
+        };
+        if !base_low.contains("中字")
+            && !base_low.contains("中英")
+            && !base_low.contains(&sub_tag.to_ascii_lowercase())
+        {
+            specs.push(sub_tag.to_owned());
+        }
     }
     let title = if specs.is_empty() {
         base_title
@@ -5550,5 +5723,262 @@ extra:
             unlock_resp.data["entitlements"]["unlock_daily_remaining"],
             json!(18)
         );
+    }
+
+    #[tokio::test]
+    async fn dian115_parity_external_id_title_specs_checkin_entitlements_and_collection_backfill() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. parse_external_id supports canonical and legacy `share:<id>:res:<id>` formats
+        assert_eq!(parse_external_id("dian115:12345:678"), Some((12345, 678)));
+        assert_eq!(parse_external_id("dian115:12345"), Some((12345, 0)));
+        assert_eq!(
+            parse_external_id("dian115:share:12345:res:678"),
+            Some((12345, 678))
+        );
+        assert_eq!(parse_external_id("dian115:share:12345"), Some((12345, 0)));
+        assert_eq!(parse_external_id("dian115:0:678"), None);
+
+        // 2. build_share_title_and_subtitle: string chn_sub, subtitle_label "中", frame_rate, single-season fallback & S01E01-E12 range
+        let res = PortalResource {
+            title: "Severance".into(),
+            ..Default::default()
+        };
+        let sh = PortalShare {
+            id: 777,
+            seasons: vec![2],
+            episodes: vec![1, 2, 3, 12],
+            episode_count: 12,
+            subtitle_label: "内封简繁中字".into(),
+            tag_decoded: PortalTagDecoded {
+                resolution: "2160p".into(),
+                source: "WEB-DL".into(),
+                frame_rate: "60fps".into(),
+                chn_sub: "中英双字".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (title, sub) = build_share_title_and_subtitle(&res, &sh, "tv", 1);
+        assert!(title.contains("S02E01-E12"), "title={title}");
+        assert!(title.contains("60fps"), "title={title}");
+        assert!(title.contains("中英双字"), "title={title}");
+        assert!(sub.contains("12 集"), "sub={sub}");
+
+        let sh_label_only = PortalShare {
+            id: 778,
+            seasons: vec![1],
+            subtitle_label: "官方中字".into(),
+            ..Default::default()
+        };
+        let (title2, _) = build_share_title_and_subtitle(&res, &sh_label_only, "tv", 0);
+        assert!(title2.contains("S01"), "title2={title2}");
+        assert!(title2.contains("官方中字"), "title2={title2}");
+
+        // 3. Mock portal server:
+        //    - `/api/portal/me` succeeds with points=320, vip=true, nickname="Tester"
+        //    - `/api/portal/me/entitlements` returns HTTP 500 (testing get_me fallback ok: true!)
+        //    - `/api/portal/signin` succeeds for acc1 and fails (HTTP 500) for acc2
+        //    - `/api/portal/collections/88` returns inline unlocked url_115
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let signin_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let signin_hits_srv = signin_hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let signin_hits_req = signin_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .split('?')
+                        .next()
+                        .unwrap_or("");
+                    let is_acc2 = req.contains("tok-b2");
+
+                    let (status_line, body, extra) =
+                        if path == "/api/portal/auth/browser-challenge" {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({ "code": "ok", "proof": "proof-ok", "ttl": 300 })
+                                    .to_string(),
+                                "",
+                            )
+                        } else if path == "/api/portal/auth/browser-session" {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "code": "ok",
+                                    "server_time_ms": Utc::now().timestamp_millis(),
+                                    "ttl": 600
+                                })
+                                .to_string(),
+                                "Set-Cookie: __Host-portal_browser=bsid-w18; Path=/\r\n",
+                            )
+                        } else if path == "/api/portal/me" {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "code": "ok",
+                                    "user": {
+                                        "id": 1,
+                                        "username": "u1",
+                                        "nickname": "Tester",
+                                        "points": 320,
+                                        "vip": true
+                                    },
+                                    "unlock_count": 5
+                                })
+                                .to_string(),
+                                "",
+                            )
+                        } else if path == "/api/portal/me/entitlements" {
+                            (
+                                "HTTP/1.1 500 Internal Server Error",
+                                json!({ "code": "err", "msg": "entitlements temporarily unavailable" })
+                                    .to_string(),
+                                "",
+                            )
+                        } else if path == "/api/portal/signin" {
+                            signin_hits_req.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if is_acc2 {
+                                (
+                                    "HTTP/1.1 500 Internal Server Error",
+                                    json!({ "code": "err", "msg": "signin failed" }).to_string(),
+                                    "",
+                                )
+                            } else {
+                                (
+                                    "HTTP/1.1 200 OK",
+                                    json!({
+                                        "code": "ok",
+                                        "msg": "签到成功",
+                                        "points_delta": 15,
+                                        "points_balance": 335,
+                                        "consecutive_signin": 4
+                                    })
+                                    .to_string(),
+                                    "",
+                                )
+                            }
+                        } else if path == "/api/portal/collections/88" {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "code": "ok",
+                                    "collection": { "id": 88, "title": "精选片单", "item_count": 1 }
+                                })
+                                .to_string(),
+                                "",
+                            )
+                        } else if path == "/api/portal/collections/88/items" {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "code": "ok",
+                                    "items": [{
+                                        "share_id": 9901,
+                                        "resource_id": 5501,
+                                        "status": "active",
+                                        "share_kind": "115",
+                                        "url_115": "https://115cdn.com/s/sw_inline_88?password=qwer",
+                                        "receive_code": "qwer",
+                                        "unlock_cost": 30,
+                                        "is_unlocked": true
+                                    }]
+                                })
+                                .to_string(),
+                                "",
+                            )
+                        } else {
+                            ("HTTP/1.1 200 OK", json!({ "code": "ok" }).to_string(), "")
+                        };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "d-wave18-test".into(),
+            base_url: format!("http://{addr}"),
+            email: "b1@example.com".into(),
+            token: "tok-b1".into(),
+            accounts: vec![Dian115AccountSpec {
+                email: "b2@example.com".into(),
+                password: String::new(),
+                token: "tok-b2".into(),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // entitlements calls get_me() -> populates points/vip/nickname/total_points & ok=true even if entitlements fails
+        let ent = src
+            .execute_action("entitlements", &json!({ "account": "b1@example.com" }))
+            .await
+            .unwrap();
+        assert!(ent.ok, "account ok when get_me succeeds despite entitlements error");
+        assert_eq!(ent.data["total_points"], json!(320));
+        let ent_acc = &ent.data["accounts"][0];
+        assert_eq!(ent_acc["ok"], json!(true));
+        assert_eq!(ent_acc["points"], json!(320));
+        assert_eq!(ent_acc["vip"], json!(true));
+        assert_eq!(ent_acc["nickname"], json!("Tester"));
+
+        // checkin honors account filter, ok: any_ok (false when targeted account fails), and skip_if_done_today
+        let ck_fail = src
+            .execute_action("checkin", &json!({ "account": "b2@example.com" }))
+            .await
+            .unwrap();
+        assert!(!ck_fail.ok, "checkin must return ok: false when all targeted accounts fail");
+
+        let ck_ok = src
+            .execute_action("checkin", &json!({ "account": "b1@example.com" }))
+            .await
+            .unwrap();
+        assert!(ck_ok.ok);
+        let hits_after_first = signin_hits.load(std::sync::atomic::Ordering::SeqCst);
+
+        let ck_skip = src
+            .execute_action(
+                "checkin",
+                &json!({ "account": "b1@example.com", "skip_if_done_today": true }),
+            )
+            .await
+            .unwrap();
+        assert!(ck_skip.ok);
+        assert_eq!(ck_skip.data["accounts"][0]["skipped"], json!(true));
+        assert_eq!(
+            signin_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_after_first,
+            "skip_if_done_today must skip network signin call"
+        );
+
+        // collection_detail backfills remember_shares AND local unlock cache for inline share links
+        let col = src
+            .execute_action("collection_detail", &json!({ "collection_id": 88 }))
+            .await
+            .unwrap();
+        assert!(col.ok);
+        let cached = src
+            .store
+            .get_unlocked(9901)
+            .expect("inline collection link must be backfilled into local unlock cache");
+        assert!(cached.url.contains("sw_inline_88"));
+        assert!(
+            src.known_shares.lock().unwrap().contains_key(&9901),
+            "collection_detail must backfill remember_shares"
+        );
+
+        srv.abort();
     }
 }

@@ -99,6 +99,11 @@ pub enum EmbyProxyTarget {
 #[derive(Clone, Debug)]
 pub struct EmbyProxyTargetOverride(pub EmbyProxyTarget);
 
+/// Optional per-listener shutdown watch channel injected by `AdditionalEmbyListenerManager`
+/// so live WebSocket bridges terminate promptly when an additional Emby listener is hot-reloaded.
+#[derive(Clone, Debug)]
+pub struct EmbyListenerShutdown(pub tokio::sync::watch::Receiver<bool>);
+
 /// Compute a stable identifier for an `EmbyAdditionalServerConfig` independent of slice position.
 pub fn additional_server_stable_id(srv: &EmbyAdditionalServerConfig) -> String {
     if let Some(id) = srv
@@ -323,7 +328,7 @@ fn strip_emby_prefix(path: &str) -> &str {
         rest
     } else if let Some(rest) = trimmed.strip_prefix("/EMBY/") {
         rest
-    } else if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("/emby/") {
+    } else if trimmed.len() >= 6 && trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"/emby/") {
         &trimmed[6..]
     } else {
         trimmed.trim_start_matches('/')
@@ -524,9 +529,10 @@ fn build_upstream_url(base_url: &str, uri: &Uri) -> Option<String> {
         .unwrap_or("/");
     let base = base_url.trim_end_matches('/');
     // Avoid doubling `/emby/emby/...` when configured base_url already ends with `/emby`
-    if base.ends_with("/emby")
+    if base.len() >= 5
+        && base.as_bytes()[base.len() - 5..].eq_ignore_ascii_case(b"/emby")
         && path_and_query.len() >= 6
-        && path_and_query[..6].eq_ignore_ascii_case("/emby/")
+        && path_and_query.as_bytes()[..6].eq_ignore_ascii_case(b"/emby/")
     {
         Some(format!("{base}{}", &path_and_query[5..]))
     } else {
@@ -1018,8 +1024,57 @@ fn resolve_strm_file_source(
     parse_cloud_source_url(first_line, allowed_hosts)
 }
 
+/// Normalize an upstream Emby server base URL into a deterministic cache namespace prefix
+/// (D1-P1-2: prevents cross-server cache poisoning across primary + additional Emby servers).
+fn emby_server_cache_scope(upstream_base_url: &str) -> String {
+    upstream_base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn scoped_emby_item_key(upstream_base_url: &str, item_id: &str) -> String {
+    let scope = emby_server_cache_scope(upstream_base_url);
+    if scope.is_empty() {
+        item_id.to_owned()
+    } else {
+        format!("{scope}::{item_id}")
+    }
+}
+
+/// Returns true if an `emby_source_cache` / `emby_path_cache` key (either legacy bare
+/// `item_id` / `item_id|ms_id` or D1-P1-2 scoped `{scope}::item_id` / `{scope}::item_id|ms_id`)
+/// refers to `item_id`.
+pub(crate) fn key_matches_emby_item_id(key: &str, item_id: &str) -> bool {
+    let id = item_id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    let bare = key.rsplit_once("::").map(|(_, r)| r).unwrap_or(key);
+    bare == id || bare.strip_prefix(id).is_some_and(|s| s.starts_with('|'))
+}
+
+fn scoped_emby_ms_key(upstream_base_url: &str, item_id: &str, ms_id: &str) -> String {
+    let scope = emby_server_cache_scope(upstream_base_url);
+    if scope.is_empty() {
+        format!("{item_id}|{ms_id}")
+    } else {
+        format!("{scope}::{item_id}|{ms_id}")
+    }
+}
+
+fn scoped_emby_item_user_key(upstream_base_url: &str, client_ip: &str, item_id: &str) -> String {
+    let scope = emby_server_cache_scope(upstream_base_url);
+    if scope.is_empty() {
+        format!("{client_ip}|{item_id}")
+    } else {
+        format!("{scope}::{client_ip}|{item_id}")
+    }
+}
+
 fn cache_emby_source_memory_opts(
     state: &AppState,
+    upstream_base_url: &str,
     item_id: &str,
     ms_id: Option<&str>,
     src: &ParsedCloudSource,
@@ -1030,41 +1085,45 @@ fn cache_emby_source_memory_opts(
         state.emby_source_cache.retain(|_, (_, exp)| now < *exp);
     }
     let val = (src.to_cache_string(), now + SOURCE_CACHE_TTL);
-    if let Some(ms) = ms_id.filter(|s| !s.is_empty()) {
-        state
-            .emby_source_cache
-            .insert(format!("{item_id}|{ms}"), val.clone());
+    if let Some(ms) = ms_id.map(str::trim).filter(|s| !s.is_empty()) {
+        state.emby_source_cache.insert(
+            scoped_emby_ms_key(upstream_base_url, item_id, ms),
+            val.clone(),
+        );
     }
     if also_cache_bare_item {
-        state.emby_source_cache.insert(item_id.to_owned(), val);
+        state
+            .emby_source_cache
+            .insert(scoped_emby_item_key(upstream_base_url, item_id), val);
     }
-}
-
-fn cache_emby_source_memory(
-    state: &AppState,
-    item_id: &str,
-    ms_id: Option<&str>,
-    src: &ParsedCloudSource,
-) {
-    cache_emby_source_memory_opts(state, item_id, ms_id, src, true);
 }
 
 /// Cache resolved `item_id -> cloud_source` in memory AND asynchronously persist to SQLite
-/// `emby_path_cache` (Audit 2.5) so restarts avoid cold upstream Emby `/Items` roundtrips.
-/// When `also_cache_bare_item == false` (multi-version items), ONLY caches `item_id|ms_id`.
+/// `emby_path_cache` (Audit 2.5, scoped by `upstream_base_url` per D1-P1-2) so restarts avoid
+/// cold upstream Emby `/Items` roundtrips without cross-server collisions.
+/// When `also_cache_bare_item == false` (multi-version items), ONLY caches `scope::item_id|ms_id`.
 fn cache_emby_source_opts(
     state: &AppState,
+    upstream_base_url: &str,
     item_id: &str,
     ms_id: Option<&str>,
     src: &ParsedCloudSource,
     also_cache_bare_item: bool,
 ) {
-    cache_emby_source_memory_opts(state, item_id, ms_id, src, also_cache_bare_item);
+    cache_emby_source_memory_opts(
+        state,
+        upstream_base_url,
+        item_id,
+        ms_id,
+        src,
+        also_cache_bare_item,
+    );
     let cache_str = src.to_cache_string();
-    let iid = item_id.to_owned();
+    let iid = scoped_emby_item_key(upstream_base_url, item_id);
     let ms_key = ms_id
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|ms| format!("{item_id}|{ms}"));
+        .map(|ms| scoped_emby_ms_key(upstream_base_url, item_id, ms));
     let store = state.store.clone();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
@@ -1078,25 +1137,35 @@ fn cache_emby_source_opts(
     }
 }
 
-fn cache_emby_source(state: &AppState, item_id: &str, ms_id: Option<&str>, src: &ParsedCloudSource) {
-    cache_emby_source_opts(state, item_id, ms_id, src, true);
+fn cache_emby_source(
+    state: &AppState,
+    upstream_base_url: &str,
+    item_id: &str,
+    ms_id: Option<&str>,
+    src: &ParsedCloudSource,
+) {
+    cache_emby_source_opts(state, upstream_base_url, item_id, ms_id, src, true);
 }
 
 fn lookup_cached_emby_source(
     state: &AppState,
+    upstream_base_url: &str,
     item_id: &str,
     ms_id: Option<&str>,
 ) -> Option<ParsedCloudSource> {
     let now = Instant::now();
-    if let Some(ms) = ms_id.filter(|s| !s.is_empty()) {
-        let key = format!("{item_id}|{ms}");
+    if let Some(ms) = ms_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let key = scoped_emby_ms_key(upstream_base_url, item_id, ms);
         if let Some(e) = state.emby_source_cache.get(&key)
             && now < e.1
         {
             return ParsedCloudSource::from_cache_string(&e.0);
         }
+        // D1-P1-3: NEVER fall back to bare `item_id` when a specific MediaSourceId was requested!
+        return None;
     }
-    if let Some(e) = state.emby_source_cache.get(item_id)
+    let bare_key = scoped_emby_item_key(upstream_base_url, item_id);
+    if let Some(e) = state.emby_source_cache.get(&bare_key)
         && now < e.1
     {
         return ParsedCloudSource::from_cache_string(&e.0);
@@ -1108,25 +1177,37 @@ fn lookup_cached_emby_source(
 /// SQLite `emby_path_cache` on memory miss before calling upstream Emby `/Items` (Audit 2.5).
 async fn lookup_cached_emby_source_persistent(
     state: &AppState,
+    upstream_base_url: &str,
     item_id: &str,
     ms_id: Option<&str>,
 ) -> Option<ParsedCloudSource> {
-    if let Some(mem) = lookup_cached_emby_source(state, item_id, ms_id) {
+    if let Some(mem) = lookup_cached_emby_source(state, upstream_base_url, item_id, ms_id) {
         return Some(mem);
     }
-    if let Some(ms) = ms_id.filter(|s| !s.is_empty()) {
-        let key = format!("{item_id}|{ms}");
+    if let Some(ms) = ms_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let key = scoped_emby_ms_key(upstream_base_url, item_id, ms);
         if let Ok(Some(raw)) = state.store.get_emby_path_cache(&key).await
             && let Some(parsed) = ParsedCloudSource::from_cache_string(&raw)
         {
-            cache_emby_source_memory(state, item_id, ms_id, &parsed);
+            // D1-P1-3: NEVER poison bare `item_id` on SQLite recovery of `item_id|ms`!
+            cache_emby_source_memory_opts(
+                state,
+                upstream_base_url,
+                item_id,
+                Some(ms),
+                &parsed,
+                false,
+            );
             return Some(parsed);
         }
+        // D1-P1-3: NEVER fall back to bare `item_id` when a specific MediaSourceId was requested!
+        return None;
     }
-    if let Ok(Some(raw)) = state.store.get_emby_path_cache(item_id).await
+    let bare_key = scoped_emby_item_key(upstream_base_url, item_id);
+    if let Ok(Some(raw)) = state.store.get_emby_path_cache(&bare_key).await
         && let Some(parsed) = ParsedCloudSource::from_cache_string(&raw)
     {
-        cache_emby_source_memory(state, item_id, ms_id, &parsed);
+        cache_emby_source_memory_opts(state, upstream_base_url, item_id, None, &parsed, true);
         return Some(parsed);
     }
     None
@@ -1219,6 +1300,7 @@ async fn fetch_emby_item_cloud_source(
                 {
                     cache_emby_source_opts(
                         state,
+                        &upstream.base_url,
                         item_id,
                         Some(wanted_ms),
                         &parsed,
@@ -1246,7 +1328,7 @@ async fn fetch_emby_item_cloud_source(
                 saw_any_path = true;
                 if let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p) {
                     let sole_id = sole.get("Id").and_then(Value::as_str);
-                    cache_emby_source(state, item_id, sole_id, &parsed);
+                    cache_emby_source(state, &upstream.base_url, item_id, sole_id, &parsed);
                     return Some(parsed);
                 }
             }
@@ -1261,7 +1343,7 @@ async fn fetch_emby_item_cloud_source(
     if let Some(p) = item.get("Path").and_then(Value::as_str)
         && let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p)
     {
-        cache_emby_source(state, item_id, None, &parsed);
+        cache_emby_source(state, &upstream.base_url, item_id, None, &parsed);
         return Some(parsed);
     }
     None
@@ -1415,6 +1497,7 @@ async fn handle_emby_proxy(
     State(state): State<AppState>,
     target_override: Option<Extension<EmbyProxyTargetOverride>>,
     target_ext: Option<Extension<EmbyProxyTarget>>,
+    local_shutdown_ext: Option<Extension<EmbyListenerShutdown>>,
     OptionalPeerIp(peer_ip): OptionalPeerIp,
     req: Request,
 ) -> Response {
@@ -1422,6 +1505,7 @@ async fn handle_emby_proxy(
         .map(|Extension(o)| o.0)
         .or_else(|| target_ext.map(|Extension(t)| t))
         .unwrap_or(EmbyProxyTarget::Primary);
+    let local_shutdown_rx = local_shutdown_ext.map(|Extension(s)| s.0);
     let path = req.uri().path().to_owned();
 
     // 1. P0 Security: ALWAYS block Emby ForgotPassword endpoints with 403 Forbidden
@@ -1449,7 +1533,7 @@ async fn handle_emby_proxy(
 
     // 2. WebSocket Upgrade (`/embywebsocket`, `/socket`)
     if is_websocket_upgrade(req.headers(), &path) {
-        return handle_websocket_proxy(state, upstream, client_ip, req).await;
+        return handle_websocket_proxy(state, upstream, client_ip, local_shutdown_rx, req).await;
     }
 
     let allowed_hosts = resolve_standard_strm_hosts(&state, &target);
@@ -1553,7 +1637,7 @@ async fn handle_emby_proxy(
             {
                 if !verified_uid.is_empty() {
                     state.emby_item_user_cache.insert(
-                        format!("{client_ip}|{item_id}"),
+                        scoped_emby_item_user_key(&upstream.base_url, &client_ip, &item_id),
                         (verified_uid.clone(), Instant::now() + ITEM_USER_CACHE_TTL),
                     );
                 }
@@ -1710,6 +1794,7 @@ async fn handle_websocket_proxy(
     state: AppState,
     upstream: UpstreamTarget,
     client_ip: String,
+    local_shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     req: Request,
 ) -> Response {
     let uri = req.uri().clone();
@@ -1766,20 +1851,45 @@ async fn handle_websocket_proxy(
     }
 
     ws_upgrade.on_upgrade(move |client_ws| async move {
-        if let Err(e) = bridge_websocket_streams(state, client_ws, upstream_ws).await {
+        if let Err(e) =
+            bridge_websocket_streams(state, local_shutdown_rx, client_ws, upstream_ws).await
+        {
             debug!(error = %e, "emby websocket bridge closed");
         }
     })
 }
 
+async fn wait_for_optional_shutdown(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match rx {
+        Some(watch_rx) => {
+            if *watch_rx.borrow() {
+                return;
+            }
+            loop {
+                if watch_rx.changed().await.is_err() || *watch_rx.borrow() {
+                    return;
+                }
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn bridge_websocket_streams(
     state: AppState,
+    mut local_shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     client_ws: WebSocket,
     upstream_ws: WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 ) -> anyhow::Result<()> {
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = upstream_ws.split();
     let mut shutdown_rx = state.shutdown_rx();
+
+    if *shutdown_rx.borrow() || local_shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        let _ = client_tx.send(AxumWsMsg::Close(None)).await;
+        let _ = up_tx.send(TungMsg::Close(None)).await;
+        return Ok(());
+    }
 
     loop {
         tokio::select! {
@@ -1789,6 +1899,11 @@ async fn bridge_websocket_streams(
                     let _ = up_tx.send(TungMsg::Close(None)).await;
                     break;
                 }
+            }
+            _ = wait_for_optional_shutdown(&mut local_shutdown_rx) => {
+                let _ = client_tx.send(AxumWsMsg::Close(None)).await;
+                let _ = up_tx.send(TungMsg::Close(None)).await;
+                break;
             }
             from_client = client_rx.next() => {
                 match from_client {
@@ -2085,10 +2200,11 @@ async fn handle_playback_info_intercept(
     let requested_ms = query_param_ci(uri.query(), "mediasourceid");
     let user_agent = extract_user_agent(&headers);
 
+    let item_user_key = scoped_emby_item_user_key(&upstream.base_url, &client_ip, &item_id);
     let claimed_uid = extract_emby_user_id(&headers, uri.query()).unwrap_or_default();
     let cached_uid = state
         .emby_item_user_cache
-        .get(&format!("{client_ip}|{item_id}"))
+        .get(&item_user_key)
         .and_then(|e| (Instant::now() < e.1).then(|| e.0.clone()))
         .unwrap_or_default();
     let hint_uid = if !claimed_uid.is_empty() {
@@ -2115,45 +2231,57 @@ async fn handle_playback_info_intercept(
 
     if !emby_uid.is_empty() {
         state.emby_item_user_cache.insert(
-            format!("{client_ip}|{item_id}"),
+            item_user_key,
             (emby_uid.clone(), Instant::now() + ITEM_USER_CACHE_TTL),
         );
     }
 
     let preheat_enabled = state.config.read().emby.playback_preheat_enabled;
-    let mut found_source: Option<(usize, ParsedCloudSource)> = None;
+    let mut found_source: Option<ParsedCloudSource> = None;
 
+    // D1-P1-3: Cache ALL cloud MediaSources' `scope::item_id|ms_id` entries without early `break`,
+    // while selecting `found_source` matching `requested_ms` (or the first cloud source if unset).
     if let Some(sources) = doc.get("MediaSources").and_then(Value::as_array) {
         let single_source = sources.len() <= 1;
-        for (idx, ms) in sources.iter().enumerate() {
+        for ms in sources {
             let ms_id = ms.get("Id").and_then(Value::as_str);
-            if let Some(ref wanted) = requested_ms
-                && ms_id.is_none_or(|id| !id.eq_ignore_ascii_case(wanted))
-            {
-                continue;
-            }
+            let mut parsed_for_ms: Option<ParsedCloudSource> = None;
             for field in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
                 if let Some(raw_p) = ms.get(field).and_then(Value::as_str)
                     && let Some(parsed) = resolve_strm_file_source(&state, &allowed_hosts, raw_p)
                 {
-                    cache_emby_source_opts(&state, &item_id, ms_id, &parsed, single_source);
-                    found_source = Some((idx, parsed));
+                    parsed_for_ms = Some(parsed);
                     break;
                 }
             }
-            if found_source.is_some() {
-                break;
+            if let Some(parsed) = parsed_for_ms {
+                cache_emby_source_opts(
+                    &state,
+                    &upstream.base_url,
+                    &item_id,
+                    ms_id,
+                    &parsed,
+                    single_source,
+                );
+                let matches_requested = requested_ms
+                    .as_deref()
+                    .is_none_or(|wanted| ms_id.is_some_and(|id| id.eq_ignore_ascii_case(wanted)));
+                if found_source.is_none() && matches_requested {
+                    found_source = Some(parsed);
+                }
             }
         }
     }
 
-    if let Some((ms_idx, cloud_src)) = found_source {
+    // D1-P1-5: Enforce expired/banned user blocking for ALL `IsPlayback=true` requests with
+    // `MediaSources` (even when `found_source` is `None`, e.g. local-only or mixed local+cloud
+    // with `MediaSourceId=local-ms`) BEFORE returning or signing any remaining cloud URLs!
+    let mut cached_access: Option<EmbyUserAccessStatus> = None;
+    if is_playback && doc.get("MediaSources").is_some() {
         let access = check_emby_user_playback_access(&state, &emby_uid).await;
         match access {
             EmbyUserAccessStatus::Banned { reason, .. }
-            | EmbyUserAccessStatus::Expired { reason, .. }
-                if is_playback =>
-            {
+            | EmbyUserAccessStatus::Expired { reason, .. } => {
                 if is_expired_notice_enabled(&state) {
                     let notice_url =
                         build_expired_notice_url_for_request(&state, &headers, peer_ip);
@@ -2197,110 +2325,126 @@ async fn handle_playback_info_intercept(
                 )
                     .into_response();
             }
-            EmbyUserAccessStatus::Allowed {
-                user_id,
-                user_name,
-                group_id,
-            } => {
-                let user_groups = fetch_emby_user_group_ids(&state, &user_id).await;
-                let route_ctx = PlaybackRouteContext {
-                    emby_user_id: user_id,
-                    emby_user_name: user_name,
-                    emby_group_id: group_id,
-                    client_ip: client_ip.clone(),
-                    user_agent: user_agent.clone(),
-                }
-                .with_groups(&user_groups);
-                // P0 #1 / #5.5 + P1-05 + P2: ALWAYS rewrite PlaybackInfo when `IsPlayback=true` even if
-                // `playback_preheat_enabled == false`, using the isolated 5s/3x `should_refresh_playback_info_cdn`
-                // counter (never sharing stream reopen-count) and `mark_default_lease`.
-                if is_playback {
-                    let (stor, path_s, pc_opt) = match &cloud_src {
-                        ParsedCloudSource::PickCode { storage, pick_code } => {
-                            (storage.as_str(), "", Some(pick_code.clone()))
-                        }
-                        ParsedCloudSource::StoragePath { storage, path } => {
-                            (storage.as_str(), path.as_str(), None)
-                        }
+            other => {
+                cached_access = Some(other);
+            }
+        }
+    }
+
+    if let Some(cloud_src) = found_source {
+        let access = match cached_access {
+            Some(a) => a,
+            None => check_emby_user_playback_access(&state, &emby_uid).await,
+        };
+        if let EmbyUserAccessStatus::Allowed {
+            user_id,
+            user_name,
+            group_id,
+        } = access
+        {
+            let user_groups = fetch_emby_user_group_ids(&state, &user_id).await;
+            let route_ctx = PlaybackRouteContext {
+                emby_user_id: user_id,
+                emby_user_name: user_name,
+                emby_group_id: group_id,
+                client_ip: client_ip.clone(),
+                user_agent: user_agent.clone(),
+            }
+            .with_groups(&user_groups);
+            // P0 #1 / #5.5 + P1-05 + P2: ALWAYS rewrite PlaybackInfo when `IsPlayback=true` even if
+            // `playback_preheat_enabled == false`, using the isolated 5s/3x `should_refresh_playback_info_cdn`
+            // counter (never sharing stream reopen-count) and `mark_default_lease`.
+            if is_playback {
+                let (stor, path_s, pc_opt) = match &cloud_src {
+                    ParsedCloudSource::PickCode { storage, pick_code } => {
+                        (storage.as_str(), "", Some(pick_code.clone()))
+                    }
+                    ParsedCloudSource::StoragePath { storage, path } => {
+                        (storage.as_str(), path.as_str(), None)
+                    }
+                };
+                let source_key = compute_source_key(stor, path_s, pc_opt.as_deref());
+                let pi_refresh_key = format!("{source_key}|{user_agent}");
+                let force_refresh = state
+                    .services
+                    .playbackstate
+                    .should_refresh_playback_info_cdn(&pi_refresh_key);
+                if let Ok(resolved) = resolve_source_with_context(
+                    &state,
+                    stor,
+                    path_s,
+                    pc_opt,
+                    &route_ctx,
+                    force_refresh,
+                )
+                .await
+                    && !should_proxy_stream(&state, stor, &resolved, &user_agent)
+                    && !resolved.url.is_empty()
+                {
+                    let lease_account = if !resolved.account_name.trim().is_empty() {
+                        resolved.account_name.as_str()
+                    } else {
+                        resolved.driver_type.as_str()
                     };
-                    let source_key = compute_source_key(stor, path_s, pc_opt.as_deref());
-                    let pi_refresh_key = format!("{source_key}|{user_agent}");
-                    let force_refresh = state
-                        .services
-                        .playbackstate
-                        .should_refresh_playback_info_cdn(&pi_refresh_key);
-                    if let Ok(resolved) = resolve_source_with_context(
-                        &state,
-                        stor,
-                        path_s,
-                        pc_opt,
-                        &route_ctx,
-                        force_refresh,
-                    )
-                    .await
-                        && !should_proxy_stream(&state, stor, &resolved, &user_agent)
-                        && !resolved.url.is_empty()
+                    if !lease_account.is_empty() {
+                        state.services.playbackstate.mark_default_lease(
+                            lease_account,
+                            &source_key,
+                            &client_ip,
+                            &user_agent,
+                        );
+                    }
+                    // D1-P0-1: Only rewrite fields (`Path`, `DirectStreamUrl`, `TranscodingUrl`)
+                    // whose original value matched a Hexgate STRM URL (never overwrite Emby's
+                    // server-relative `DirectStreamUrl` with an absolute CDN URL!).
+                    let target_key = cloud_src.to_cache_string();
+                    let mut rewritten_any = false;
+                    if let Some(sources) =
+                        doc.get_mut("MediaSources").and_then(Value::as_array_mut)
                     {
-                        let lease_account = if !resolved.account_name.trim().is_empty() {
-                            resolved.account_name.as_str()
-                        } else {
-                            resolved.driver_type.as_str()
-                        };
-                        if !lease_account.is_empty() {
-                            state.services.playbackstate.mark_default_lease(
-                                lease_account,
-                                &source_key,
-                                &client_ip,
-                                &user_agent,
-                            );
-                        }
-                        let target_key = cloud_src.to_cache_string();
-                        if let Some(sources) =
-                            doc.get_mut("MediaSources").and_then(Value::as_array_mut)
-                        {
-                            for (idx, ms) in sources.iter_mut().enumerate() {
-                                let Some(obj) = ms.as_object_mut() else {
-                                    continue;
-                                };
-                                let mut matched_any_field = false;
-                                for field in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
-                                    if let Some(raw_p) = obj.get(field).and_then(Value::as_str)
-                                        && let Some(parsed) =
-                                            resolve_strm_file_source(&state, &allowed_hosts, raw_p)
-                                        && parsed.to_cache_string() == target_key
-                                    {
-                                        obj.insert(
-                                            field.into(),
-                                            Value::String(resolved.url.clone()),
-                                        );
-                                        matched_any_field = true;
-                                    }
-                                }
-                                if idx == ms_idx || matched_any_field {
+                        for ms in sources.iter_mut() {
+                            let Some(obj) = ms.as_object_mut() else {
+                                continue;
+                            };
+                            for field in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
+                                if let Some(raw_p) = obj.get(field).and_then(Value::as_str)
+                                    && let Some(parsed) =
+                                        resolve_strm_file_source(&state, &allowed_hosts, raw_p)
+                                    && parsed.to_cache_string() == target_key
+                                {
                                     obj.insert(
-                                        "DirectStreamUrl".into(),
+                                        field.into(),
                                         Value::String(resolved.url.clone()),
                                     );
-                                    obj.insert("SupportsDirectStream".into(), Value::Bool(true));
-                                    obj.insert("SupportsDirectPlay".into(), Value::Bool(true));
+                                    rewritten_any = true;
                                 }
                             }
                         }
-                        if !resolved.file_name.is_empty()
-                            && let Ok(cd) = HeaderValue::from_str(&build_content_disposition(
-                                &resolved.file_name,
-                            ))
-                        {
-                            resp_headers.insert(CONTENT_DISPOSITION, cd);
-                        }
-                    } else if preheat_enabled {
-                        spawn_background_preheat(state.clone(), item_id, cloud_src, route_ctx);
+                    }
+                    if rewritten_any
+                        && !resolved.file_name.is_empty()
+                        && let Ok(cd) = HeaderValue::from_str(&build_content_disposition(
+                            &resolved.file_name,
+                        ))
+                    {
+                        resp_headers.insert(CONTENT_DISPOSITION, cd);
                     }
                 } else if preheat_enabled {
-                    spawn_background_preheat(state.clone(), item_id, cloud_src, route_ctx);
+                    spawn_background_preheat(
+                        state.clone(),
+                        scoped_emby_item_key(&upstream.base_url, &item_id),
+                        cloud_src,
+                        route_ctx,
+                    );
                 }
+            } else if preheat_enabled {
+                spawn_background_preheat(
+                    state.clone(),
+                    scoped_emby_item_key(&upstream.base_url, &item_id),
+                    cloud_src,
+                    route_ctx,
+                );
             }
-            _ => {}
         }
     } else {
         // Rewrite non-standard external `.strm` URLs back to Emby proxy playback URLs
@@ -2324,7 +2468,7 @@ async fn handle_playback_info_intercept(
 
 fn spawn_background_preheat(
     state: AppState,
-    item_id: String,
+    scoped_item_id: String,
     src: ParsedCloudSource,
     route_ctx: PlaybackRouteContext,
 ) {
@@ -2332,7 +2476,7 @@ fn spawn_background_preheat(
     let Some(sf_key) = state
         .services
         .playbackstate
-        .try_begin_detail_preheat(&item_id, &route_ctx.user_agent, &user_key)
+        .try_begin_detail_preheat(&scoped_item_id, &route_ctx.user_agent, &user_key)
     else {
         return;
     };
@@ -2361,20 +2505,24 @@ fn schedule_detail_preheat(
     let up = upstream.clone();
     let hosts = allowed_hosts.to_vec();
     let iid = item_id.to_owned();
+    let scoped_iid = scoped_emby_item_key(&upstream.base_url, item_id);
+    let scoped_iid_bg = scoped_iid.clone();
     let uid = emby_uid.to_owned();
     let ip = client_ip.to_owned();
     let ua = user_agent.to_owned();
     state.services.playbackstate.schedule_detail_preheat(
         client_ip,
-        item_id,
+        &scoped_iid,
         Some(debounce),
         move || async move {
-            let src = match lookup_cached_emby_source_persistent(&st, &iid, None).await {
+            let src = match lookup_cached_emby_source_persistent(&st, &up.base_url, &iid, None).await {
                 Some(s) => s,
                 None => match fetch_emby_item_cloud_source(&st, &up, &hosts, &iid, None).await {
                     Some(s) => s,
                     None => {
-                        st.services.playbackstate.record_detail_preheat_miss(&iid);
+                        st.services
+                            .playbackstate
+                            .record_detail_preheat_miss(&scoped_iid_bg);
                         return;
                     }
                 },
@@ -2414,7 +2562,7 @@ fn schedule_detail_preheat(
                     .resolve_download_with_groups(&req, &route_ctx, &groups, false)
                     .await;
             } else {
-                spawn_background_preheat(st, iid, src, route_ctx);
+                spawn_background_preheat(st, scoped_iid_bg, src, route_ctx);
             }
         },
     );
@@ -2440,7 +2588,11 @@ async fn handle_media_stream_intercept(
     let claimed_uid = extract_emby_user_id(&headers, uri.query()).or_else(|| {
         state
             .emby_item_user_cache
-            .get(&format!("{client_ip}|{item_id}"))
+            .get(&scoped_emby_item_user_key(
+                &upstream.base_url,
+                &client_ip,
+                &item_id,
+            ))
             .and_then(|e| (Instant::now() < e.1).then(|| e.0.clone()))
     });
 
@@ -2523,7 +2675,13 @@ async fn handle_media_stream_intercept(
     };
 
     let ms_id = query_param_ci(uri.query(), "mediasourceid");
-    let cloud_src = match lookup_cached_emby_source_persistent(&state, &item_id, ms_id.as_deref()).await
+    let cloud_src = match lookup_cached_emby_source_persistent(
+        &state,
+        &upstream.base_url,
+        &item_id,
+        ms_id.as_deref(),
+    )
+    .await
     {
         Some(s) => Some(s),
         None => {
@@ -2565,8 +2723,12 @@ async fn handle_media_stream_intercept(
     )
     .await;
 
-    // On transient 502/404 from cloud lookup, transparently fall back to native Emby stream
-    if resp.status().is_server_error() || resp.status() == StatusCode::NOT_FOUND {
+    // On transient 502/404 from cloud lookup, transparently fall back to native Emby stream.
+    // D1-P1-4: Preserve 503 Service Unavailable (read-slot / CDN-guard backpressure) and 429!
+    if matches!(
+        resp.status(),
+        StatusCode::BAD_GATEWAY | StatusCode::NOT_FOUND
+    ) {
         return proxy_http_transparent(
             &state,
             &upstream,
@@ -3748,10 +3910,11 @@ mod tests {
 
         // Allow async upsert_emby_path_cache task to commit to SQLite
         tokio::time::sleep(Duration::from_millis(80)).await;
+        let scoped_jf_key = scoped_emby_item_key(&upstream.base_url, "jf-item-1");
         assert_eq!(
             state
                 .store
-                .get_emby_path_cache("jf-item-1")
+                .get_emby_path_cache(&scoped_jf_key)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -3760,9 +3923,10 @@ mod tests {
 
         // 3. Clear memory cache -> lookup_cached_emby_source_persistent recovers from SQLite without upstream call!
         state.emby_source_cache.clear();
-        let recovered = lookup_cached_emby_source_persistent(&state, "jf-item-1", None)
-            .await
-            .expect("should recover from persistent emby_path_cache");
+        let recovered =
+            lookup_cached_emby_source_persistent(&state, &upstream.base_url, "jf-item-1", None)
+                .await
+                .expect("should recover from persistent emby_path_cache");
         assert_eq!(recovered.to_cache_string(), "pc:115:pc_jf_999");
         assert_eq!(items_hits.load(Ordering::SeqCst), 1);
     }
@@ -4879,14 +5043,16 @@ mod tests {
             cfg.emby.api_key = "k1".into();
         }
         // Seed cached cloud source for v-99 so normal mode would intercept, whereas no_redirect_policy bypasses it
-        cache_emby_source_memory(
+        cache_emby_source_memory_opts(
             &state,
+            &format!("http://{addr}"),
             "v-99",
             None,
             &ParsedCloudSource::PickCode {
                 storage: "115".into(),
                 pick_code: "pc-blocked-by-policy".into(),
             },
+            true,
         );
 
         let app = emby_proxy_router(None).with_state(state.clone());
@@ -5208,10 +5374,22 @@ mod tests {
         .expect("explicit cloud mediaSourceId should resolve");
         assert_eq!(cloud_res.to_cache_string(), "pc:115:pc_4k_cloud");
         assert!(
-            state.emby_source_cache.get("multi-item").is_none(),
+            state
+                .emby_source_cache
+                .get(&scoped_emby_item_key(&upstream.base_url, "multi-item"))
+                .is_none(),
             "multi-version item must NOT pollute bare item_id cache key"
         );
-        assert!(state.emby_source_cache.get("multi-item|ms-cloud").is_some());
+        assert!(
+            state
+                .emby_source_cache
+                .get(&scoped_emby_ms_key(
+                    &upstream.base_url,
+                    "multi-item",
+                    "ms-cloud"
+                ))
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -5491,6 +5669,677 @@ mod tests {
         assert!(
             daily_cnt >= 1,
             "single-hop 302 must record playback_daily_stats, got {daily_cnt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_p0_1_playback_info_fastpath_preserves_emby_relative_direct_stream_url() {
+        use async_trait::async_trait;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::collections::HashMap;
+
+        struct DirectCdnDriver;
+        #[async_trait]
+        impl StorageDriver for DirectCdnDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "d1p01drv"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "f1".into(),
+                    name: "Film.mkv".into(),
+                    path: "/Movies/Film.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/Movies" {
+                    return Ok(VfsFile {
+                        id: "d1".into(),
+                        name: "Movies".into(),
+                        path: "/Movies".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                Ok(DownloadInfo {
+                    url: "https://cdn115.example.net/direct/Film.mkv?sign=xyz".into(),
+                    file_name: "Film.mkv".into(),
+                    file_size: 1024,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _p: &str,
+                _m: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _r: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _f: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _l: usize,
+                _o: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let mock_emby = axum::Router::new().route(
+            "/emby/Items/100/PlaybackInfo",
+            axum::routing::post(|| async {
+                Json(json!({
+                    "MediaSources": [{
+                        "Id": "ms-100",
+                        "Path": "http://127.0.0.1:2083/strm/api/302?storage=d1p01drv&path=%2FMovies%2FFilm.mkv",
+                        "DirectStreamUrl": "/videos/100/stream.mkv?MediaSourceId=ms-100&Static=true",
+                        "SupportsDirectStream": false,
+                        "SupportsDirectPlay": true
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "k-p0-1".into();
+        }
+        state
+            .drivers
+            .register("d1p01drv", Arc::new(DirectCdnDriver));
+
+        let app = emby_proxy_router(None).with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Items/100/PlaybackInfo?IsPlayback=true&api_key=k-p0-1")
+                    .header("user-agent", "EmbyWeb/4.8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let ms0 = &doc["MediaSources"][0];
+        assert_eq!(
+            ms0["Path"].as_str(),
+            Some("https://cdn115.example.net/direct/Film.mkv?sign=xyz"),
+            "Path matching Hexgate STRM should be rewritten to direct CDN URL"
+        );
+        assert_eq!(
+            ms0["DirectStreamUrl"].as_str(),
+            Some("/videos/100/stream.mkv?MediaSourceId=ms-100&Static=true"),
+            "Emby server-relative DirectStreamUrl MUST NOT be overwritten with an absolute CDN URL"
+        );
+        assert_eq!(ms0["SupportsDirectStream"].as_bool(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn d1_p1_2_multi_emby_caches_are_scoped_per_upstream_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let emby_a = "http://emby-a:8096";
+        let emby_b = "http://emby-b:8096";
+
+        let src_a = ParsedCloudSource::PickCode {
+            storage: "115".into(),
+            pick_code: "pc_server_a".into(),
+        };
+        let src_b = ParsedCloudSource::PickCode {
+            storage: "115".into(),
+            pick_code: "pc_server_b".into(),
+        };
+
+        cache_emby_source(&state, emby_a, "105", Some("ms-1"), &src_a);
+        cache_emby_source(&state, emby_b, "105", Some("ms-1"), &src_b);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 1. In-memory L1 lookups are isolated per upstream server
+        assert_eq!(
+            lookup_cached_emby_source(&state, emby_a, "105", None)
+                .unwrap()
+                .to_cache_string(),
+            "pc:115:pc_server_a"
+        );
+        assert_eq!(
+            lookup_cached_emby_source(&state, emby_b, "105", None)
+                .unwrap()
+                .to_cache_string(),
+            "pc:115:pc_server_b"
+        );
+        assert_eq!(
+            lookup_cached_emby_source(&state, emby_a, "105", Some("ms-1"))
+                .unwrap()
+                .to_cache_string(),
+            "pc:115:pc_server_a"
+        );
+        assert_eq!(
+            lookup_cached_emby_source(&state, emby_b, "105", Some("ms-1"))
+                .unwrap()
+                .to_cache_string(),
+            "pc:115:pc_server_b"
+        );
+
+        // 2. Persistent SQLite `emby_path_cache` recovery is also isolated per upstream server
+        state.emby_source_cache.clear();
+        assert_eq!(
+            lookup_cached_emby_source_persistent(&state, emby_a, "105", None)
+                .await
+                .unwrap()
+                .to_cache_string(),
+            "pc:115:pc_server_a"
+        );
+        assert_eq!(
+            lookup_cached_emby_source_persistent(&state, emby_b, "105", None)
+                .await
+                .unwrap()
+                .to_cache_string(),
+            "pc:115:pc_server_b"
+        );
+
+        // 3. `emby_item_user_cache` and `detail_miss_cache` keys are isolated per upstream server
+        let uk_a = scoped_emby_item_user_key(emby_a, "10.0.0.9", "105");
+        let uk_b = scoped_emby_item_user_key(emby_b, "10.0.0.9", "105");
+        assert_ne!(uk_a, uk_b);
+
+        let miss_a = scoped_emby_item_key(emby_a, "105");
+        let miss_b = scoped_emby_item_key(emby_b, "105");
+        state
+            .services
+            .playbackstate
+            .record_detail_preheat_miss(&miss_a);
+        assert!(
+            state
+                .services
+                .playbackstate
+                .is_detail_preheat_missed(&miss_a)
+        );
+        assert!(
+            !state
+                .services
+                .playbackstate
+                .is_detail_preheat_missed(&miss_b),
+            "detail_miss_cache for emby-a item 105 must NOT poison emby-b item 105"
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_p1_3_multi_version_ms_lookup_never_falls_back_or_poisons_bare_item_and_playback_info_caches_all() {
+        let mock_emby = axum::Router::new().route(
+            "/emby/Items/mv-200/PlaybackInfo",
+            axum::routing::post(|| async {
+                Json(json!({
+                    "MediaSources": [
+                        {
+                            "Id": "ms-A",
+                            "Path": "http://127.0.0.1:2083/d/pickcode/pc_ver_a/Movie.A.mkv"
+                        },
+                        {
+                            "Id": "ms-B",
+                            "Path": "http://127.0.0.1:2083/d/pickcode/pc_ver_b/Movie.B.mkv"
+                        }
+                    ]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let base_url = format!("http://{addr}");
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = base_url.clone();
+            cfg.emby.api_key = "k-mv".into();
+        }
+
+        // 1. Bare item cached for `item-solo` MUST NEVER be returned when caller asks for `ms-B`
+        let src_a = ParsedCloudSource::PickCode {
+            storage: "115".into(),
+            pick_code: "pc_bare_a".into(),
+        };
+        cache_emby_source(&state, &base_url, "item-solo", None, &src_a);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            lookup_cached_emby_source(&state, &base_url, "item-solo", Some("ms-B")).is_none(),
+            "memory lookup with explicit ms_id must NOT fall back to bare item_id"
+        );
+        assert!(
+            lookup_cached_emby_source_persistent(&state, &base_url, "item-solo", Some("ms-B"))
+                .await
+                .is_none(),
+            "persistent lookup with explicit ms_id must NOT fall back to bare item_id"
+        );
+
+        // 2. SQLite recovery of `item|ms` MUST NOT poison bare `item` in memory cache
+        let src_b = ParsedCloudSource::PickCode {
+            storage: "115".into(),
+            pick_code: "pc_only_b".into(),
+        };
+        cache_emby_source_opts(&state, &base_url, "item-rec", Some("ms-B"), &src_b, false);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        state.emby_source_cache.clear();
+
+        let rec = lookup_cached_emby_source_persistent(&state, &base_url, "item-rec", Some("ms-B"))
+            .await
+            .expect("SQLite recovery for item-rec|ms-B should succeed");
+        assert_eq!(rec.to_cache_string(), "pc:115:pc_only_b");
+        assert!(
+            state
+                .emby_source_cache
+                .get(&scoped_emby_item_key(&base_url, "item-rec"))
+                .is_none(),
+            "SQLite recovery of item|ms must NOT poison bare item_id key"
+        );
+
+        // 3. PlaybackInfo on a multi-version item caches ALL cloud MediaSources (both ms-A and ms-B)
+        let app = emby_proxy_router(None).with_state(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Items/mv-200/PlaybackInfo?IsPlayback=false&api_key=k-mv")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        assert_eq!(
+            lookup_cached_emby_source(&state, &base_url, "mv-200", Some("ms-A"))
+                .expect("ms-A must be cached")
+                .to_cache_string(),
+            "pc:115:pc_ver_a"
+        );
+        assert_eq!(
+            lookup_cached_emby_source(&state, &base_url, "mv-200", Some("ms-B"))
+                .expect("ms-B must also be cached without early break")
+                .to_cache_string(),
+            "pc:115:pc_ver_b"
+        );
+        assert!(
+            state
+                .emby_source_cache
+                .get(&scoped_emby_item_key(&base_url, "mv-200"))
+                .is_none(),
+            "multi-version PlaybackInfo must NOT cache bare item_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_p1_4_media_stream_intercept_preserves_503_without_emby_fallback() {
+        use async_trait::async_trait;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::collections::HashMap;
+
+        struct SlotDrv;
+        #[async_trait]
+        impl StorageDriver for SlotDrv {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "slotdrv"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![VfsFile {
+                    id: "f1".into(),
+                    name: "Busy.mkv".into(),
+                    path: "/Busy.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    ..Default::default()
+                }])
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                if path == "/" {
+                    return Ok(VfsFile {
+                        id: "/".into(),
+                        name: "/".into(),
+                        path: "/".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                Ok(DownloadInfo {
+                    url: "https://cdn.slot.test/Busy.mkv".into(),
+                    file_name: "Busy.mkv".into(),
+                    file_size: 1024,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _p: &str,
+                _m: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _r: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _f: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _l: usize,
+                _o: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fh = fallback_hits.clone();
+        let mock_emby = axum::Router::new().route(
+            "/emby/Videos/503-item/stream.mkv",
+            get(move || {
+                let fh = fh.clone();
+                async move {
+                    fh.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "emby-fallback-body")
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let base_url = format!("http://{addr}");
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = base_url.clone();
+            cfg.emby.api_key = "k-503".into();
+        }
+        state.drivers.register("slotdrv", Arc::new(SlotDrv));
+        // Pre-cache item source and saturate the read_slot_guard for `slotdrv` (max 1 slot)
+        cache_emby_source(
+            &state,
+            &base_url,
+            "503-item",
+            None,
+            &ParsedCloudSource::StoragePath {
+                storage: "slotdrv".into(),
+                path: "/Busy.mkv".into(),
+            },
+        );
+        state.read_slot_guard.set_max_slots(1);
+        assert!(state.read_slot_guard.acquire("slotdrv", "other-active-stream"));
+
+        let app = emby_proxy_router(None).with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/emby/Videos/503-item/stream.mkv?api_key=k-503")
+                    .header("user-agent", "Infuse/8.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "503 Service Unavailable backpressure must propagate directly to client"
+        );
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "503 must NOT fall back to upstream Emby"
+        );
+    }
+
+    #[tokio::test]
+    async fn d1_p1_5_expired_and_banned_user_blocked_when_playback_info_found_source_is_none() {
+        let mock_emby = axum::Router::new().route(
+            "/emby/Items/mix-1/PlaybackInfo",
+            axum::routing::post(|| async {
+                Json(json!({
+                    "MediaSources": [
+                        {
+                            "Id": "local-ms",
+                            "Path": "/mnt/local/Movie.mkv",
+                            "DirectStreamUrl": "/emby/Videos/mix-1/stream.mkv?MediaSourceId=local-ms",
+                            "TranscodingUrl": "/emby/Videos/mix-1/master.m3u8?MediaSourceId=local-ms"
+                        },
+                        {
+                            "Id": "cloud-ms",
+                            "Path": "http://127.0.0.1:2083/d/pickcode/pc_secret/Movie.mkv",
+                            "DirectStreamUrl": "http://127.0.0.1:2083/d/pickcode/pc_secret/Movie.mkv"
+                        }
+                    ]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "k-mix".into();
+        }
+        state
+            .services
+            .economy
+            .ensure_user_account("u-exp-local", "ExpiredLocal")
+            .await
+            .unwrap();
+        state
+            .services
+            .monitor
+            .set_user_expiry("u-exp-local", Some("2020-01-01T00:00:00Z"), false)
+            .await
+            .unwrap();
+
+        let app = emby_proxy_router(None).with_state(state.clone());
+
+        // 1. With expired notice enabled: requesting `MediaSourceId=local-ms` (so `found_source` is None)
+        //    MUST still rewrite ALL MediaSources to expired notice and NEVER leak signed cloud URLs or local TranscodingUrl!
+        let resp_notice = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Items/mix-1/PlaybackInfo?IsPlayback=true&MediaSourceId=local-ms&api_key=k-mix&UserId=u-exp-local")
+                    .header(HOST, "media.example.com:2083")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_notice.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp_notice.into_body(), 65536)
+            .await
+            .unwrap();
+        let raw_json = String::from_utf8_lossy(&bytes);
+        assert!(
+            !raw_json.contains("sig="),
+            "expired user must NOT receive HMAC-signed cloud URLs: {raw_json}"
+        );
+        assert!(
+            !raw_json.contains("master.m3u8"),
+            "expired user must NOT receive local TranscodingUrl: {raw_json}"
+        );
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let expected_notice = "http://media.example.com:2083/hexgate/expired-notice.mp4";
+        for ms in doc["MediaSources"].as_array().unwrap() {
+            assert_eq!(ms["Path"].as_str(), Some(expected_notice));
+            assert_eq!(ms["DirectStreamUrl"].as_str(), Some(expected_notice));
+            if let Some(tc) = ms.get("TranscodingUrl").and_then(Value::as_str) {
+                assert_eq!(tc, expected_notice);
+            }
+        }
+
+        // 2. With expired notice disabled: MUST return 403 Forbidden even when `found_source` is None!
+        state.config.write().emby.extra.insert(
+            "expired_notice_enabled".into(),
+            serde_yaml_ng::Value::Bool(false),
+        );
+        let resp_403 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Items/mix-1/PlaybackInfo?IsPlayback=true&MediaSourceId=local-ms&api_key=k-mix&UserId=u-exp-local")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
+
+        // 3. Banned user requesting `MediaSourceId=local-ms` is also blocked with 403 Forbidden
+        state
+            .services
+            .economy
+            .ensure_user_account("u-ban-local", "BannedLocal")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO emby_user_ban_states (emby_user_id, emby_user_name, reason, active, message, updated_at) VALUES ('u-ban-local', 'BannedLocal', 'abuse', 1, 'banned for abuse', '2026-01-01T00:00:00Z')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        let resp_ban = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Items/mix-1/PlaybackInfo?IsPlayback=true&MediaSourceId=local-ms&api_key=k-mix&UserId=u-ban-local")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ban.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn d6_p0_3_strip_emby_prefix_and_build_upstream_url_non_ascii_safe() {
+        // Multi-byte UTF-8 paths crossing byte indices 5/6 MUST NOT panic
+        assert_eq!(strip_emby_prefix("/影音/视频"), "影音/视频");
+        assert_eq!(strip_emby_prefix("/EmBy/Items/1"), "Items/1");
+        let uri: Uri = "/%E5%BD%B1%E9%9F%B3/test".parse().unwrap();
+        assert_eq!(
+            build_upstream_url("http://localhost/影音", &uri).as_deref(),
+            Some("http://localhost/影音/%E5%BD%B1%E9%9F%B3/test")
+        );
+        let emby_uri: Uri = "/EMBY/Items/1?a=1".parse().unwrap();
+        assert_eq!(
+            build_upstream_url("http://localhost/EMBY", &emby_uri).as_deref(),
+            Some("http://localhost/EMBY/Items/1?a=1")
         );
     }
 }

@@ -1036,6 +1036,67 @@ impl NotificationService {
             .await
     }
 
+    /// Replace a WeChat Work self-built application's custom menu (Go `ReplaceWeChatWorkAppMenu`):
+    /// deletes any existing menu (tolerating `errcode == 46003` when no menu exists) and creates
+    /// the replacement menu using `self.http_client()` (proxy-aware, gzip-enabled).
+    pub async fn replace_wechat_work_app_menu(
+        &self,
+        app: &WeChatWorkAppNotificationConfig,
+        menu_payload: &serde_json::Value,
+    ) -> Result<()> {
+        let corp_id = app.corp_id.trim();
+        let secret = app.secret.trim();
+        let agent_id = app.agent_id.trim();
+        if corp_id.is_empty() || secret.is_empty() || agent_id.is_empty() {
+            return Err(HexError::Config(
+                "企业微信应用企业ID、Secret 或 AgentId 未配置".into(),
+            ));
+        }
+        let token = self.get_wechat_work_access_token(app).await?;
+        let base = wechat_work_api_base(app);
+        let query = format!(
+            "access_token={}&agentid={}",
+            urlencoding::encode(&token),
+            urlencoding::encode(agent_id)
+        );
+
+        let del_url = format!("{base}/cgi-bin/menu/delete?{query}");
+        let del_resp = self
+            .http_client()
+            .get(&del_url)
+            .header("User-Agent", "Hexgate")
+            .send()
+            .await
+            .map_err(|e| HexError::Network(format!("删除企业微信应用菜单失败: {e}")))?;
+        let del_status = del_resp.status().as_u16();
+        let del_body: serde_json::Value = del_resp
+            .json()
+            .await
+            .unwrap_or_else(|_| json!({ "errcode": 0 }));
+        if !(200..300).contains(&del_status) {
+            return Err(HexError::Upstream {
+                code: del_status as i64,
+                message: format!("删除企业微信应用菜单 HTTP {del_status}"),
+            });
+        }
+        let del_code = del_body.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+        // errcode 46003 = menu data not exist (safe to continue to create)
+        if del_code != 0 && del_code != 46003 {
+            let errmsg = del_body
+                .get("errmsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            return Err(HexError::Upstream {
+                code: del_code,
+                message: format!("删除企业微信应用菜单失败 ({del_code}): {errmsg}"),
+            });
+        }
+
+        let create_url = format!("{base}/cgi-bin/menu/create?{query}");
+        self.post_wechat_work_json(&create_url, menu_payload, "创建企业微信应用菜单")
+            .await
+    }
+
     /// Fetch and cache a WeChat Work app `access_token` per `(api_base, corp_id, secret)`.
     pub async fn get_wechat_work_access_token(
         &self,
@@ -1539,10 +1600,13 @@ pub fn canonical_notification_event(raw: &str) -> String {
         // Emby / library / segments
         "emby" | "mediasegments" | "segments" | "library.new" => "emby".to_owned(),
         // Playback / monitor / risk / ban
-        "playback" | "ban" | "risk" | "monitor" | "emby_monitor" => "playback".to_owned(),
+        "playback" | "ban" | "risk" | "monitor" | "emby_monitor" | "emby_risk" => {
+            "playback".to_owned()
+        }
         // System / payment / economy / hexpool / infra
         "system"
         | "payment"
+        | "payment_anomaly"
         | "economy"
         | "hexpool"
         | "backup"
@@ -1552,7 +1616,13 @@ pub fn canonical_notification_event(raw: &str) -> String {
         | "storage"
         | "filemanager" => "system".to_owned(),
         _ => {
-            if lower.starts_with("playback.") || lower.starts_with("playback_") || lower.starts_with("ban.") || lower.starts_with("risk.") {
+            if lower.starts_with("playback.")
+                || lower.starts_with("playback_")
+                || lower.starts_with("ban.")
+                || lower.starts_with("ban_")
+                || lower.starts_with("risk.")
+                || lower.starts_with("risk_")
+            {
                 "playback".to_owned()
             } else if lower.starts_with("strm.") || lower.starts_with("strm_") {
                 "strm".to_owned()
@@ -1585,6 +1655,7 @@ pub fn canonical_notification_event(raw: &str) -> String {
                 "emby".to_owned()
             } else if lower.starts_with("system.")
                 || lower.starts_with("payment.")
+                || lower.starts_with("payment_")
                 || lower.starts_with("economy.")
                 || lower.starts_with("hexpool.")
             {
@@ -2020,5 +2091,84 @@ mod tests {
         assert_eq!(svc.proxy_url(), "http://127.0.0.1:7890");
         svc.set_proxy("");
         assert_eq!(svc.proxy_url(), "");
+    }
+
+    #[test]
+    fn d5_p1_8_and_p2_2_canonical_event_mapping_and_should_suppress() {
+        assert_eq!(canonical_notification_event("emby_risk"), "playback");
+        assert_eq!(canonical_notification_event("risk_multi_ip"), "playback");
+        assert_eq!(canonical_notification_event("risk_concurrent_stream"), "playback");
+        assert_eq!(canonical_notification_event("payment_anomaly"), "system");
+        assert_eq!(canonical_notification_event("payment_grant_failed"), "system");
+
+        let cfg = GoNotificationConfig {
+            events: vec!["playback".into(), "system".into()],
+            ..Default::default()
+        };
+        assert!(is_notification_event_enabled(&cfg, "emby_risk"));
+        assert!(is_notification_event_enabled(&cfg, "risk_ban"));
+        assert!(is_notification_event_enabled(&cfg, "payment_anomaly"));
+        assert!(is_notification_event_enabled(&cfg, "payment_late"));
+
+        let svc = NotificationService::new();
+        assert!(!svc.should_suppress("", 60));
+        assert!(!svc.should_suppress("k1", 0));
+        assert!(!svc.should_suppress("k1", 60));
+        assert!(svc.should_suppress("k1", 60), "immediate repeat within throttle window must be suppressed");
+        assert!(!svc.should_suppress("k2", 60), "distinct key must not be suppressed");
+    }
+
+    #[tokio::test]
+    async fn d5_p2_1_replace_wechat_work_app_menu_deletes_and_creates_via_http_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_srv = calls.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                calls_srv.lock().unwrap().push(first_line.clone());
+                let body = if first_line.contains("/cgi-bin/gettoken") {
+                    r#"{"errcode":0,"errmsg":"ok","access_token":"tok_menu_1","expires_in":7200}"#
+                } else if first_line.contains("/cgi-bin/menu/delete") {
+                    // errcode 46003 (menu data not exist) must be tolerated
+                    r#"{"errcode":46003,"errmsg":"menu data not exist"}"#
+                } else {
+                    r#"{"errcode":0,"errmsg":"ok"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let svc = NotificationService::new();
+        let app = WeChatWorkAppNotificationConfig {
+            corp_id: "ww_corp".into(),
+            secret: "ww_sec".into(),
+            agent_id: "1000002".into(),
+            proxy_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let menu = json!({ "button": [{ "type": "click", "name": "状态", "key": "status" }] });
+        svc.replace_wechat_work_app_menu(&app, &menu).await.unwrap();
+        server.await.unwrap();
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[0].contains("/cgi-bin/gettoken"));
+        assert!(recorded[1].contains("/cgi-bin/menu/delete?access_token=tok_menu_1&agentid=1000002"));
+        assert!(recorded[2].contains("/cgi-bin/menu/create?access_token=tok_menu_1&agentid=1000002"));
     }
 }

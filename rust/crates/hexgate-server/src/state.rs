@@ -40,9 +40,10 @@ use hexgate_p115::{
     Open115TokenSnapshot, Pan115Client, Pool115, QRCodeSession,
 };
 use hexgate_services::{
-    canonical_notification_event, is_notification_event_enabled, GraceRunReport, GraceWorker,
-    NotificationChannel, NotificationMessage, NotificationService, PaymentReconciler,
-    ReconcileReport, RichNotificationMessage, RichNotificationPayload, ServicesHub,
+    canonical_notification_event, is_notification_event_enabled, normalize_storage_id,
+    GraceRunReport, GraceWorker, NotificationChannel, NotificationMessage, NotificationService,
+    PaymentReconciler, ReconcileReport, RichNotificationMessage, RichNotificationPayload,
+    ServicesHub,
 };
 use hexgate_sources::ptadapter::{parse_package_json, AdapterPackage};
 use hexgate_sources::ptcatalog::DRIVER_CUSTOM_SCRIPT;
@@ -1086,46 +1087,114 @@ impl ServerPostUploadHook {
             .or_else(|| self.pool115.primary_driver().map(|d| d as Arc<dyn StorageDriver>))
     }
 
+    fn resolve_driver_ref(&self, raw: &str) -> Option<Arc<dyn StorageDriver>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(d) = self.drivers.get(trimmed) {
+            return Some(d);
+        }
+
+        let clean = normalize_storage_id(trimmed).trim();
+        if !clean.is_empty()
+            && clean != trimmed
+            && let Some(d) = self.drivers.get(clean)
+        {
+            return Some(d);
+        }
+
+        // Resolve plugin instance id / name aliases (case-insensitive) against DriverRegistry
+        if !clean.is_empty() {
+            let alias_candidates: Vec<String> = {
+                let cfg = self.config.read();
+                let mut out = Vec::new();
+                for inst in &cfg.plugins.instances {
+                    if !inst.enabled || inst.normalized_category() != "storage" {
+                        continue;
+                    }
+                    let id = inst.id.trim();
+                    let name = inst.name.trim();
+                    if (!id.is_empty() && id.eq_ignore_ascii_case(clean))
+                        || (!name.is_empty() && name.eq_ignore_ascii_case(clean))
+                    {
+                        if !id.is_empty() {
+                            out.push(id.to_owned());
+                        }
+                        if !name.is_empty() && !name.eq_ignore_ascii_case(id) {
+                            out.push(name.to_owned());
+                        }
+                    }
+                }
+                out
+            };
+            for candidate in alias_candidates {
+                if let Some(d) = self.drivers.get(&candidate) {
+                    return Some(d);
+                }
+            }
+        }
+
+        let pool_name = if clean.len() >= 4
+            && clean.is_char_boundary(4)
+            && clean[..4].eq_ignore_ascii_case("115:")
+        {
+            clean[4..].trim()
+        } else if clean.len() >= 5
+            && clean.is_char_boundary(5)
+            && clean[..5].eq_ignore_ascii_case("p115:")
+        {
+            clean[5..].trim()
+        } else {
+            clean
+        };
+
+        if !pool_name.is_empty()
+            && pool_name != clean
+            && pool_name != trimmed
+            && let Some(d) = self.drivers.get(pool_name)
+        {
+            return Some(d);
+        }
+
+        if is_generic_115_driver_ref(clean) {
+            return self.default_115_driver();
+        }
+        // Explicit non-generic account/storage reference: resolve strictly, NEVER silently fall back to primary 115!
+        if !pool_name.is_empty()
+            && let Some(d115) = self.pool115.driver_by_name(pool_name)
+        {
+            return Some(d115 as Arc<dyn StorageDriver>);
+        }
+        if !clean.is_empty()
+            && clean != pool_name
+            && let Some(d115) = self.pool115.driver_by_name(clean)
+        {
+            return Some(d115 as Arc<dyn StorageDriver>);
+        }
+        None
+    }
+
     fn resolve_driver(&self, preferred: &str, storage_type: &str) -> Option<Arc<dyn StorageDriver>> {
         let pref = preferred.trim();
         if !pref.is_empty() {
-            if let Some(d) = self.drivers.get(pref) {
-                return Some(d);
-            }
-            if let Some(d115) = self.pool115.driver_by_name(pref) {
-                return Some(d115 as Arc<dyn StorageDriver>);
-            }
-            // Explicit non-generic account/storage reference missed: NEVER silently fall back to primary 115!
-            return if is_generic_115_driver_ref(pref) {
-                self.default_115_driver()
-            } else {
-                None
-            };
+            return self.resolve_driver_ref(pref);
         }
         let st = storage_type.trim();
         if !st.is_empty() {
-            if let Some(d) = self.drivers.get(st) {
-                return Some(d);
-            }
-            if let Some(d115) = self.pool115.driver_by_name(st) {
-                return Some(d115 as Arc<dyn StorageDriver>);
-            }
-            return if is_generic_115_driver_ref(st) {
-                self.default_115_driver()
-            } else {
-                None
-            };
+            return self.resolve_driver_ref(st);
         }
         self.default_115_driver()
     }
 
     fn is_115_driver_name(&self, name: &str) -> bool {
-        looks_like_115_account_ref(name) || self.pool115.is_known_account_ref(name)
+        let clean = normalize_storage_id(name);
+        looks_like_115_account_ref(clean) || self.pool115.is_known_account_ref(clean)
     }
 
     fn same_115_account_ref(&self, a: &str, b: &str) -> bool {
-        let a = a.trim();
-        let b = b.trim();
+        let a = normalize_storage_id(a).trim();
+        let b = normalize_storage_id(b).trim();
         if is_generic_115_driver_ref(a) || is_generic_115_driver_ref(b) {
             return true;
         }
@@ -3060,17 +3129,30 @@ impl AppState {
                             .position(|a| a.name.trim().eq_ignore_ascii_case(name))
                     })
             } else {
-                // Unnamed refresh: match strictly by existing refresh_token (Go account115open.go:79).
+                // Unnamed refresh: match strictly by pre-rotation or current refresh_token
+                // (Go account115open.go:79).
+                let prev_rt = snap.previous_refresh_token.trim();
                 let rt = snap.refresh_token.trim();
-                (!rt.is_empty())
+                (!prev_rt.is_empty())
                     .then(|| {
                         next_cfg
                             .open_platform
                             .accounts
                             .iter()
-                            .position(|a| a.refresh_token.trim() == rt)
+                            .position(|a| a.refresh_token.trim() == prev_rt)
                     })
                     .flatten()
+                    .or_else(|| {
+                        (!rt.is_empty())
+                            .then(|| {
+                                next_cfg
+                                    .open_platform
+                                    .accounts
+                                    .iter()
+                                    .position(|a| a.refresh_token.trim() == rt)
+                            })
+                            .flatten()
+                    })
             };
 
             let Some(idx) = target_idx else {
@@ -3671,7 +3753,9 @@ impl AppState {
                         || (acct.name.trim().is_empty()
                             && (format!("guest#{}", idx + 1).eq_ignore_ascii_case(target)
                                 || format!("guest-{}", idx + 1).eq_ignore_ascii_case(target)
-                                || format!("游客账号 #{}", idx + 1).eq_ignore_ascii_case(target)));
+                                || format!("游客账号 #{}", idx + 1).eq_ignore_ascii_case(target)
+                                || format!("客号 #{}", idx + 1).eq_ignore_ascii_case(target)
+                                || format!("访客账号 #{}", idx + 1).eq_ignore_ascii_case(target)));
                     if slot_matches {
                         acct.enabled = false;
                         matched = true;
@@ -4242,12 +4326,16 @@ impl AppState {
         }
 
         // 1. Storage drivers (all 6 cloud drivers built via Stage 2B `::from_plugin_instance(...)`
-        //    so `extra.access_token`, `root_path`, and `insecure_tls` are consistently honored).
+        //    so `extra.access_token`, `root_path`, `insecure_tls`, and `system.proxy` fallback are
+        //    consistently honored).
+        let effective_proxy_opt =
+            (!effective_proxy.is_empty()).then_some(effective_proxy.as_str());
 
         match kind.as_str() {
             "webdav" if !inst.base_url.trim().is_empty() => {
                 let drv = Arc::new(WebDavDriver::new_with_config(
-                    WebDavConfig::from_plugin_instance(inst),
+                    WebDavConfig::from_plugin_instance(inst)
+                        .with_proxy_fallback(effective_proxy_opt),
                 ));
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
@@ -4263,7 +4351,8 @@ impl AppState {
             }
             "openlist" | "alist" if !inst.base_url.trim().is_empty() => {
                 let drv = Arc::new(OpenListDriver::new_with_config(
-                    OpenListConfig::from_plugin_instance(inst),
+                    OpenListConfig::from_plugin_instance(inst)
+                        .with_proxy_fallback(effective_proxy_opt),
                 ));
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
@@ -4282,16 +4371,20 @@ impl AppState {
 
         let maybe_driver: Option<Arc<dyn StorageDriver>> = match kind.as_str() {
             "alipan" | "aliyun" => Some(Arc::new(AlipanDriver::new_with_config(
-                AlipanConfig::from_plugin_instance(inst, Some(state_dir.to_path_buf())),
+                AlipanConfig::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
+                    .with_proxy_fallback(effective_proxy_opt),
             ))),
             "123pan" | "pan123" => Some(Arc::new(Pan123Driver::new_with_config(
-                Pan123Config::from_plugin_instance(inst, Some(state_dir.to_path_buf())),
+                Pan123Config::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
+                    .with_proxy_fallback(effective_proxy_opt),
             ))),
             "cloud189" | "189" => Some(Arc::new(Cloud189Driver::new_with_config(
-                Cloud189Config::from_plugin_instance(inst, Some(state_dir.to_path_buf())),
+                Cloud189Config::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
+                    .with_proxy_fallback(effective_proxy_opt),
             ))),
             "guangya" | "guangyapan" => Some(Arc::new(GuangyaDriver::new_with_config(
-                GuangyaConfig::from_plugin_instance(inst, Some(state_dir.to_path_buf())),
+                GuangyaConfig::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
+                    .with_proxy_fallback(effective_proxy_opt),
             ))),
             "local" | "localfs" => {
                 let root = if !inst.base_url.trim().is_empty() {
@@ -4671,10 +4764,30 @@ impl AppState {
             (cfg.notification.clone(), list)
         };
 
+        if channels.is_empty() && !go_cfg.enabled {
+            return (0, Vec::new());
+        }
+
+        if let Some(key) = msg
+            .throttle_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            && self
+                .services
+                .notifications
+                .should_suppress(key, msg.throttle_secs.max(60))
+        {
+            return (0, Vec::new());
+        }
+
+        let mut dispatch_msg = msg.clone();
+        dispatch_msg.throttle_key = None;
+
         let mut delivered = 0usize;
         let mut errors = Vec::new();
         for (label, ch) in channels {
-            match self.services.notifications.send(&ch, msg).await {
+            match self.services.notifications.send(&ch, &dispatch_msg).await {
                 Ok(true) => delivered += 1,
                 Ok(false) => {} // throttled
                 Err(e) => errors.push(format!("{label}: {e}")),
@@ -5519,6 +5632,7 @@ mod tests {
         hook(&Open115TokenSnapshot {
             access_token: "rotated-access".into(),
             refresh_token: "rotated-refresh".into(),
+            previous_refresh_token: String::new(),
             expires_at: chrono::Utc::now().timestamp() + 7200,
         });
         {
@@ -5984,6 +6098,7 @@ mod tests {
         unmatched_hook(&Open115TokenSnapshot {
             access_token: "hijacked-at".into(),
             refresh_token: "hijacked-rt".into(),
+            previous_refresh_token: String::new(),
             expires_at: chrono::Utc::now().timestamp() + 7200,
         });
         {
@@ -6008,6 +6123,7 @@ mod tests {
         unnamed_hook(&Open115TokenSnapshot {
             access_token: "hijacked-at-2".into(),
             refresh_token: "unrelated-rt".into(),
+            previous_refresh_token: String::new(),
             expires_at: chrono::Utc::now().timestamp() + 7200,
         });
         assert_eq!(
@@ -6024,6 +6140,7 @@ mod tests {
         beta_hook(&Open115TokenSnapshot {
             access_token: "beta-at-new".into(),
             refresh_token: "beta-rt-new".into(),
+            previous_refresh_token: String::new(),
             expires_at: chrono::Utc::now().timestamp() + 7200,
         });
         let disk_after_beta = HexgateConfig::load_or_default(&cfg_path).unwrap();
@@ -6750,5 +6867,429 @@ mod tests {
         assert_eq!(state.runtime_sync_count(), before_sync + 2);
         assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
         assert!(state.services.notifications.proxy_url().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wave18_d2_p1_2_persist_disabled_115_accounts_matches_unnamed_guest_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path.clone(), db).await.unwrap();
+
+        let mut cfg = state.config.read().clone();
+        cfg.cookies.main_cookies = vec![hexgate_core::config::CookieAccount {
+            name: "主账号".into(),
+            enabled: true,
+            cookie: "UID=11111_A1_1; CID=c1; SEID=s1".into(),
+            ..Default::default()
+        }];
+        cfg.cookies.guest_cookies = vec![
+            hexgate_core::config::CookieAccount {
+                name: String::new(),
+                enabled: true,
+                cookie: "UID=22222_A1_1; CID=c2; SEID=s2".into(),
+                ..Default::default()
+            },
+            hexgate_core::config::CookieAccount {
+                name: String::new(),
+                enabled: true,
+                cookie: "UID=33333_A1_1; CID=c3; SEID=s3".into(),
+                ..Default::default()
+            },
+        ];
+        state.persist_config(None, cfg).unwrap();
+
+        assert!(state.pool115.auto_disable_account("客号 #1", "expired", None));
+        let persisted = state.persist_disabled_115_accounts().await;
+        assert_eq!(persisted, 1);
+
+        {
+            let live = state.config.read();
+            assert!(live.cookies.main_cookies[0].enabled);
+            assert!(!live.cookies.guest_cookies[0].enabled);
+            assert!(live.cookies.guest_cookies[1].enabled);
+        }
+
+        let reloaded = HexgateConfig::load_or_default(&cfg_path).unwrap();
+        assert!(!reloaded.cookies.guest_cookies[0].enabled);
+        assert!(reloaded.cookies.guest_cookies[1].enabled);
+    }
+
+    #[tokio::test]
+    async fn wave18_d2_p1_3_unnamed_open115_refresh_hook_persists_rotated_refresh_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path.clone(), db).await.unwrap();
+
+        let mut cfg = state.config.read().clone();
+        cfg.open_platform.accounts = vec![
+            OpenPlatformAccount {
+                name: String::new(),
+                user_id: String::new(),
+                enabled: true,
+                access_token: "old-at-1".into(),
+                refresh_token: "old-rt".into(),
+                ..Default::default()
+            },
+            OpenPlatformAccount {
+                name: String::new(),
+                user_id: String::new(),
+                enabled: true,
+                access_token: "other-at".into(),
+                refresh_token: "other-rt".into(),
+                ..Default::default()
+            },
+        ];
+        state.save_config_locked(cfg).unwrap();
+
+        let hook = state.make_open115_token_refresh_hook(None);
+        hook(&Open115TokenSnapshot {
+            access_token: "new-at-1".into(),
+            refresh_token: "new-rt".into(),
+            previous_refresh_token: "old-rt".into(),
+            expires_at: chrono::Utc::now().timestamp() + 7200,
+        });
+
+        {
+            let live = state.config.read();
+            assert_eq!(live.open_platform.accounts[0].access_token, "new-at-1");
+            assert_eq!(live.open_platform.accounts[0].refresh_token, "new-rt");
+            assert_eq!(live.open_platform.accounts[1].access_token, "other-at");
+            assert_eq!(live.open_platform.accounts[1].refresh_token, "other-rt");
+        }
+
+        let reloaded = HexgateConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(reloaded.open_platform.accounts[0].access_token, "new-at-1");
+        assert_eq!(reloaded.open_platform.accounts[0].refresh_token, "new-rt");
+        assert_eq!(reloaded.open_platform.accounts[1].refresh_token, "other-rt");
+    }
+
+    #[tokio::test]
+    async fn wave18_d2_p1_4_post_upload_hook_resolves_storage_plugin_and_115_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![
+                hexgate_core::config::CookieAccount {
+                    name: "主账号 115 Android".into(),
+                    enabled: true,
+                    cookie: "UID=11111_A1_1; CID=c1; SEID=s1".into(),
+                    ..Default::default()
+                },
+                hexgate_core::config::CookieAccount {
+                    name: "副账号 115 Web".into(),
+                    enabled: true,
+                    cookie: "UID=22222_A1_1; CID=c2; SEID=s2".into(),
+                    ..Default::default()
+                },
+            ];
+            cfg.plugins.instances = vec![PluginInstanceConfig {
+                id: "dav_media".into(),
+                plugin_type: "webdav".into(),
+                name: "家庭 WebDAV".into(),
+                enabled: true,
+                base_url: "http://127.0.0.1:18080/dav".into(),
+                ..Default::default()
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let hook = ServerPostUploadHook {
+            config: state.config.clone(),
+            store: state.store.clone(),
+            logs: state.logs.clone(),
+            events: state.events.clone(),
+            pool115: state.pool115.clone(),
+            drivers: state.drivers.clone(),
+            strm: state.strm.clone(),
+            notifier: state.notifier.clone(),
+            tmdb_client: state.tmdb_client.clone(),
+            douban_client: state.douban_client.clone(),
+        };
+
+        assert_eq!(
+            hook.resolve_driver("storage:dav_media", "115")
+                .expect("storage:<id> should resolve")
+                .kind(),
+            VfsKind::WebDav
+        );
+        assert_eq!(
+            hook.resolve_driver("storage:家庭 WebDAV", "115")
+                .expect("storage:<name> should resolve")
+                .kind(),
+            VfsKind::WebDav
+        );
+        assert_eq!(
+            hook.resolve_driver("plugin:DAV_MEDIA", "115")
+                .expect("plugin:<case-insensitive-id> should resolve via alias lookup")
+                .kind(),
+            VfsKind::WebDav
+        );
+        assert_eq!(
+            hook.resolve_driver("115:副账号", "115")
+                .expect("115:<account> should resolve")
+                .account_name(),
+            "副账号 115 Web"
+        );
+        assert_eq!(
+            hook.resolve_driver("storage:115:副账号", "115")
+                .expect("storage:115:<account> should resolve")
+                .account_name(),
+            "副账号 115 Web"
+        );
+        assert_eq!(
+            hook.resolve_driver("storage:115", "")
+                .expect("storage:115 should resolve default 115")
+                .account_name(),
+            "主账号 115 Android"
+        );
+        // Unknown explicit refs MUST NOT silently fall back to primary 115
+        assert!(hook.resolve_driver("storage:missing_drv", "115").is_none());
+        assert!(hook.resolve_driver("115:不存在的账号", "115").is_none());
+    }
+
+    #[tokio::test]
+    async fn wave18_d2_p2_10_builtin_storage_drivers_inherit_system_proxy_with_instance_override() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_mock_http_proxy(hits: Arc<AtomicUsize>) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let h = hits.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    });
+                }
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        let sys_hits = Arc::new(AtomicUsize::new(0));
+        let inst_hits = Arc::new(AtomicUsize::new(0));
+        let (sys_proxy_url, sys_handle) = spawn_mock_http_proxy(sys_hits.clone()).await;
+        let (inst_proxy_url, inst_handle) = spawn_mock_http_proxy(inst_hits.clone()).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = sys_proxy_url;
+            cfg.plugins.instances = vec![
+                PluginInstanceConfig {
+                    id: "dav_sys_proxy".into(),
+                    plugin_type: "webdav".into(),
+                    name: "DAV Sys Proxy".into(),
+                    enabled: true,
+                    base_url: "http://webdav-sys-proxy.invalid/dav".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "dav_inst_proxy".into(),
+                    plugin_type: "webdav".into(),
+                    name: "DAV Inst Proxy".into(),
+                    enabled: true,
+                    base_url: "http://webdav-inst-proxy.invalid/dav".into(),
+                    extra: [(
+                        "proxy_url".into(),
+                        serde_yaml_ng::Value::String(inst_proxy_url),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "alist_sys".into(),
+                    plugin_type: "openlist".into(),
+                    name: "OpenList Sys".into(),
+                    enabled: true,
+                    base_url: "http://openlist-sys-proxy.invalid".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "ali_sys".into(),
+                    plugin_type: "alipan".into(),
+                    name: "Alipan Sys".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "p123_sys".into(),
+                    plugin_type: "123pan".into(),
+                    name: "Pan123 Sys".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "c189_sys".into(),
+                    plugin_type: "cloud189".into(),
+                    name: "Cloud189 Sys".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "gy_sys".into(),
+                    plugin_type: "guangyapan".into(),
+                    name: "Guangya Sys".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        for id in [
+            "dav_sys_proxy",
+            "dav_inst_proxy",
+            "alist_sys",
+            "ali_sys",
+            "p123_sys",
+            "c189_sys",
+            "gy_sys",
+        ] {
+            assert!(
+                state.drivers.get(id).is_some(),
+                "built-in storage driver {id} should be registered"
+            );
+        }
+
+        // Driver without extra.proxy_url routes through system.proxy
+        let drv_sys = state.drivers.get("dav_sys_proxy").unwrap();
+        let _ = drv_sys.list_dir("/").await;
+        assert!(
+            sys_hits.load(Ordering::SeqCst) >= 1,
+            "WebDavDriver without instance proxy_url must route through system.proxy"
+        );
+        assert_eq!(inst_hits.load(Ordering::SeqCst), 0);
+
+        // Driver with extra.proxy_url routes through its own override proxy, not system.proxy
+        let before_sys = sys_hits.load(Ordering::SeqCst);
+        let drv_inst = state.drivers.get("dav_inst_proxy").unwrap();
+        let _ = drv_inst.list_dir("/").await;
+        assert!(
+            inst_hits.load(Ordering::SeqCst) >= 1,
+            "WebDavDriver with explicit extra.proxy_url must use its instance override"
+        );
+        assert_eq!(sys_hits.load(Ordering::SeqCst), before_sys);
+
+        sys_handle.abort();
+        inst_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave18_d5_p2_2_notify_configured_channels_throttles_go_and_rust_channels() {
+        use std::sync::atomic::AtomicUsize;
+
+        let rust_hits = Arc::new(AtomicUsize::new(0));
+        let go_hits = Arc::new(AtomicUsize::new(0));
+        let rh = rust_hits.clone();
+        let gh = go_hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/rust",
+                axum::routing::post(move || {
+                    let rh = rh.clone();
+                    async move {
+                        rh.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/go",
+                axum::routing::post(move || {
+                    let gh = gh.clone();
+                    async move {
+                        gh.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.notifications.channels = vec![NotificationChannelConfig {
+                id: "rust_wh".into(),
+                name: "Rust Webhook".into(),
+                kind: "webhook".into(),
+                enabled: true,
+                url: format!("{base}/rust"),
+                ..Default::default()
+            }];
+            cfg.notification.enabled = true;
+            cfg.notification.channel_type = "all".into();
+            cfg.notification.webhooks = vec![hexgate_core::config::WebhookNotificationConfig {
+                name: "Go Webhook".into(),
+                enabled: true,
+                url: format!("{base}/go"),
+                ..Default::default()
+            }];
+        }
+
+        let msg_a = NotificationMessage {
+            title: "Alert A".into(),
+            body: "Something happened".into(),
+            throttle_key: Some("throttled-event:a".into()),
+            throttle_secs: 120,
+        };
+
+        // First call delivers to BOTH Rust and Go channels (no internal self-suppression)
+        let (delivered1, errors1) = state.notify_configured_channels(&msg_a).await;
+        assert!(errors1.is_empty(), "unexpected errors: {errors1:?}");
+        assert_eq!(delivered1, 2);
+        assert_eq!(rust_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(go_hits.load(Ordering::SeqCst), 1);
+
+        // Second call within throttle window suppresses BOTH Rust and Go channels
+        let (delivered2, errors2) = state.notify_configured_channels(&msg_a).await;
+        assert!(errors2.is_empty());
+        assert_eq!(delivered2, 0);
+        assert_eq!(rust_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(go_hits.load(Ordering::SeqCst), 1);
+
+        // Different throttle key is delivered to both channels
+        let msg_b = NotificationMessage {
+            title: "Alert B".into(),
+            body: "Different event".into(),
+            throttle_key: Some("throttled-event:b".into()),
+            throttle_secs: 120,
+        };
+        let (delivered3, errors3) = state.notify_configured_channels(&msg_b).await;
+        assert!(errors3.is_empty(), "unexpected errors: {errors3:?}");
+        assert_eq!(delivered3, 2);
+        assert_eq!(rust_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(go_hits.load(Ordering::SeqCst), 2);
+
+        server_handle.abort();
     }
 }

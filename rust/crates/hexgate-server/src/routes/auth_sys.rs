@@ -60,7 +60,6 @@ const MAX_WECOM_CALLBACK_BODY_BYTES: usize = 2 * 1024 * 1024;
 const EMBY_STATS_CACHE_TTL: Duration = Duration::from_secs(45);
 const EMBY_STATS_FAILURE_TTL: Duration = Duration::from_secs(30);
 const NET_IO_CACHE_TTL: Duration = Duration::from_secs(3);
-const DEFAULT_WECOM_API_BASE: &str = "https://qyapi.weixin.qq.com";
 const PAYLOAD_TOKEN_PREFIX: &str = "hexgate-payload://";
 
 type NetIoSnapshot = (Instant, u64, u64, Vec<Value>);
@@ -1843,15 +1842,22 @@ fn infer_driver_from_emby_source_cache(state: &AppState, item_id: &str) -> Strin
         String::new()
     };
 
+    let primary_url = state.config.read().emby.url.clone();
+    let scoped_primary = crate::emby_proxy::scoped_emby_item_key(&primary_url, iid);
+    if let Some(entry) = state.emby_source_cache.get(&scoped_primary) {
+        let drv = extract(&entry.value().0);
+        if !drv.is_empty() {
+            return drv;
+        }
+    }
     if let Some(entry) = state.emby_source_cache.get(iid) {
         let drv = extract(&entry.value().0);
         if !drv.is_empty() {
             return drv;
         }
     }
-    let prefix = format!("{iid}|");
     for entry in state.emby_source_cache.iter() {
-        if entry.key().starts_with(&prefix) {
+        if crate::emby_proxy::key_matches_emby_item_id(entry.key(), iid) {
             let drv = extract(&entry.value().0);
             if !drv.is_empty() {
                 return drv;
@@ -4642,102 +4648,17 @@ fn wecom_apps_changed(old_cfg: &HexgateConfig, new_cfg: &HexgateConfig) -> bool 
     normalize(old_cfg) != normalize(new_cfg)
 }
 
-fn wecom_api_base(app: &WeChatWorkAppNotificationConfig) -> String {
-    let base = app.proxy_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        DEFAULT_WECOM_API_BASE.to_owned()
-    } else {
-        base.to_owned()
-    }
-}
-
 async fn sync_wecom_menu_for_app(
     state: &AppState,
     app: &WeChatWorkAppNotificationConfig,
 ) -> Result<(), String> {
-    let corp_id = app.corp_id.trim();
-    let secret = app.secret.trim();
-    let agent_id = app.agent_id.trim();
-    if corp_id.is_empty() || secret.is_empty() || agent_id.is_empty() {
-        return Err("企业微信应用企业ID、Secret 或 AgentId 未配置".into());
-    }
-    let token = state
+    let menu = build_wecom_menu_payload();
+    state
         .services
         .notifications
-        .get_wechat_work_access_token(app)
+        .replace_wechat_work_app_menu(app, &menu)
         .await
-        .map_err(|e| e.to_string())?;
-    let base = wecom_api_base(app);
-    let query = format!(
-        "access_token={}&agentid={}",
-        urlencoding::encode(&token),
-        urlencoding::encode(agent_id)
-    );
-
-    // Match Go `ReplaceWeChatWorkAppMenu`: delete existing menu first, then create fresh menu.
-    let del_url = format!("{base}/cgi-bin/menu/delete?{query}");
-    let del_resp = state
-        .proxy_http
-        .get(&del_url)
-        .header("User-Agent", "Hexgate")
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| format!("删除企业微信应用菜单失败: {e}"))?;
-    let del_status = del_resp.status();
-    let del_body: Value = del_resp
-        .json()
-        .await
-        .unwrap_or_else(|_| json!({ "errcode": 0 }));
-    if !del_status.is_success() {
-        return Err(format!("删除企业微信应用菜单 HTTP {}", del_status.as_u16()));
-    }
-    let del_code = del_body.get("errcode").and_then(Value::as_i64).unwrap_or(0);
-    // errcode 46003 = menu data not exist (safe to continue to create)
-    if del_code != 0 && del_code != 46003 {
-        let errmsg = del_body
-            .get("errmsg")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        return Err(format!("删除企业微信应用菜单失败 ({del_code}): {errmsg}"));
-    }
-
-    let create_url = format!("{base}/cgi-bin/menu/create?{query}");
-    let menu = build_wecom_menu_payload();
-    let create_resp = state
-        .proxy_http
-        .post(&create_url)
-        .header("User-Agent", "Hexgate")
-        .timeout(Duration::from_secs(15))
-        .json(&menu)
-        .send()
-        .await
-        .map_err(|e| format!("创建企业微信应用菜单失败: {e}"))?;
-    let create_status = create_resp.status();
-    let create_body: Value = create_resp
-        .json()
-        .await
-        .map_err(|e| format!("解析企业微信创建菜单响应失败: {e}"))?;
-    if !create_status.is_success() {
-        return Err(format!(
-            "创建企业微信应用菜单 HTTP {}",
-            create_status.as_u16()
-        ));
-    }
-    let create_code = create_body
-        .get("errcode")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if create_code != 0 {
-        let errmsg = create_body
-            .get("errmsg")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        return Err(format!(
-            "创建企业微信应用菜单失败 ({create_code}): {errmsg}"
-        ));
-    }
-    Ok(())
+        .map_err(|e| e.to_string())
 }
 
 async fn sync_wecom_menus(state: &AppState, cfg: &HexgateConfig, force: bool) -> Value {
@@ -8725,5 +8646,95 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(title_bad, "参数错误");
+    }
+
+    #[tokio::test]
+    async fn d5_p2_1_sync_wecom_menu_delegates_to_notification_service_client() {
+        let seen_accept_encodings = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let enc_del = seen_accept_encodings.clone();
+        let enc_create = seen_accept_encodings.clone();
+
+        let mock_wecom = Router::new()
+            .route(
+                "/cgi-bin/gettoken",
+                get(|| async {
+                    Json(json!({
+                        "errcode": 0,
+                        "errmsg": "ok",
+                        "access_token": "tok_notif_svc",
+                        "expires_in": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/cgi-bin/menu/delete",
+                get(move |headers: HeaderMap| {
+                    let enc = enc_del.clone();
+                    async move {
+                        let ae = headers
+                            .get(axum::http::header::ACCEPT_ENCODING)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        enc.lock().unwrap().push(("delete".into(), ae));
+                        // errcode 46003 (menu not exist) must still allow create to proceed
+                        Json(json!({ "errcode": 46003, "errmsg": "menu data not exist" }))
+                    }
+                }),
+            )
+            .route(
+                "/cgi-bin/menu/create",
+                post(move |headers: HeaderMap, Json(payload): Json<Value>| {
+                    let enc = enc_create.clone();
+                    async move {
+                        let ae = headers
+                            .get(axum::http::header::ACCEPT_ENCODING)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let btn_len = payload["button"].as_array().map(Vec::len).unwrap_or(0);
+                        enc.lock().unwrap().push((format!("create:{btn_len}"), ae));
+                        Json(json!({ "errcode": 0, "errmsg": "ok" }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_wecom).await;
+        });
+
+        let (_dir, state, _app, _tok) = setup_app().await;
+        let app_cfg = WeChatWorkAppNotificationConfig {
+            name: "GzipBot".into(),
+            enabled: true,
+            corp_id: "ww_gzip".into(),
+            agent_id: "1000099".into(),
+            secret: "sec_gzip".into(),
+            proxy_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+
+        sync_wecom_menu_for_app(&state, &app_cfg).await.unwrap();
+
+        let recorded = seen_accept_encodings.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "delete");
+        assert!(
+            recorded[0].1.to_ascii_lowercase().contains("gzip"),
+            "menu/delete must use NotificationService's gzip-enabled client, got Accept-Encoding: {:?}",
+            recorded[0].1
+        );
+        assert_eq!(recorded[1].0, "create:3");
+        assert!(
+            recorded[1].1.to_ascii_lowercase().contains("gzip"),
+            "menu/create must use NotificationService's gzip-enabled client, got Accept-Encoding: {:?}",
+            recorded[1].1
+        );
+
+        // Missing credentials must fail with validation error
+        let bad_cfg = WeChatWorkAppNotificationConfig::default();
+        assert!(sync_wecom_menu_for_app(&state, &bad_cfg).await.is_err());
     }
 }

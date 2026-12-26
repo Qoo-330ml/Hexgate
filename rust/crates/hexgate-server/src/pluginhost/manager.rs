@@ -1059,7 +1059,8 @@ impl PluginHostManager {
 
     /// Returns `(client, boot_id)` for an active external plugin, asynchronously detecting
     /// exited/crashed managed processes via `child.try_wait()` and automatically respawning
-    /// with retry/backoff protection (1:1 with Go `Manager.EnsureClientWithBootID`).
+    /// with retry/backoff protection, or lazily discovering and starting a plugin binary from
+    /// disk when not yet running (1:1 with Go `Manager.EnsureClientWithBootID`).
     pub async fn ensure_client(&self, plugin_id: &str) -> Result<(Arc<UdsPluginClient>, String)> {
         let id = normalize_plugin_id(plugin_id);
         if id.is_empty() {
@@ -1081,7 +1082,45 @@ impl PluginHostManager {
             return self.restart_crashed_plugin(&id).await;
         }
 
-        Err(HexError::Network(format!("外部插件 '{id}' 当前未运行")))
+        // Lazy fallback (Go internal/pluginhost/manager.go:752-768 parity):
+        // scan discovered plugin binaries on disk and start on demand if present.
+        let lock = self.start_lock_for(&id);
+        let _guard = lock.lock().await;
+
+        // Re-check under per-plugin start lock in case another caller just started it.
+        {
+            let map = self.running.read();
+            if let Some(entry) = map.get(&id)
+                && entry.is_process_alive()
+            {
+                return Ok((entry.client.clone(), entry.boot_id.clone()));
+            }
+        }
+
+        self.check_restart_backoff(&id)?;
+
+        let slots = self.discover_binary_slots();
+        if !slots.contains_key(&id) {
+            return Err(HexError::Network(format!(
+                "外部插件 '{id}' 当前未运行（未找到插件二进制: hexgate-{{driver,source,downloader}}-{id}）"
+            )));
+        }
+
+        match self.start_plugin_locked(&id).await {
+            Ok(_snap) => {
+                self.record_restart_success(&id);
+                let map = self.running.read();
+                let entry = map.get(&id).ok_or_else(|| {
+                    HexError::Network(format!("外部插件 '{id}' 启动后未就绪"))
+                })?;
+                Ok((entry.client.clone(), entry.boot_id.clone()))
+            }
+            Err(err) => {
+                self.record_restart_failure(&id);
+                warn!(plugin_id = %id, error = %err, "lazy start of discovered external UDS plugin failed");
+                Err(err)
+            }
+        }
     }
 
     /// Returns `(client, boot_id)` for a currently running external plugin.
@@ -1872,6 +1911,69 @@ srv.serve_forever()
             .get_running_plugin("uiheal")
             .expect("plugin should be online again after fetch_ui_asset self-heal");
         assert_ne!(snap1.boot_id, snap2.boot_id);
+
+        mgr.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn wave18_d4_p2_5_ensure_client_lazily_discovers_and_starts_dropped_binary() {
+        let dir = external_test_root();
+        let data_dir = dir.path().join("data");
+        let drivers_dir = data_dir.join("plugins/drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+
+        let cfg = PluginHostConfig {
+            data_dir: data_dir.clone(),
+            install_root: data_dir.join("plugins"),
+            run_dir: data_dir.join("run"),
+            state_dir: data_dir.join("plugins/state"),
+            tmp_dir: data_dir.join(".tmp"),
+            extra_plugin_dirs: vec![],
+            builtin_ids: HashSet::new(),
+        };
+        let mgr = PluginHostManager::new(cfg);
+
+        // 1. Before any binary exists on disk, ensure_client returns a clear error without poisoning backoff
+        let missing_err = mgr.ensure_client("lazydemo").await.unwrap_err();
+        assert!(
+            missing_err.to_string().contains("未找到插件二进制"),
+            "missing binary error should mention binary lookup: {missing_err}"
+        );
+        assert!(!mgr.is_external_running("lazydemo"));
+
+        // 2. Drop a valid plugin binary on disk AFTER PluginHostManager creation (no start_all/start_plugin)
+        let bin_path = drivers_dir.join("hexgate-driver-lazydemo");
+        write_mock_vfs_plugin_script(&bin_path, "lazydemo", "storage", "1.0.0");
+
+        let (client, boot_id) = mgr
+            .ensure_client("lazydemo")
+            .await
+            .expect("ensure_client should lazily discover and start newly dropped binary");
+        assert!(!boot_id.is_empty());
+        assert_eq!(client.health().await.unwrap().status, "ok");
+        assert!(mgr.is_external_running("lazydemo"));
+
+        // 3. Subsequent ensure_client reuses the live client with the same boot_id
+        let (_client2, boot_id2) = mgr.ensure_client("lazydemo").await.unwrap();
+        assert_eq!(boot_id2, boot_id);
+
+        // 4. A broken binary dropped on disk attempts lazy start and activates backoff on failure
+        let bad_bin = drivers_dir.join("hexgate-driver-lazybad");
+        std::fs::write(&bad_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(&bad_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bad_bin, perms).unwrap();
+
+        let fail1 = mgr.ensure_client("lazybad").await.unwrap_err();
+        assert!(
+            fail1.to_string().contains("提前退出") || fail1.to_string().contains("就绪检查失败"),
+            "broken binary lazy start should report exit/readiness failure: {fail1}"
+        );
+        let fail2 = mgr.ensure_client("lazybad").await.unwrap_err();
+        assert!(
+            fail2.to_string().contains("退避冷却中"),
+            "immediate retry after failed lazy start must respect backoff: {fail2}"
+        );
 
         mgr.stop_all().await;
     }

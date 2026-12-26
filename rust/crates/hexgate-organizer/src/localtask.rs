@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::confidence::{assess_match_confidence, CONFIDENCE_CORRECTION, CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED};
 use crate::douban::DoubanClient;
 use crate::engine::{ManualReorganizeRequest, ReorganizeResult};
+use crate::episode_plan::{mark_episode_plan_status, EpisodePlanIndex};
 use crate::media_context::{MediaHint, MEDIA_ERROR_IDENTITY, MEDIA_ERROR_SNAPSHOT_MISSING};
 use crate::metadata::MetadataScraper;
 use crate::naming::{
@@ -100,6 +101,9 @@ pub struct LocalOrganizerOptions {
     /// When empty, falls back safely to built-in `DEFAULT_SUBTITLE_EXTS` (and `DEFAULT_SIDECAR_EXTS`).
     #[serde(default)]
     pub custom_subtitle_exts: Vec<String>,
+    /// Optional 3-coordinate `download_episode_plans.plan_key` for per-file selection & remap.
+    #[serde(default)]
+    pub plan_key: Option<String>,
 }
 
 impl Default for LocalOrganizerOptions {
@@ -114,6 +118,7 @@ impl Default for LocalOrganizerOptions {
             only_source_ids: None,
             custom_video_exts: Vec::new(),
             custom_subtitle_exts: Vec::new(),
+            plan_key: None,
         }
     }
 }
@@ -393,6 +398,19 @@ impl LocalOrganizer {
         let has_explicit_local_scope =
             has_explicit_local_path_scope || has_explicit_local_id_scope;
 
+        let pipeline_job_id = hint.map(|h| h.pipeline_job_id).unwrap_or(0);
+        let ep_plan_index = self
+            .load_episode_plan_index(opts.plan_key.as_deref(), pipeline_job_id)
+            .await;
+        let has_episode_plan_scope = ep_plan_index.has_selected_entries();
+        let is_locked_hint = hint.is_some_and(|h| h.effective_context().is_locked());
+        let has_snapshot_id = hint.is_some_and(|h| h.snapshot_id > 0);
+        let require_episode_plan_match = is_locked_hint
+            && !has_snapshot_id
+            && !has_explicit_local_scope
+            && has_episode_plan_scope;
+        let allow_ep_bare_basename = !require_episode_plan_match;
+
         if let Some(h) = hint {
             if h.snapshot_id > 0 {
                 let snap = self
@@ -420,7 +438,10 @@ impl LocalOrganizer {
                     )));
                 }
                 active_snapshot_id = snap.id;
-            } else if h.effective_context().is_locked() && !has_explicit_local_scope {
+            } else if h.effective_context().is_locked()
+                && !has_explicit_local_scope
+                && !has_episode_plan_scope
+            {
                 return Err(HexError::InvalidInput(format!(
                     "{MEDIA_ERROR_IDENTITY}: {MEDIA_ERROR_SNAPSHOT_MISSING}: 锁定身份本地流水线缺少资源快照或明确目标范围，已阻止全目录扫描"
                 )));
@@ -473,6 +494,19 @@ impl LocalOrganizer {
             });
         }
 
+        if require_episode_plan_match {
+            discovered_videos.retain(|(path, _)| {
+                let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                ep_plan_index
+                    .match_file_with_options(
+                        &path.to_string_lossy(),
+                        file_name,
+                        allow_ep_bare_basename,
+                    )
+                    .is_some_and(|row| row.selected)
+            });
+        }
+
         if let Some(h) = hint {
             let paths: Vec<String> = discovered_videos
                 .iter()
@@ -481,9 +515,18 @@ impl LocalOrganizer {
             h.effective_context().validate_files(&paths)?;
         }
 
+        struct LocalStagedVideo {
+            video_path: PathBuf,
+            file_size: i64,
+            parsed: ParsedMedia,
+            episode_plan_id: i64,
+            forced_lib_season: Option<i32>,
+            forced_lib_episode: Option<i32>,
+        }
+
         // Partition discovered videos into movies and TV groups
-        let mut movie_files: Vec<(PathBuf, i64, ParsedMedia)> = Vec::new();
-        let mut tv_groups: HashMap<String, Vec<(PathBuf, i64, ParsedMedia)>> = HashMap::new();
+        let mut movie_files: Vec<LocalStagedVideo> = Vec::new();
+        let mut tv_groups: HashMap<String, Vec<LocalStagedVideo>> = HashMap::new();
 
         for (video_path, file_size) in discovered_videos {
             if let Some(ref mut idx) = skip_index
@@ -496,8 +539,45 @@ impl LocalOrganizer {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
+            let matched_plan = ep_plan_index
+                .match_file_with_options(
+                    &video_path.to_string_lossy(),
+                    file_name,
+                    allow_ep_bare_basename,
+                )
+                .cloned();
+            if let Some(ref ep_plan) = matched_plan
+                && !ep_plan.selected
+            {
+                report.skipped += 1;
+                if !task.dry_run {
+                    mark_episode_plan_status(
+                        &self.store,
+                        &ep_plan_index,
+                        ep_plan.id,
+                        "skipped",
+                        "",
+                        "三坐标计划已取消选中",
+                    )
+                    .await;
+                }
+                continue;
+            }
             if is_hard_sample_or_trailer(file_name) {
                 report.skipped += 1;
+                if !task.dry_run
+                    && let Some(ref ep_plan) = matched_plan
+                {
+                    mark_episode_plan_status(
+                        &self.store,
+                        &ep_plan_index,
+                        ep_plan.id,
+                        "skipped",
+                        "",
+                        "样片/预告已跳过",
+                    )
+                    .await;
+                }
                 continue;
             }
             let mut parsed = parse_local_video_with_context(&video_path);
@@ -505,6 +585,22 @@ impl LocalOrganizer {
                 parsed = h
                     .effective_context()
                     .apply_season_fallback(&video_path.to_string_lossy(), parsed);
+            }
+
+            let mut episode_plan_id = 0i64;
+            let mut forced_lib_season = None;
+            let mut forced_lib_episode = None;
+            if let Some(ref ep_plan) = matched_plan {
+                episode_plan_id = ep_plan.id;
+                if ep_plan.library_season > 0 {
+                    parsed.season = Some(ep_plan.library_season as i32);
+                    parsed.season_explicit = true;
+                    forced_lib_season = Some(ep_plan.library_season as i32);
+                }
+                if ep_plan.library_episode > 0 {
+                    parsed.episode = Some(ep_plan.library_episode as i32);
+                    forced_lib_episode = Some(ep_plan.library_episode as i32);
+                }
             }
 
             let is_tv = if let Some(h) = hint
@@ -524,19 +620,31 @@ impl LocalOrganizer {
                         .is_some_and(is_season_directory_name)
             };
 
+            let staged = LocalStagedVideo {
+                video_path,
+                file_size,
+                parsed,
+                episode_plan_id,
+                forced_lib_season,
+                forced_lib_episode,
+            };
             if is_tv {
-                let show_key = normalized_tmdb_title(&parsed.title);
-                tv_groups
-                    .entry(show_key)
-                    .or_default()
-                    .push((video_path, file_size, parsed));
+                let show_key = normalized_tmdb_title(&staged.parsed.title);
+                tv_groups.entry(show_key).or_default().push(staged);
             } else {
-                movie_files.push((video_path, file_size, parsed));
+                movie_files.push(staged);
             }
         }
 
         // Process Movies
-        for (video_path, file_size, parsed) in movie_files {
+        for staged in movie_files {
+            let LocalStagedVideo {
+                video_path,
+                file_size,
+                parsed,
+                episode_plan_id,
+                ..
+            } = staged;
             if is_local_cancelled(cancel_ref) {
                 report.cancelled = true;
                 break;
@@ -560,32 +668,43 @@ impl LocalOrganizer {
                 assess_match_confidence(tmdb_match.as_ref(), &parsed, "movie", file_size);
             if assessment.needs_review {
                 report.needs_review += 1;
-                let rec_id = self
-                    .record_local_result(
-                        task_index as i64,
-                        task,
-                        "movie",
-                        &file_name,
-                        &video_path,
-                        &video_path,
-                        file_size,
-                        &parsed,
-                        tmdb_match.as_ref(),
-                        "",
+                if !task.dry_run {
+                    let rec_id = self
+                        .record_local_result(
+                            task_index as i64,
+                            task,
+                            "movie",
+                            &file_name,
+                            &video_path,
+                            &video_path,
+                            file_size,
+                            &parsed,
+                            tmdb_match.as_ref(),
+                            "",
+                            "needs_review",
+                            &assessment.review_reason,
+                            pipeline_job_id,
+                        )
+                        .await;
+                    let _ = self
+                        .store
+                        .upsert_organizer_record_meta(
+                            rec_id,
+                            &assessment.confidence,
+                            &assessment.review_reason,
+                            assessment.ambiguous_count,
+                        )
+                        .await;
+                    mark_episode_plan_status(
+                        &self.store,
+                        &ep_plan_index,
+                        episode_plan_id,
                         "needs_review",
+                        "",
                         &assessment.review_reason,
-                        hint.map(|h| h.pipeline_job_id).unwrap_or(0),
                     )
                     .await;
-                let _ = self
-                    .store
-                    .upsert_organizer_record_meta(
-                        rec_id,
-                        &assessment.confidence,
-                        &assessment.review_reason,
-                        assessment.ambiguous_count,
-                    )
-                    .await;
+                }
                 report.items.push(LocalOrganizeItemResult {
                     source_path: video_path,
                     target_path: PathBuf::new(),
@@ -644,9 +763,18 @@ impl LocalOrganizer {
                             &new_name,
                             "skipped",
                             &msg,
-                            hint.map(|h| h.pipeline_job_id).unwrap_or(0),
+                            pipeline_job_id,
                         )
                         .await;
+                    mark_episode_plan_status(
+                        &self.store,
+                        &ep_plan_index,
+                        episode_plan_id,
+                        "skipped",
+                        &dest_path.to_string_lossy(),
+                        &msg,
+                    )
+                    .await;
                 }
                 report.items.push(LocalOrganizeItemResult {
                     source_path: video_path,
@@ -717,6 +845,15 @@ impl LocalOrganizer {
                             assessment.ambiguous_count,
                         )
                         .await;
+                    mark_episode_plan_status(
+                        &self.store,
+                        &ep_plan_index,
+                        episode_plan_id,
+                        "completed",
+                        &dest_path.to_string_lossy(),
+                        "",
+                    )
+                    .await;
 
                     if task.metadata.enabled
                         && let Some(ref m) = tmdb_match
@@ -754,9 +891,18 @@ impl LocalOrganizer {
                             &new_name,
                             "failed",
                             &msg,
-                            hint.map(|h| h.pipeline_job_id).unwrap_or(0),
+                            pipeline_job_id,
                         )
                         .await;
+                    mark_episode_plan_status(
+                        &self.store,
+                        &ep_plan_index,
+                        episode_plan_id,
+                        "failed",
+                        "",
+                        &msg,
+                    )
+                    .await;
                 }
             }
         }
@@ -771,14 +917,15 @@ impl LocalOrganizer {
                 report.skipped += group_items.len();
                 continue;
             }
-            group_items.sort_by(|a, b| a.0.cmp(&b.0));
-            let first_parsed = group_items[0].2.clone();
+            group_items.sort_by(|a, b| a.video_path.cmp(&b.video_path));
+            let first_parsed = group_items[0].parsed.clone();
             let mut tmdb_match = self
                 .resolve_match("tv", &first_parsed, hint)
                 .await
                 .unwrap_or(None);
 
-            let parsed_batch: Vec<ParsedMedia> = group_items.iter().map(|(_, _, p)| p.clone()).collect();
+            let parsed_batch: Vec<ParsedMedia> =
+                group_items.iter().map(|s| s.parsed.clone()).collect();
             if let Some(ref mut m) = tmdb_match {
                 self.tmdb.enrich_variety_seasons(m, &parsed_batch).await;
             }
@@ -786,7 +933,22 @@ impl LocalOrganizer {
                 normalize_episode_sequence_for_match(&parsed_batch, tmdb_match.as_ref());
 
             let mut any_tv_ok = false;
-            for ((video_path, file_size, _), ep) in group_items.into_iter().zip(aligned_batch) {
+            for (staged, mut ep) in group_items.into_iter().zip(aligned_batch) {
+                let LocalStagedVideo {
+                    video_path,
+                    file_size,
+                    episode_plan_id,
+                    forced_lib_season,
+                    forced_lib_episode,
+                    ..
+                } = staged;
+                if let Some(ls) = forced_lib_season {
+                    ep.season = Some(ls);
+                    ep.season_explicit = true;
+                }
+                if let Some(le) = forced_lib_episode {
+                    ep.episode = Some(le);
+                }
                 if is_local_cancelled(cancel_ref) {
                     report.cancelled = true;
                     if any_tv_ok {
@@ -804,9 +966,23 @@ impl LocalOrganizer {
                     && (should_skip_episode(&ep) || is_extra_or_sample_video(&file_name))
                 {
                     report.skipped += 1;
+                    if !task.dry_run {
+                        mark_episode_plan_status(
+                            &self.store,
+                            &ep_plan_index,
+                            episode_plan_id,
+                            "skipped",
+                            "",
+                            "非正片附加内容",
+                        )
+                        .await;
+                    }
                     continue;
                 }
-                if !archive_extra && !is_parsed_episode(&ep, &file_name) {
+                if !archive_extra
+                    && !is_parsed_episode(&ep, &file_name)
+                    && forced_lib_episode.is_none()
+                {
                     report.skipped += 1;
                     continue;
                 }
@@ -816,32 +992,51 @@ impl LocalOrganizer {
                     assess_match_confidence(tmdb_match.as_ref(), &ep, "tv", file_size);
                 if assessment.needs_review {
                     report.needs_review += 1;
-                    let rec_id = self
-                        .record_local_result(
-                            task_index as i64,
-                            task,
-                            "tv",
-                            &file_name,
-                            &video_path,
-                            &video_path,
-                            file_size,
-                            &ep,
-                            tmdb_match.as_ref(),
-                            "",
+                    if !task.dry_run {
+                        let rec_id = self
+                            .record_local_result(
+                                task_index as i64,
+                                task,
+                                "tv",
+                                &file_name,
+                                &video_path,
+                                &video_path,
+                                file_size,
+                                &ep,
+                                tmdb_match.as_ref(),
+                                "",
+                                "needs_review",
+                                &assessment.review_reason,
+                                pipeline_job_id,
+                            )
+                            .await;
+                        let _ = self
+                            .store
+                            .upsert_organizer_record_meta(
+                                rec_id,
+                                &assessment.confidence,
+                                &assessment.review_reason,
+                                assessment.ambiguous_count,
+                            )
+                            .await;
+                        mark_episode_plan_status(
+                            &self.store,
+                            &ep_plan_index,
+                            episode_plan_id,
                             "needs_review",
+                            "",
                             &assessment.review_reason,
-                            hint.map(|h| h.pipeline_job_id).unwrap_or(0),
                         )
                         .await;
-                    let _ = self
-                        .store
-                        .upsert_organizer_record_meta(
-                            rec_id,
-                            &assessment.confidence,
-                            &assessment.review_reason,
-                            assessment.ambiguous_count,
-                        )
-                        .await;
+                    }
+                    report.items.push(LocalOrganizeItemResult {
+                        source_path: video_path,
+                        target_path: PathBuf::new(),
+                        media_type: "tv".into(),
+                        status: "needs_review".into(),
+                        sidecars_followed: 0,
+                        message: assessment.review_reason,
+                    });
                     continue;
                 }
 
@@ -906,9 +1101,18 @@ impl LocalOrganizer {
                                 &new_name,
                                 "skipped",
                                 &msg,
-                                hint.map(|h| h.pipeline_job_id).unwrap_or(0),
+                                pipeline_job_id,
                             )
                             .await;
+                        mark_episode_plan_status(
+                            &self.store,
+                            &ep_plan_index,
+                            episode_plan_id,
+                            "skipped",
+                            &dest_path.to_string_lossy(),
+                            &msg,
+                        )
+                        .await;
                     }
                     report.items.push(LocalOrganizeItemResult {
                         source_path: video_path,
@@ -979,6 +1183,15 @@ impl LocalOrganizer {
                                 assessment.ambiguous_count,
                             )
                             .await;
+                        mark_episode_plan_status(
+                            &self.store,
+                            &ep_plan_index,
+                            episode_plan_id,
+                            "completed",
+                            &dest_path.to_string_lossy(),
+                            "",
+                        )
+                        .await;
 
                         if task.metadata.enabled
                             && let Some(ref m) = tmdb_match
@@ -1016,9 +1229,18 @@ impl LocalOrganizer {
                                 &new_name,
                                 "failed",
                                 &msg,
-                                hint.map(|h| h.pipeline_job_id).unwrap_or(0),
+                                pipeline_job_id,
                             )
                             .await;
+                        mark_episode_plan_status(
+                            &self.store,
+                            &ep_plan_index,
+                            episode_plan_id,
+                            "failed",
+                            "",
+                            &msg,
+                        )
+                        .await;
                     }
                 }
             }
@@ -1574,6 +1796,25 @@ impl LocalOrganizer {
             .await
             .unwrap_or(0)
     }
+
+    async fn load_episode_plan_index(
+        &self,
+        plan_key: Option<&str>,
+        pipeline_job_id: i64,
+    ) -> EpisodePlanIndex {
+        let trimmed_key = plan_key.map(str::trim).unwrap_or("");
+        if trimmed_key.is_empty() && pipeline_job_id <= 0 {
+            return EpisodePlanIndex::default();
+        }
+        let Ok(rows) = self
+            .store
+            .list_episode_plans_for_target(trimmed_key, pipeline_job_id)
+            .await
+        else {
+            return EpisodePlanIndex::default();
+        };
+        EpisodePlanIndex::from_rows(rows)
+    }
 }
 
 // =============================================================================
@@ -1593,10 +1834,49 @@ pub fn transfer_local_file(
         return Ok(());
     }
     if is_same_inode(src, dst) {
-        // In Move mode, when src and dst are distinct hardlinks to the same inode,
-        // remove the source link so the move completes cleanly and source dirs can empty.
+        let nlink = file_nlink(src);
+        let canon_src = std::fs::canonicalize(src).ok();
+        let canon_dst = std::fs::canonicalize(dst).ok();
+        let canon_differs = match (&canon_src, &canon_dst) {
+            (Some(cs), Some(cd)) => cs != cd,
+            _ => false,
+        };
         if mode == LocalTransferMode::Move {
-            return std::fs::remove_file(src).map_err(HexError::Io);
+            // ONLY remove `src` when it is genuinely a separate hardlink (`nlink > 1`)
+            // pointing to a different canonical directory entry than `dst`.
+            if nlink > 1 && canon_differs {
+                return std::fs::remove_file(src).map_err(HexError::Io);
+            }
+            // Same directory entry on a case-insensitive filesystem (e.g. macOS APFS
+            // `inception.mkv` -> `Inception.mkv`): perform a safe two-step sibling rename
+            // so the casing updates without EVER deleting the sole copy of the file.
+            let same_parent = match (
+                src.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+                dst.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+            ) {
+                (Some(sp), Some(dp)) => sp == dp,
+                _ => src.parent() == dst.parent(),
+            };
+            if same_parent
+                && let (Some(sn), Some(dn)) = (
+                    src.file_name().and_then(|s| s.to_str()),
+                    dst.file_name().and_then(|s| s.to_str()),
+                )
+                && sn != dn
+                && sn.to_lowercase() == dn.to_lowercase()
+            {
+                let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+                let seq = COPY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = parent.join(format!(
+                    ".hexgate-case-rename-{}-{seq}.tmp",
+                    std::process::id()
+                ));
+                std::fs::rename(src, &tmp_path).map_err(HexError::Io)?;
+                if let Err(e) = std::fs::rename(&tmp_path, dst) {
+                    let _ = std::fs::rename(&tmp_path, src);
+                    return Err(HexError::Io(e));
+                }
+            }
         }
         return Ok(());
     }
@@ -1973,6 +2253,17 @@ fn is_same_inode(a: &Path, b: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_same_inode(_a: &Path, _b: &Path) -> bool {
     false
+}
+
+#[cfg(unix)]
+fn file_nlink(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map(|m| m.nlink()).unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn file_nlink(_path: &Path) -> u64 {
+    0
 }
 
 fn is_same_local_file(a: &Path, b: &Path) -> bool {
@@ -2606,6 +2897,333 @@ mod tests {
         );
         assert_eq!(followed_cjk, 1);
         assert!(dst_dir.join("流浪地球 (2019).chs.srt").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn transfer_local_file_same_inode_nlink_one_case_rename_and_symlink_never_delete_file() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-same-inode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let dir = tmp_root.join("movies");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Case-only rename on a sole file (nlink == 1): MUST NEVER delete the file
+        let lower_path = dir.join("inception.mkv");
+        let upper_path = dir.join("Inception.mkv");
+        std::fs::write(&lower_path, b"sole-movie-payload").unwrap();
+
+        transfer_local_file(
+            &lower_path,
+            &upper_path,
+            LocalTransferMode::Move,
+            CrossDevicePolicy::CopyFallback,
+        )
+        .unwrap();
+
+        assert!(upper_path.exists(), "target file must exist after case rename");
+        assert_eq!(std::fs::read(&upper_path).unwrap(), b"sole-movie-payload");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert!(
+            names.contains(&"Inception.mkv".to_owned()),
+            "expected updated casing in directory listing, got {names:?}"
+        );
+
+        // 2. Symlinked parent pointing to the exact same inode (nlink == 1): MUST NOT delete
+        #[cfg(unix)]
+        {
+            let link_dir = tmp_root.join("movies_link");
+            std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+            let via_link = link_dir.join("Inception.mkv");
+            transfer_local_file(
+                &via_link,
+                &upper_path,
+                LocalTransferMode::Move,
+                CrossDevicePolicy::CopyFallback,
+            )
+            .unwrap();
+            assert!(upper_path.exists(), "symlinked same-inode move must preserve file");
+            assert_eq!(std::fs::read(&upper_path).unwrap(), b"sole-movie-payload");
+
+            // 3. Genuine distinct hardlink (nlink == 2, different canonical paths): Move removes src only
+            let hardlink_dir = tmp_root.join("hardlink_src");
+            std::fs::create_dir_all(&hardlink_dir).unwrap();
+            let hl_src = hardlink_dir.join("Inception.hardlink.mkv");
+            std::fs::hard_link(&upper_path, &hl_src).unwrap();
+            transfer_local_file(
+                &hl_src,
+                &upper_path,
+                LocalTransferMode::Move,
+                CrossDevicePolicy::CopyFallback,
+            )
+            .unwrap();
+            assert!(!hl_src.exists(), "distinct hardlink src should be removed on Move");
+            assert!(upper_path.exists(), "destination hardlink must remain intact");
+            assert_eq!(std::fs::read(&upper_path).unwrap(), b"sole-movie-payload");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn local_organize_honors_episode_plans_selection_remap_and_status_updates() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-epplan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let src_dir = tmp_root.join("inbox");
+        let show_src = src_dir.join("Severance");
+        let tv_dst = tmp_root.join("tv");
+        std::fs::create_dir_all(&show_src).unwrap();
+
+        let ep1 = show_src.join("Severance.S01E01.1080p.mkv");
+        let ep2 = show_src.join("Severance.S01E02.1080p.mkv");
+        std::fs::write(&ep1, b"ep1-deselected").unwrap();
+        std::fs::write(&ep2, b"ep2-remapped").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let plan_key = "local-plan-sev";
+
+        store
+            .upsert_episode_plan(&hexgate_db::DownloadEpisodePlanRow {
+                plan_key: plan_key.into(),
+                file_path: "Severance/Severance.S01E01.1080p.mkv".into(),
+                media_type: "tv".into(),
+                media_title: "Severance".into(),
+                source_season: 1,
+                source_episode: 1,
+                library_season: 1,
+                library_episode: 1,
+                selected: false,
+                organize_status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_episode_plan(&hexgate_db::DownloadEpisodePlanRow {
+                plan_key: plan_key.into(),
+                file_path: "Severance/Severance.S01E02.1080p.mkv".into(),
+                media_type: "tv".into(),
+                media_title: "Severance".into(),
+                source_season: 1,
+                source_episode: 2,
+                library_season: 2,
+                library_episode: 5,
+                selected: true,
+                organize_status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let org = LocalOrganizer::new(
+            store.clone(),
+            EventBus::new(16),
+            Arc::new(TmdbClient::new("", "zh-CN")),
+            Arc::new(DoubanClient::new()),
+        );
+        let task = OrganizerTaskConfig {
+            name: "local-ep-plan".into(),
+            task_type: "local".into(),
+            local_mode: "copy".into(),
+            source_path: src_dir.to_string_lossy().into_owned(),
+            tv_dest_path: tv_dst.to_string_lossy().into_owned(),
+            min_video_size_mb: 0,
+            ..Default::default()
+        };
+        let rep = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                None,
+                &LocalOrganizerOptions {
+                    plan_key: Some(plan_key.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rep.succeeded, 1);
+        assert_eq!(rep.skipped, 1);
+        let remapped_target = tv_dst.join("Severance/Season 2/Severance - S02E05.mkv");
+        assert!(remapped_target.exists(), "remapped S02E05 target must exist");
+        assert!(!tv_dst.join("Severance/Season 1/Severance - S01E01.mkv").exists());
+
+        let plans = store.list_episode_plans_for_target(plan_key, 0).await.unwrap();
+        assert_eq!(plans.len(), 2);
+        let p1 = plans.iter().find(|p| p.source_episode == 1).unwrap();
+        let p2 = plans.iter().find(|p| p.source_episode == 2).unwrap();
+        assert_eq!(p1.organize_status, "skipped");
+        assert_eq!(p2.organize_status, "completed");
+        assert_eq!(p2.target_path, remapped_target.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn local_organize_dry_run_needs_review_skips_db_records_and_populates_tv_items() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let body = if path.contains("/search/movie") {
+                        serde_json::json!({
+                            "results": [
+                                {
+                                    "id": 1001,
+                                    "title": "MysteryMovie",
+                                    "original_title": "MysteryMovie",
+                                    "release_date": "2024-01-01",
+                                    "popularity": 50.0,
+                                    "vote_average": 7.0
+                                },
+                                {
+                                    "id": 1002,
+                                    "title": "MysteryMovie",
+                                    "original_title": "MysteryMovie",
+                                    "release_date": "2024-06-01",
+                                    "popularity": 45.0,
+                                    "vote_average": 7.0
+                                }
+                            ]
+                        })
+                        .to_string()
+                    } else if path.contains("/movie/") {
+                        serde_json::json!({
+                            "id": 1001,
+                            "title": "MysteryMovie",
+                            "original_title": "MysteryMovie",
+                            "release_date": "2024-01-01",
+                            "runtime": 120
+                        })
+                        .to_string()
+                    } else if path.contains("/search/tv") {
+                        serde_json::json!({
+                            "results": [
+                                {
+                                    "id": 2001,
+                                    "name": "MysteryShow",
+                                    "original_name": "MysteryShow",
+                                    "first_air_date": "2024-01-01",
+                                    "popularity": 50.0,
+                                    "vote_average": 7.0
+                                },
+                                {
+                                    "id": 2002,
+                                    "name": "MysteryShow",
+                                    "original_name": "MysteryShow",
+                                    "first_air_date": "2024-07-01",
+                                    "popularity": 45.0,
+                                    "vote_average": 7.0
+                                }
+                            ]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "id": 2001,
+                            "name": "MysteryShow",
+                            "original_name": "MysteryShow",
+                            "first_air_date": "2024-01-01"
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-dryreview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let src_dir = tmp_root.join("inbox");
+        let movie_dst = tmp_root.join("movies");
+        let tv_dst = tmp_root.join("tv");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("MysteryMovie.2024.1080p.mkv"), b"small-movie").unwrap();
+        std::fs::write(src_dir.join("MysteryShow.2024.S01E01.1080p.mkv"), b"small-tv").unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let tmdb = Arc::new(
+            TmdbClient::new("test-key", "zh-CN")
+                .with_base_urls(vec![format!("http://{addr}/3")]),
+        );
+        let org = LocalOrganizer::new(
+            db.store().clone(),
+            EventBus::new(16),
+            tmdb,
+            Arc::new(DoubanClient::new()),
+        );
+        let task = OrganizerTaskConfig {
+            name: "local-dry-review".into(),
+            task_type: "local".into(),
+            local_mode: "copy".into(),
+            dry_run: true,
+            source_path: src_dir.to_string_lossy().into_owned(),
+            movie_dest_path: movie_dst.to_string_lossy().into_owned(),
+            tv_dest_path: tv_dst.to_string_lossy().into_owned(),
+            min_video_size_mb: 0,
+            ..Default::default()
+        };
+
+        let rep = org
+            .run_task(
+                0,
+                &task,
+                &CategoryPolicyConfig::default(),
+                &CategoryPolicyConfig::default(),
+                None,
+                &LocalOrganizerOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        srv.abort();
+        assert_eq!(rep.needs_review, 2, "both movie and TV should need review");
+        assert_eq!(rep.items.len(), 2, "report.items must include both movie and TV needs_review");
+        assert!(
+            rep.items
+                .iter()
+                .any(|it| it.media_type == "tv" && it.status == "needs_review"),
+            "TV needs_review item must be pushed into report.items"
+        );
+        let records = db.store().list_organizer_records(20).await.unwrap();
+        assert!(
+            records.is_empty(),
+            "dry_run = true must write 0 organizer_records rows, got {}",
+            records.len()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

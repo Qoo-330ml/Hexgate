@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use hexgate_core::{normalize_cloud_path, Result};
-use hexgate_db::DownloadEpisodePlanRow;
+use hexgate_db::{DownloadEpisodePlanRow, Store};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -659,15 +659,20 @@ pub fn enrich_episode_plan_meta(item: &DownloadEpisodePlanRow) -> EpisodePlanEnr
 /// Fast path/suffix/basename lookup index for wiring persisted 3-coordinate plans into organizer execution.
 #[derive(Debug, Clone, Default)]
 pub struct EpisodePlanIndex {
+    by_id: HashMap<i64, DownloadEpisodePlanRow>,
     by_path: HashMap<String, DownloadEpisodePlanRow>,
     by_base: HashMap<String, DownloadEpisodePlanRow>,
 }
 
 impl EpisodePlanIndex {
     pub fn from_rows(rows: Vec<DownloadEpisodePlanRow>) -> Self {
+        let mut by_id = HashMap::with_capacity(rows.len());
         let mut by_path = HashMap::with_capacity(rows.len());
         let mut by_base = HashMap::with_capacity(rows.len());
         for row in rows {
+            if row.id > 0 {
+                by_id.insert(row.id, row.clone());
+            }
             let norm = normalize_cloud_path(&row.file_path).to_lowercase();
             if !norm.is_empty() {
                 by_path.insert(norm, row.clone());
@@ -682,11 +687,22 @@ impl EpisodePlanIndex {
                 by_base.entry(base).or_insert(row);
             }
         }
-        Self { by_path, by_base }
+        Self {
+            by_id,
+            by_path,
+            by_base,
+        }
+    }
+
+    pub fn get_by_id(&self, id: i64) -> Option<&DownloadEpisodePlanRow> {
+        if id <= 0 {
+            return None;
+        }
+        self.by_id.get(&id)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_path.is_empty() && self.by_base.is_empty()
+        self.by_id.is_empty() && self.by_path.is_empty() && self.by_base.is_empty()
     }
 
     pub fn has_selected_entries(&self) -> bool {
@@ -743,6 +759,36 @@ impl EpisodePlanIndex {
         }
         None
     }
+}
+
+/// Persist the final execution status (`"completed"` / `"skipped"` / `"failed"` / `"needs_review"`)
+/// and optional `target_path` / `note` back onto a `download_episode_plans` row (aligned with Go
+/// `markEpisodePlanStatus`).
+pub async fn mark_episode_plan_status(
+    store: &Store,
+    index: &EpisodePlanIndex,
+    plan_id: i64,
+    status: &str,
+    target_path: &str,
+    note: &str,
+) {
+    if plan_id <= 0 {
+        return;
+    }
+    let Some(existing) = index.get_by_id(plan_id) else {
+        return;
+    };
+    let mut updated = existing.clone();
+    updated.organize_status = status.trim().to_owned();
+    let trimmed_target = target_path.trim();
+    if !trimmed_target.is_empty() {
+        updated.target_path = trimmed_target.to_owned();
+    }
+    let trimmed_note = note.trim();
+    if !trimmed_note.is_empty() || updated.organize_status == "completed" {
+        updated.note = trimmed_note.to_owned();
+    }
+    let _ = store.upsert_episode_plan(&updated).await;
 }
 
 #[cfg(test)]

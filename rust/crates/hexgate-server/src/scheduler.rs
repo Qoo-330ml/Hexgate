@@ -48,8 +48,8 @@ use hexgate_core::{
 };
 use hexgate_db::{
     binding_scope_for_strm_task, parse_compat_timestamp, MediaItemRow, MediaPipelineJobRow,
-    MediaSeasonRow, OrganizerRecordRow, PendingDeletionRow, ResourceCandidateRow,
-    ShareTransferSnapshotRow, SubscriptionRow, SubscriptionWantedItemRow,
+    MediaSeasonRow, OrganizerRecordRow, PendingDeletionRow, RemoteFileCacheRow,
+    ResourceCandidateRow, ShareTransferSnapshotRow, SubscriptionRow, SubscriptionWantedItemRow,
 };
 use hexgate_organizer::{
     normalized_media_type, plan_direct_targets, DirectTargetInput, LocalOrganizer,
@@ -64,9 +64,9 @@ use hexgate_p115::{
 };
 use hexgate_services::notification::build_coalesced_arrival_messages;
 use hexgate_services::{
-    cookiesync, ArrivalCoalescer, ArrivalItem, BackfillRunOutcome, BrowseQuery, EmbyHttpClient,
-    EmbyItemDetail, HexPoolGatewayClient, HexPoolScanReport, HexPoolStmCandidate,
-    HexPoolTunnelClient, HexPoolTunnelEventHook, HexPoolTunnelStatusHook,
+    cookiesync, normalize_storage_id, ArrivalCoalescer, ArrivalItem, BackfillRunOutcome,
+    BrowseQuery, EmbyHttpClient, EmbyItemDetail, HexPoolGatewayClient, HexPoolScanReport,
+    HexPoolStmCandidate, HexPoolTunnelClient, HexPoolTunnelEventHook, HexPoolTunnelStatusHook,
     MediaSegmentBackfillWorker, NotificationMessage, RichNotificationMessage, SegmentItemMeta,
 };
 use hexgate_sources::{
@@ -82,12 +82,12 @@ use hexgate_strm::{
 use hexgate_subscription::orchestrator::DEFAULT_STUCK_DELIVERY_MINS;
 use hexgate_subscription::{
     effective_delivery_order, extract_115_share_code, has_active_part_followup_window,
-    load_wanted_selection_state, parse_candidate, resolution_rank, schedule_next_search_at,
-    sync_schedule_obligations, CandidateIdentityInput, CandidateInput, LandingCheckResult,
-    MediaIdentityMeta, OfflinePoller, OfflineTaskState, OfflineTaskStatus, PartFollowupOptions,
-    PinnedShareWatcher, PipelineJobInspection, PostDeliveryOrchestrator, PtDeliveryBackend,
-    PtStageUploadOutcome, PtStageUploadRequest, PtTorrentFile, PtTorrentStatus, QualityPreference,
-    ShareCacheManager, ShareFileEntry, ShareListFetchStatus, ShareListFetcher,
+    load_wanted_selection_state, normalize_title, parse_candidate, resolution_rank,
+    schedule_next_search_at, sync_schedule_obligations, CandidateIdentityInput, CandidateInput,
+    LandingCheckResult, MediaIdentityMeta, OfflinePoller, OfflineTaskState, OfflineTaskStatus,
+    PartFollowupOptions, PinnedShareWatcher, PipelineJobInspection, PostDeliveryOrchestrator,
+    PtDeliveryBackend, PtStageUploadOutcome, PtStageUploadRequest, PtTorrentFile, PtTorrentStatus,
+    QualityPreference, ShareCacheManager, ShareFileEntry, ShareListFetchStatus, ShareListFetcher,
     ShareTransferBackend, ShareTransferOutcome, ShareTransferRequest, WashCleanupBackend,
     WashDeletionRequest,
 };
@@ -1297,12 +1297,69 @@ fn is_generic_115_driver_alias(raw: &str) -> bool {
     s.is_empty() || matches!(s.as_str(), "115" | "p115" | "dual115" | "115open" | "default")
 }
 
+fn strip_115_account_prefix(raw: &str) -> &str {
+    let mut s = normalize_storage_id(raw).trim();
+    loop {
+        if s.len() >= 4
+            && s.is_char_boundary(4)
+            && s[..4].eq_ignore_ascii_case("115:")
+        {
+            s = s[4..].trim();
+        } else {
+            let next = normalize_storage_id(s).trim();
+            if next.len() == s.len() {
+                return s;
+            }
+            s = next;
+        }
+    }
+}
+
+fn parse_direct_uid_ref(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("cookie:uid:")
+        .or_else(|| lower.strip_prefix("uid:"))
+        .map(str::trim)?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        Some(rest.to_owned())
+    } else {
+        None
+    }
+}
+
+fn resolve_plugin_storage_driver(
+    state: &AppState,
+    trimmed: &str,
+) -> Option<Arc<dyn StorageDriver>> {
+    let cfg = state.config.read();
+    for inst in &cfg.plugins.instances {
+        let ptype = inst.plugin_type.trim().to_ascii_lowercase();
+        if ptype == "115" || ptype == "p115" {
+            continue;
+        }
+        if inst.id.eq_ignore_ascii_case(trimmed) || inst.name.eq_ignore_ascii_case(trimmed) {
+            if !inst.id.trim().is_empty()
+                && let Some(d) = state.drivers.get(inst.id.trim())
+            {
+                return Some(d);
+            }
+            if !inst.name.trim().is_empty()
+                && let Some(d) = state.drivers.get(inst.name.trim())
+            {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_storage_driver(
     state: &AppState,
     preferred_name: &str,
     storage_type: &str,
 ) -> Option<Arc<dyn StorageDriver>> {
-    let pref = preferred_name.trim();
+    let pref = normalize_storage_id(preferred_name).trim();
     if !pref.is_empty() {
         if let Some(d) = state.drivers.get(pref) {
             return Some(d);
@@ -1310,20 +1367,28 @@ fn resolve_storage_driver(
         if let Some(d115) = state.resolve_115_driver_strict(pref) {
             return Some(d115 as Arc<dyn StorageDriver>);
         }
+        if let Some(d) = resolve_plugin_storage_driver(state, pref) {
+            return Some(d);
+        }
         if !is_generic_115_driver_alias(pref) {
-            let stype = storage_type.trim();
-            if !stype.is_empty()
-                && !is_generic_115_driver_alias(stype)
-                && let Some(d) = state.drivers.get(stype)
-            {
-                return Some(d);
+            let stype = normalize_storage_id(storage_type).trim();
+            if !stype.is_empty() && !is_generic_115_driver_alias(stype) {
+                if let Some(d) = state.drivers.get(stype) {
+                    return Some(d);
+                }
+                if let Some(d) = resolve_plugin_storage_driver(state, stype) {
+                    return Some(d);
+                }
             }
             return None;
         }
     }
-    let stype = storage_type.trim();
+    let stype = normalize_storage_id(storage_type).trim();
     if !stype.is_empty() {
         if let Some(d) = state.drivers.get(stype) {
+            return Some(d);
+        }
+        if let Some(d) = resolve_plugin_storage_driver(state, stype) {
             return Some(d);
         }
         if !is_generic_115_driver_alias(stype) {
@@ -1605,13 +1670,44 @@ fn resolve_strm_account_key(
     driver: &dyn StorageDriver,
 ) -> String {
     if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+        let target_name = strip_115_account_prefix(&task.storage_name);
+        if !is_generic_115_driver_alias(target_name) {
+            if let Some(uid) = state.pool115.resolve_uid_by_account_ref(target_name) {
+                return format!("uid:{uid}");
+            }
+            if let Some(uid) = parse_direct_uid_ref(target_name) {
+                return format!("uid:{uid}");
+            }
+        }
         let cookies_cfg = state.config.read().cookies.clone();
-        let target_name = task.storage_name.trim();
-        let matched = if !target_name.is_empty() && !target_name.eq_ignore_ascii_case("115") {
+        let matched = if !is_generic_115_driver_alias(target_name) {
             cookies_cfg
                 .main_cookies
                 .iter()
-                .find(|a| a.enabled && a.name.trim().eq_ignore_ascii_case(target_name))
+                .enumerate()
+                .map(|(idx, a)| (format!("主账号 #{}", idx + 1), a))
+                .chain(
+                    cookies_cfg
+                        .guest_cookies
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, a)| (format!("客号 #{}", idx + 1), a)),
+                )
+                .find(|(synth_name, a)| {
+                    if !a.enabled {
+                        return false;
+                    }
+                    let qk = a.quota_key();
+                    let eff_name = if a.name.trim().is_empty() {
+                        synth_name.as_str()
+                    } else {
+                        a.name.trim()
+                    };
+                    eff_name.eq_ignore_ascii_case(target_name)
+                        || qk.eq_ignore_ascii_case(target_name)
+                        || format!("cookie:{qk}").eq_ignore_ascii_case(target_name)
+                })
+                .map(|(_, a)| a)
         } else {
             cookies_cfg
                 .main_cookies
@@ -1623,6 +1719,12 @@ fn resolve_strm_account_key(
             if !qk.trim().is_empty() {
                 return qk;
             }
+        }
+        if let Some(uid) = state
+            .pool115
+            .resolve_uid_by_account_ref(driver.account_name())
+        {
+            return format!("uid:{uid}");
         }
     }
     resolve_account_key("", driver)
@@ -2166,13 +2268,19 @@ fn spawn_scheduled_upload_task(
             state.emit_system_log("warn", "upload", msg, None);
             return;
         };
+        let binding_gen = state
+            .store
+            .get_binding_generation_high_water()
+            .await
+            .unwrap_or(0);
         let opts = UploadRunOptions {
             task_index: Some(idx),
+            task_handle: Some(handle.clone()),
             ..UploadRunOptions::default()
         };
         match state
             .upload
-            .run_task_with_options(driver, &task, 0, opts)
+            .run_task_with_options(driver, &task, binding_gen, opts)
             .await
         {
             Ok(sum) => {
@@ -2184,7 +2292,11 @@ fn spawn_scheduled_upload_task(
                     sum.skipped_existing,
                     sum.failed
                 );
-                handle.complete(&summary);
+                if sum.cancelled || handle.is_cancelled() {
+                    handle.mark_cancelled(&summary);
+                } else {
+                    handle.complete(&summary);
+                }
                 state.emit_system_log("info", "upload", summary, Some(json!(sum)));
                 state.emit_topic_event(
                     "downloads",
@@ -2195,9 +2307,15 @@ fn spawn_scheduled_upload_task(
                 );
             }
             Err(e) => {
-                let msg = format!("上传任务「{}」失败: {e}", display_name);
-                handle.fail(&msg);
-                state.emit_system_log("error", "upload", msg, None);
+                if handle.is_cancelled() {
+                    let msg = format!("上传任务「{}」已取消", display_name);
+                    handle.mark_cancelled(&msg);
+                    state.emit_system_log("warn", "upload", msg, None);
+                } else {
+                    let msg = format!("上传任务「{}」失败: {e}", display_name);
+                    handle.fail(&msg);
+                    state.emit_system_log("error", "upload", msg, None);
+                }
             }
         }
     });
@@ -2209,38 +2327,77 @@ pub(crate) async fn run_daily_115_sign_in(state: &AppState) {
     let _ = run_115_sign_in_inner(state, false).await;
 }
 
-async fn run_115_sign_in_inner(state: &AppState, force: bool) -> (usize, usize, usize) {
+fn collect_115_sign_in_targets(state: &AppState) -> Vec<(String, String, Arc<Driver115>)> {
     let cookies_cfg = state.config.read().cookies.clone();
-    if !force && !cookies_cfg.sign_in_enabled {
-        return (0, 0, 0);
-    }
-
     let mut seen_uid = HashSet::new();
     let mut targets: Vec<(String, String, Arc<Driver115>)> = Vec::new();
 
-    for acct in cookies_cfg
+    let main_iter = cookies_cfg
         .main_cookies
         .iter()
-        .chain(cookies_cfg.guest_cookies.iter())
-        .filter(|a| a.enabled && !a.cookie.trim().is_empty())
-    {
+        .enumerate()
+        .map(|(idx, acct)| (false, idx, acct));
+    let guest_iter = cookies_cfg
+        .guest_cookies
+        .iter()
+        .enumerate()
+        .map(|(idx, acct)| (true, idx, acct));
+
+    for (is_guest, idx, acct) in main_iter.chain(guest_iter) {
+        if !acct.enabled || acct.cookie.trim().is_empty() {
+            continue;
+        }
         let qk = acct.quota_key();
         if !seen_uid.insert(qk.clone()) {
             continue;
         }
-        let drv = (!acct.name.trim().is_empty())
-            .then(|| state.pool115.driver_by_name(acct.name.trim()))
-            .flatten()
-            .or_else(|| state.pool115.primary_driver());
+        let synth_name = if is_guest {
+            format!("客号 #{}", idx + 1)
+        } else {
+            format!("主账号 #{}", idx + 1)
+        };
+        let lookup_name = if acct.name.trim().is_empty() {
+            synth_name.clone()
+        } else {
+            acct.name.trim().to_owned()
+        };
+        let drv = state
+            .pool115
+            .driver_by_name(&lookup_name)
+            .or_else(|| {
+                (!qk.trim().is_empty())
+                    .then(|| state.pool115.driver_by_name(&qk))
+                    .flatten()
+            })
+            .or_else(|| {
+                (!is_guest && idx == 0)
+                    .then(|| state.pool115.primary_driver())
+                    .flatten()
+                    .filter(|d| qk.trim().is_empty() || d.quota_key().eq_ignore_ascii_case(&qk))
+            });
         if let Some(driver) = drv {
             let label = if acct.name.trim().is_empty() {
-                qk.clone()
+                if !driver.account_name().trim().is_empty() {
+                    driver.account_name().to_owned()
+                } else {
+                    synth_name
+                }
             } else {
                 acct.name.trim().to_owned()
             };
             targets.push((label, qk, driver));
         }
     }
+    targets
+}
+
+async fn run_115_sign_in_inner(state: &AppState, force: bool) -> (usize, usize, usize) {
+    let sign_in_enabled = state.config.read().cookies.sign_in_enabled;
+    if !force && !sign_in_enabled {
+        return (0, 0, 0);
+    }
+
+    let targets = collect_115_sign_in_targets(state);
 
     let attempted = targets.len();
     let mut succeeded = 0usize;
@@ -4112,6 +4269,47 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
     json!(summary)
 }
 
+fn is_cloud_path_under_root(path: &str, root: &str) -> bool {
+    let p = normalize_cloud_path(path);
+    let r = normalize_cloud_path(root);
+    if p.is_empty() || r.is_empty() {
+        return false;
+    }
+    if r == "/" {
+        return true;
+    }
+    p.eq_ignore_ascii_case(&r)
+        || (p.len() > r.len()
+            && p.is_char_boundary(r.len())
+            && p[..r.len()].eq_ignore_ascii_case(&r)
+            && p.as_bytes()[r.len()] == b'/')
+}
+
+fn is_path_excluded_by_strm_tasks(
+    excluded_tasks: &[&StrmTaskConfig],
+    driver_name: &str,
+    remote_path: &str,
+) -> bool {
+    let drv_clean = normalize_storage_id(driver_name).trim();
+    for task in excluded_tasks {
+        let task_root = task.path.trim();
+        if task_root.is_empty() || !is_cloud_path_under_root(remote_path, task_root) {
+            continue;
+        }
+        let task_drv = normalize_storage_id(&task.storage_name).trim();
+        if !drv_clean.is_empty()
+            && !task_drv.is_empty()
+            && !is_generic_115_driver_alias(drv_clean)
+            && !is_generic_115_driver_alias(task_drv)
+            && !drv_clean.eq_ignore_ascii_case(task_drv)
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// Post-STRM HexPool incremental ingest hook (Audit 7.3 & 10.8):
 /// whenever scheduled full, incremental life-event, or targeted STRM produces non-empty
 /// `added_entries` or `removed_paths`, convert into `HexPoolStmCandidate`s and call
@@ -4120,18 +4318,41 @@ pub(crate) async fn sync_hexpool_from_strm_reports(
     state: &AppState,
     reports: &[StrmRunReport],
 ) -> Option<HexPoolScanReport> {
-    let hp_cfg = state.config.read().hexpool.clone();
+    let (hp_cfg, strm_tasks) = {
+        let cfg = state.config.read();
+        (cfg.hexpool.clone(), cfg.strm.tasks.clone())
+    };
     if !hp_cfg.enabled || !hp_cfg.auto_sync {
         return None;
     }
+
+    let excluded_tasks: Vec<&StrmTaskConfig> =
+        strm_tasks.iter().filter(|t| t.hexpool_exclude).collect();
+    let excluded_task_names: HashSet<String> = excluded_tasks
+        .iter()
+        .map(|t| t.name.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let mut candidates: Vec<HexPoolStmCandidate> = Vec::new();
     let mut removed_paths: Vec<String> = Vec::new();
     let mut seen_removed: HashSet<String> = HashSet::new();
 
     for rep in reports {
+        if !rep.task_name.trim().is_empty()
+            && excluded_task_names.contains(&rep.task_name.trim().to_ascii_lowercase())
+        {
+            continue;
+        }
         for entry in &rep.added_entries {
             if entry.remote_path.trim().is_empty() {
+                continue;
+            }
+            if is_path_excluded_by_strm_tasks(
+                &excluded_tasks,
+                &entry.driver_name,
+                &entry.remote_path,
+            ) {
                 continue;
             }
             candidates.push(HexPoolStmCandidate {
@@ -4148,7 +4369,13 @@ pub(crate) async fn sync_hexpool_from_strm_reports(
         }
         for p in &rep.removed_paths {
             let norm = normalize_cloud_path(p);
-            if !norm.is_empty() && norm != "/" && seen_removed.insert(norm.clone()) {
+            if norm.is_empty()
+                || norm == "/"
+                || is_path_excluded_by_strm_tasks(&excluded_tasks, "", &norm)
+            {
+                continue;
+            }
+            if seen_removed.insert(norm.clone()) {
                 removed_paths.push(norm);
             }
         }
@@ -4219,9 +4446,15 @@ async fn run_hexpool_sync_once_inner(state: &AppState) -> Result<Value> {
     state.services.hexpool.update_config(hp_cfg.clone()).await;
 
     // Group target scan roots per 115 driver name (aligned with Go: locked to configured 115 STRM paths,
-    // including paused STRM tasks whose paths remain valid shared 115 roots — P1-38).
+    // including paused STRM tasks whose paths remain valid shared 115 roots — P1-38,
+    // while strictly skipping tasks marked `hexpool_exclude: true`).
     let mut roots_by_driver: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for task in cfg.strm.tasks.iter().filter(|t| !t.path.trim().is_empty()) {
+    for task in cfg
+        .strm
+        .tasks
+        .iter()
+        .filter(|t| !t.path.trim().is_empty() && !t.hexpool_exclude)
+    {
         let stype = task.storage_type.trim();
         let sname = task.storage_name.trim();
         let is_115 = stype.is_empty()
@@ -4966,10 +5199,43 @@ async fn execute_single_media_pipeline_job(
         if let Some(ref snap) = snapshot {
             let direct_recs: Vec<PtDirectUploadedRecord> =
                 serde_json::from_str(&snap.files_json).unwrap_or_default();
+            let cache_driver_name = task_opt
+                .map(|t| normalize_storage_id(&t.driver_name).trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "115".to_owned());
+            let cache_now_ts = Utc::now().timestamp();
+            let mut remote_cache_rows: Vec<RemoteFileCacheRow> = Vec::new();
             for rec in direct_recs {
                 let target_norm = normalize_cloud_path(&rec.remote_target_path);
                 if target_norm.is_empty() || target_norm == "/" {
                     continue;
+                }
+                if !rec.remote_file_id.trim().is_empty() {
+                    let parent_path = normalize_cloud_path(
+                        if !rec.remote_dir.trim().is_empty() {
+                            &rec.remote_dir
+                        } else {
+                            Path::new(&target_norm)
+                                .parent()
+                                .and_then(|p| p.to_str())
+                                .unwrap_or("/")
+                        },
+                    );
+                    remote_cache_rows.push(RemoteFileCacheRow {
+                        id: 0,
+                        driver_name: cache_driver_name.clone(),
+                        parent_path,
+                        path: target_norm.clone(),
+                        file_id: rec.remote_file_id.trim().to_owned(),
+                        parent_id: String::new(),
+                        name: rec.remote_file_name.clone(),
+                        is_dir: false,
+                        size: rec.file_size,
+                        modified_at: cache_now_ts,
+                        pick_code: rec.pick_code.clone(),
+                        sha1: rec.sha1.clone(),
+                        updated_at: String::new(),
+                    });
                 }
                 if !existing_paths.contains(&target_norm) {
                     let orig_name = Path::new(&rec.source_path)
@@ -5035,6 +5301,16 @@ async fn execute_single_media_pipeline_job(
                     episode: ep_label,
                     ..Default::default()
                 });
+            }
+            if !remote_cache_rows.is_empty()
+                && let Err(e) = state.store.upsert_remote_files_batch(&remote_cache_rows).await
+            {
+                warn!(
+                    job_id = job.id,
+                    count = remote_cache_rows.len(),
+                    error = %e,
+                    "failed to upsert Scheme B remote_file_cache entries"
+                );
             }
             let _ = state
                 .store
@@ -5551,20 +5827,36 @@ fn collect_multi_account_sync_targets(state: &AppState) -> Vec<AccountSyncTarget
     let mut targets = Vec::new();
     let mut seen_keys = HashSet::new();
 
-    for (idx, acct) in cookies_cfg
-        .main_cookies
-        .iter()
-        .filter(|a| a.enabled && !a.cookie.trim().is_empty())
-        .enumerate()
-    {
+    for (idx, acct) in cookies_cfg.main_cookies.iter().enumerate() {
+        if !acct.enabled || acct.cookie.trim().is_empty() {
+            continue;
+        }
         let account_key = acct.quota_key();
         if !seen_keys.insert(account_key.clone()) {
             continue;
         }
-        let drv = (!acct.name.trim().is_empty())
-            .then(|| state.pool115.driver_by_name(acct.name.trim()))
-            .flatten()
-            .or_else(|| (idx == 0).then(|| state.pool115.primary_driver()).flatten());
+        let lookup_name = if acct.name.trim().is_empty() {
+            format!("主账号 #{}", idx + 1)
+        } else {
+            acct.name.trim().to_owned()
+        };
+        let drv = state
+            .pool115
+            .driver_by_name(&lookup_name)
+            .or_else(|| {
+                (!account_key.trim().is_empty())
+                    .then(|| state.pool115.driver_by_name(&account_key))
+                    .flatten()
+            })
+            .or_else(|| {
+                (idx == 0)
+                    .then(|| state.pool115.primary_driver())
+                    .flatten()
+                    .filter(|d| {
+                        account_key.trim().is_empty()
+                            || d.quota_key().eq_ignore_ascii_case(&account_key)
+                    })
+            });
         if let Some(driver) = drv {
             let account_name = if acct.name.trim().is_empty() {
                 driver.account_name().to_owned()
@@ -6884,18 +7176,32 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                                     .collect();
                                 let mut remote_meta_by_name: HashMap<String, (String, String, String)> =
                                     HashMap::new();
-                                if let Ok(dir_vfs) = driver.get_dir_by_path(&remote_dir).await
-                                    && let Ok(entries) = driver.list_dir(&dir_vfs.id).await
-                                {
-                                    for e in entries {
-                                        if !e.is_dir {
-                                            remote_meta_by_name.insert(
-                                                e.name.trim().to_ascii_lowercase(),
-                                                (e.id, e.pick_code, e.sha1),
-                                            );
+                                let mut parent_dir_id = String::new();
+                                if let Ok(dir_vfs) = driver.get_dir_by_path(&remote_dir).await {
+                                    parent_dir_id = dir_vfs.id.clone();
+                                    if let Ok(entries) = driver.list_dir(&dir_vfs.id).await {
+                                        for e in entries {
+                                            if !e.is_dir {
+                                                remote_meta_by_name.insert(
+                                                    e.name.trim().to_ascii_lowercase(),
+                                                    (e.id, e.pick_code, e.sha1),
+                                                );
+                                            }
                                         }
                                     }
                                 }
+                                let cache_driver_name = {
+                                    let s = normalize_storage_id(&req.storage_id).trim();
+                                    if !s.is_empty() {
+                                        s.to_owned()
+                                    } else if !driver.account_name().trim().is_empty() {
+                                        driver.account_name().to_owned()
+                                    } else {
+                                        "115".to_owned()
+                                    }
+                                };
+                                let cache_ts = Utc::now().timestamp();
+                                let mut cache_rows: Vec<RemoteFileCacheRow> = Vec::new();
                                 for rec in &mut group.records {
                                     let name_key = rec.remote_file_name.trim().to_ascii_lowercase();
                                     if let Some((fid, pc, sha)) = remote_meta_by_name.get(&name_key) {
@@ -6915,6 +7221,34 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                                     {
                                         rec.sha1 = sha.clone();
                                     }
+                                    if !rec.remote_file_id.trim().is_empty() {
+                                        cache_rows.push(RemoteFileCacheRow {
+                                            id: 0,
+                                            driver_name: cache_driver_name.clone(),
+                                            parent_path: remote_dir.clone(),
+                                            path: normalize_cloud_path(&rec.remote_target_path),
+                                            file_id: rec.remote_file_id.trim().to_owned(),
+                                            parent_id: parent_dir_id.clone(),
+                                            name: rec.remote_file_name.clone(),
+                                            is_dir: false,
+                                            size: rec.file_size,
+                                            modified_at: cache_ts,
+                                            pick_code: rec.pick_code.clone(),
+                                            sha1: rec.sha1.clone(),
+                                            updated_at: String::new(),
+                                        });
+                                    }
+                                }
+                                if !cache_rows.is_empty()
+                                    && let Err(e) =
+                                        state.store.upsert_remote_files_batch(&cache_rows).await
+                                {
+                                    warn!(
+                                        attempt_id = req.attempt_id,
+                                        count = cache_rows.len(),
+                                        error = %e,
+                                        "failed to upsert PT Scheme B remote_file_cache entries"
+                                    );
                                 }
                                 if first_remote_dir.is_empty() {
                                     first_remote_dir = remote_dir;
@@ -7664,10 +7998,24 @@ pub(crate) async fn search_hexpool_candidates_for_media(
             fingerprint: fp.clone(),
             source_instance_id: "hexpool".into(),
             source_kind: "hexpool_rapid".into(),
+            provider: "115".into(),
+            category: item.media_type.clone(),
             external_id: sha1.clone(),
             title: title.clone(),
+            subtitle: String::new(),
+            tmdb_id: if item.tmdb_id > 0 {
+                item.tmdb_id
+            } else {
+                media.tmdb_id
+            },
+            imdb_id: String::new(),
+            douban_id: String::new(),
             download_url: fp.clone(),
             receive_code: String::new(),
+            ed2k: String::new(),
+            info_hash: String::new(),
+            files_hint: Vec::new(),
+            published_at: now_iso.clone(),
             size_bytes: item.file_size,
             seeders: None,
             hit_and_run: None,
@@ -7882,7 +8230,7 @@ fn source_item_to_candidate_row(
 fn candidate_input_to_persisted_row(
     source_id: &str,
     source_kind_fallback: &str,
-    media: &MediaItemRow,
+    _media: &MediaItemRow,
     cand: &CandidateInput,
     now: DateTime<Utc>,
 ) -> ResourceCandidateRow {
@@ -7892,9 +8240,19 @@ fn candidate_input_to_persisted_row(
     } else {
         source_kind_fallback.trim().to_ascii_lowercase()
     };
-    let provider = infer_provider_from_download_url(&dl_url, source_kind_fallback);
-    let info_hash = extract_magnet_btih(&dl_url);
-    let ed2k = if dl_url.to_ascii_lowercase().starts_with("ed2k://") {
+    let provider = if !cand.provider.trim().is_empty() {
+        cand.provider.trim().to_owned()
+    } else {
+        infer_provider_from_download_url(&dl_url, source_kind_fallback)
+    };
+    let info_hash = if !cand.info_hash.trim().is_empty() {
+        cand.info_hash.trim().to_ascii_lowercase()
+    } else {
+        extract_magnet_btih(&dl_url)
+    };
+    let ed2k = if !cand.ed2k.trim().is_empty() {
+        cand.ed2k.trim().to_owned()
+    } else if dl_url.to_ascii_lowercase().starts_with("ed2k://") {
         dl_url.clone()
     } else {
         String::new()
@@ -7906,18 +8264,23 @@ fn candidate_input_to_persisted_row(
         hasher.update(format!("{source_id}:{}:{dl_url}", cand.title.trim()).as_bytes());
         hex::encode(hasher.finalize())
     };
-    // P1-21: NEVER stamp unverified live search results with the current subscription's
-    // `tmdb_id`, `imdb_id`, or `douban_id` before L1 identity matching!
+    // P1-21 + D3-P0-3: NEVER stamp unverified live search results with the current subscription's
+    // `tmdb_id`/`imdb_id`/`douban_id`/`category`, while strictly preserving upstream candidate metadata!
     let parsed = parse_candidate(&CandidateIdentityInput {
+        fingerprint: fp.clone(),
         source_kind: kind.clone(),
         provider: provider.clone(),
+        category: cand.category.trim().to_owned(),
         title: cand.title.clone(),
-        tmdb_id: 0,
-        imdb_id: String::new(),
+        subtitle: cand.subtitle.trim().to_owned(),
+        tmdb_id: cand.tmdb_id,
+        imdb_id: cand.imdb_id.trim().to_owned(),
+        douban_id: cand.douban_id.trim().to_owned(),
         size_bytes: cand.size_bytes,
         seeders: cand.seeders,
         download_factor: cand.download_factor,
         hit_and_run: cand.hit_and_run,
+        files_hint: cand.files_hint.clone(),
         ..Default::default()
     });
     let now_iso = now.to_rfc3339();
@@ -7933,10 +8296,10 @@ fn candidate_input_to_persisted_row(
         source_instance_id: eff_source_id,
         source_kind: kind,
         provider,
-        category: media.kind.clone(),
+        category: cand.category.trim().to_owned(),
         external_id: cand.external_id.trim().to_owned(),
         title: cand.title.trim().to_owned(),
-        subtitle: String::new(),
+        subtitle: cand.subtitle.trim().to_owned(),
         compact_search_text: String::new(),
         detail_url: String::new(),
         download_url: dl_url,
@@ -7944,9 +8307,9 @@ fn candidate_input_to_persisted_row(
         sha1: String::new(),
         ed2k,
         info_hash,
-        imdb_id: String::new(),
-        douban_id: String::new(),
-        tmdb_id: 0,
+        imdb_id: cand.imdb_id.trim().to_owned(),
+        douban_id: cand.douban_id.trim().to_owned(),
+        tmdb_id: cand.tmdb_id,
         size_bytes: cand.size_bytes,
         seeders: cand.seeders.map(i64::from),
         leechers: None,
@@ -7954,7 +8317,8 @@ fn candidate_input_to_persisted_row(
         hit_and_run: cand.hit_and_run,
         requires_unlock: false,
         unlock_cost: 0,
-        published_at: None,
+        published_at: (!cand.published_at.trim().is_empty())
+            .then(|| cand.published_at.trim().to_owned()),
         observed_at: now_iso.clone(),
         parsed_json: serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".into()),
         parse_version: 1,
@@ -9497,6 +9861,7 @@ fn feed_item_matches_media(
     media_imdb_id: &str,
     media_title: &str,
     media_original_title: &str,
+    aliases: &[String],
 ) -> bool {
     if media_tmdb_id > 0 && item.tmdb_id > 0 {
         return item.tmdb_id == media_tmdb_id;
@@ -9505,10 +9870,23 @@ fn feed_item_matches_media(
     if !norm_imdb.is_empty() && !item.imdb_id.trim().is_empty() {
         return item.imdb_id.trim().eq_ignore_ascii_case(&norm_imdb);
     }
-    let hay = format!("{} {}", item.title, item.subtitle).to_ascii_lowercase();
-    for needle in [media_title, media_original_title] {
-        let t = needle.trim().to_ascii_lowercase();
-        if t.chars().count() >= 2 && hay.contains(&t) {
+    let raw_hay = format!("{} {}", item.title, item.subtitle);
+    let norm_hay = normalize_title(&raw_hay);
+    let raw_hay_lower = raw_hay.to_ascii_lowercase();
+    for needle in [media_title, media_original_title]
+        .into_iter()
+        .chain(aliases.iter().map(String::as_str))
+    {
+        let t_raw = needle.trim();
+        if t_raw.chars().count() < 2 {
+            continue;
+        }
+        let t_norm = normalize_title(t_raw);
+        if t_norm.chars().count() >= 2 && norm_hay.contains(&t_norm) {
+            return true;
+        }
+        let t_lower = t_raw.to_ascii_lowercase();
+        if raw_hay_lower.contains(&t_lower) {
             return true;
         }
     }
@@ -9531,6 +9909,9 @@ async fn subscription_needs_passive_feed(
         .format("%Y-%m-%d")
         .to_string();
     for w in &wanted {
+        if !w.in_scope || w.status.trim().eq_ignore_ascii_case("skipped") {
+            continue;
+        }
         match w.status.as_str() {
             "grabbed" | "downloading" | "uploading" | "organizing" | "waiting"
             | "awaiting_subtitles" | "failed" => return true,
@@ -9582,6 +9963,11 @@ async fn match_and_dispatch_feed_items_to_subscriptions(
         let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await else {
             continue;
         };
+        let identity_meta = state
+            .subscription
+            .load_media_identity_meta(media.id)
+            .await
+            .unwrap_or_default();
         let bound_ids = parse_subscription_source_ids_ordered(&sub.source_ids_json);
         let matched: Vec<CandidateInput> = tagged_items
             .iter()
@@ -9593,6 +9979,7 @@ async fn match_and_dispatch_feed_items_to_subscriptions(
                         &media.imdb_id,
                         &media.title,
                         &media.original_title,
+                        &identity_meta.aliases,
                     )
             })
             .map(|(src_id, src_kind, it)| {
@@ -15068,6 +15455,7 @@ mod tests {
             seeders: Some(10),
             hit_and_run: Some(false),
             download_factor: Some(0.0),
+            ..Default::default()
         };
         let persisted = candidate_input_to_persisted_row("pt-mteam", "pt", &media, &cand, Utc::now());
         assert_eq!(persisted.tmdb_id, 0);
@@ -15398,5 +15786,532 @@ mod tests {
         let t_disc = state.hexpool_telemetry_snapshot();
         assert!(!t_disc.ws_connected);
         assert_eq!(t_disc.ws_last_error, "idle read timeout");
+    }
+
+    #[tokio::test]
+    async fn wave18_d2_p1_4_resolve_storage_driver_and_strm_account_key_canonicalization() {
+        use hexgate_core::config::CookieAccount;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let plugin_drv = Arc::new(InMemoryCloudDriver::new(vec![]).with_account_name("openlist-1"));
+        state.drivers.register("openlist-1", plugin_drv);
+        {
+            let mut cfg = state.config.write();
+            cfg.plugins.instances.push(PluginInstanceConfig {
+                id: "openlist-1".into(),
+                plugin_type: "openlist".into(),
+                name: "My OpenList".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            cfg.cookies.main_cookies = vec![CookieAccount {
+                name: "主账号A 115 Web".into(),
+                enabled: true,
+                cookie: "UID=10001_A1_1; CID=c1; SEID=s1".into(),
+                ..Default::default()
+            }];
+            cfg.cookies.guest_cookies = vec![CookieAccount {
+                name: "客号B 115 Android".into(),
+                enabled: true,
+                cookie: "UID=20002_A1_1; CID=c2; SEID=s2".into(),
+                ..Default::default()
+            }];
+        }
+        let cookies_cfg = state.config.read().cookies.clone();
+        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+
+        // storage:/plugin: prefix stripping & plugin inst.name -> inst.id alias resolution
+        let d_by_id = resolve_storage_driver(&state, "plugin:openlist-1", "openlist");
+        assert!(d_by_id.is_some());
+        assert_eq!(d_by_id.unwrap().account_name(), "openlist-1");
+
+        let d_by_name = resolve_storage_driver(&state, "storage:My OpenList", "openlist");
+        assert!(d_by_name.is_some());
+        assert_eq!(d_by_name.unwrap().account_name(), "openlist-1");
+
+        let d_115_prefixed = resolve_storage_driver(&state, "storage:主账号A", "115");
+        assert!(d_115_prefixed.is_some());
+        assert_eq!(d_115_prefixed.unwrap().account_name(), "主账号A 115 Web");
+
+        // resolve_strm_account_key canonicalizes storage:/115:/cookie:uid:/uid:/suffix-stripped & guest refs!
+        let p115_driver = InMemoryCloudDriver::new(vec![]).with_account_name("115");
+        for raw_ref in [
+            "storage:主账号A",
+            "115:主账号A 115 Web",
+            "cookie:uid:10001",
+            "uid:10001",
+            "storage:115:主账号A",
+        ] {
+            let task = StrmTaskConfig {
+                storage_name: raw_ref.into(),
+                storage_type: "115".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_strm_account_key(&state, &task, &p115_driver),
+                "uid:10001",
+                "ref={raw_ref} must resolve to canonical uid:10001"
+            );
+        }
+
+        let guest_task = StrmTaskConfig {
+            storage_name: "storage:客号B".into(),
+            storage_type: "115".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_strm_account_key(&state, &guest_task, &p115_driver),
+            "uid:20002"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave18_d2_p1_5_scheduled_upload_passes_task_handle_and_binding_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let src_dir = dir.path().join("uploads");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("sample.mkv"), b"dummy-video-bytes").unwrap();
+
+        let mock_driver = Arc::new(InMemoryCloudDriver::new(vec![]).with_dir("/Uploads", "d_up"));
+        state.drivers.register("115", mock_driver);
+
+        // Bump binding generation so high-water > 0
+        let binding_gen = state
+            .store
+            .bump_binding_generation("strm:0", "fp", "/Uploads", "test")
+            .await
+            .unwrap();
+        assert!(binding_gen > 0);
+        assert_eq!(
+            state
+                .store
+                .get_binding_generation_high_water()
+                .await
+                .unwrap(),
+            binding_gen
+        );
+
+        let task = UploadTaskConfig {
+            name: "Scheduled Upload".into(),
+            local_dir: src_dir.to_string_lossy().into_owned(),
+            remote_dir: "/Uploads".into(),
+            account_name: "115".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let started = spawn_scheduled_upload_task(state.clone(), 0, task.clone(), None);
+        assert!(started);
+
+        // Immediately request cancel through TaskRuntimeRegistry ("upload:0") and confirm no panic / duplicate entry
+        let _ = state.runtime_tasks.cancel("upload:0");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let active_upload_entries: Vec<_> = state
+            .runtime_tasks
+            .list(Some(TaskKind::Upload))
+            .into_iter()
+            .filter(|t| t.task_id == "upload:0")
+            .collect();
+        assert!(
+            active_upload_entries.len() <= 1,
+            "runtime_tasks must not duplicate upload:0 entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave18_d2_p1_6_unnamed_multi_account_sync_and_signin_never_drop_or_misroute() {
+        use hexgate_core::config::CookieAccount;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.sign_in_enabled = true;
+            cfg.cookies.main_cookies = vec![
+                CookieAccount {
+                    name: String::new(),
+                    enabled: true,
+                    cookie: "UID=11111_A1_1; CID=c1; SEID=s1".into(),
+                    ..Default::default()
+                },
+                CookieAccount {
+                    name: String::new(),
+                    enabled: true,
+                    cookie: "UID=22222_A1_1; CID=c2; SEID=s2".into(),
+                    ..Default::default()
+                },
+            ];
+            cfg.cookies.guest_cookies = vec![CookieAccount {
+                name: String::new(),
+                enabled: true,
+                cookie: "UID=33333_A1_1; CID=c3; SEID=s3".into(),
+                ..Default::default()
+            }];
+        }
+        let cookies_cfg = state.config.read().cookies.clone();
+        state.pool115.sync_cookies_config(&cookies_cfg, None).unwrap();
+
+        // Multi-account sync must include BOTH unnamed main accounts with distinct drivers
+        let sync_targets = collect_multi_account_sync_targets(&state);
+        assert_eq!(sync_targets.len(), 2, "unnamed 2nd main account must not be skipped");
+        assert_eq!(sync_targets[0].account_key, "uid:11111");
+        assert_eq!(sync_targets[1].account_key, "uid:22222");
+        assert_eq!(sync_targets[0].driver.account_name(), "主账号 #1");
+        assert_eq!(sync_targets[1].driver.account_name(), "主账号 #2");
+
+        // Sign-in targets must include both unnamed main accounts + unnamed guest with their OWN drivers
+        let signin_targets = collect_115_sign_in_targets(&state);
+        assert_eq!(signin_targets.len(), 3);
+        assert_eq!(signin_targets[0].1, "uid:11111");
+        assert_eq!(signin_targets[0].2.quota_key(), "uid:11111");
+        assert_eq!(signin_targets[1].1, "uid:22222");
+        assert_eq!(signin_targets[1].2.quota_key(), "uid:22222");
+        assert_eq!(signin_targets[2].1, "uid:33333");
+        assert_eq!(signin_targets[2].2.quota_key(), "uid:33333");
+
+        // Distinct-UID account NOT present in pool115 must NOT silently fall back to primary_driver!
+        state.config.write().cookies.main_cookies.push(CookieAccount {
+            name: String::new(),
+            enabled: true,
+            cookie: "UID=99999_A1_1; CID=c9; SEID=s9".into(),
+            ..Default::default()
+        });
+        let signin_after = collect_115_sign_in_targets(&state);
+        assert_eq!(
+            signin_after.len(),
+            3,
+            "missing distinct-UID account must not fall back to primary_driver"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave18_d3_p0_3_p1_6_p2_3_and_d5_p1_2_scheduler_fixes() {
+        use hexgate_strm::StrmGeneratedEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // 1. D3-P0-3: candidate_input_to_persisted_row preserves full CandidateInput metadata
+        let media = MediaItemRow {
+            id: 1,
+            kind: "movie".into(),
+            tmdb_id: 693134,
+            imdb_id: "tt15239678".into(),
+            douban_id: "35490167".into(),
+            title: "沙丘2".into(),
+            original_title: "Dune: Part Two".into(),
+            year: 2024,
+            status: "Released".into(),
+            release_date: "2024-03-01".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let rich_cand = CandidateInput {
+            fingerprint: "fp-rich-1".into(),
+            source_instance_id: "pt-mteam".into(),
+            source_kind: "pt".into(),
+            provider: "mteam".into(),
+            category: "401".into(),
+            external_id: "12345".into(),
+            title: "Dune.Part.Two.2024.2160p.WEB-DL.mkv".into(),
+            subtitle: "沙丘2 中字双语".into(),
+            tmdb_id: 693134,
+            imdb_id: "tt15239678".into(),
+            douban_id: "35490167".into(),
+            download_url: "mteam-id://12345".into(),
+            receive_code: String::new(),
+            ed2k: "ed2k://|file|dune2.mkv|100|abcdef|/".into(),
+            info_hash: "ABCDEF0123456789ABCDEF0123456789ABCDEF01".into(),
+            files_hint: vec!["Dune.Part.Two.2024.2160p.mkv".into()],
+            published_at: "2024-04-01T00:00:00Z".into(),
+            size_bytes: 5_000_000_000,
+            seeders: Some(25),
+            hit_and_run: Some(false),
+            download_factor: Some(0.0),
+        };
+        let persisted =
+            candidate_input_to_persisted_row("pt-mteam", "pt", &media, &rich_cand, Utc::now());
+        assert_eq!(persisted.provider, "mteam");
+        assert_eq!(persisted.category, "401");
+        assert_eq!(persisted.subtitle, "沙丘2 中字双语");
+        assert_eq!(persisted.tmdb_id, 693134);
+        assert_eq!(persisted.imdb_id, "tt15239678");
+        assert_eq!(persisted.douban_id, "35490167");
+        assert_eq!(persisted.ed2k, "ed2k://|file|dune2.mkv|100|abcdef|/");
+        assert_eq!(
+            persisted.info_hash,
+            "abcdef0123456789abcdef0123456789abcdef01"
+        );
+        assert_eq!(
+            persisted.published_at.as_deref(),
+            Some("2024-04-01T00:00:00Z")
+        );
+
+        // 2. D3-P1-6: Passive feed skips !in_scope / skipped units & matches Traditional CJK + aliases
+        let tv_media = MediaItemRow {
+            id: 0,
+            kind: "tv".into(),
+            tmdb_id: 95396,
+            imdb_id: String::new(),
+            douban_id: String::new(),
+            title: "人生切割术".into(),
+            original_title: "Severance".into(),
+            year: 2022,
+            status: "Returning Series".into(),
+            release_date: "2022-02-18".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let sub_id = state
+            .subscription
+            .subscribe_media(&tv_media, &[(1, 2)], "115")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET in_scope = 0 WHERE subscription_id = ? AND episode_number = 1",
+        )
+        .bind(sub_id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE subscription_wanted_items SET status = 'skipped' WHERE subscription_id = ? AND episode_number = 2",
+        )
+        .bind(sub_id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        let sub_row = state.store.get_subscription(sub_id).await.unwrap().unwrap();
+        assert!(
+            !subscription_needs_passive_feed(&state, &sub_row, Utc::now()).await,
+            "out-of-scope and skipped units must not keep passive feeds awake"
+        );
+
+        let trad_item = SourceItem {
+            title: "人生切割術 S01E01 2160p WEB-DL".into(),
+            ..Default::default()
+        };
+        assert!(
+            feed_item_matches_media(&trad_item, 95396, "", "人生切割术", "Severance", &[]),
+            "Traditional Chinese feed item must match Simplified media title via normalize_title"
+        );
+        let alias_item = SourceItem {
+            title: "黑箱公司 S01E02 1080p".into(),
+            ..Default::default()
+        };
+        assert!(
+            feed_item_matches_media(
+                &alias_item,
+                95396,
+                "",
+                "人生切割术",
+                "Severance",
+                &["黑箱公司".to_owned()]
+            ),
+            "MediaIdentityMeta.aliases must match passive feed items"
+        );
+
+        // 3. D3-P2-3: PT Scheme B pipeline upserts remote_file_cache alongside organizer_records
+        state.config.write().organizer.tasks.push(OrganizerTaskConfig {
+            name: "Cloud 115".into(),
+            enabled: true,
+            task_type: "cloud".into(),
+            driver_name: "115".into(),
+            source_path: "/HexGate收件箱".into(),
+            ..Default::default()
+        });
+        let scheme_b_rec = PtDirectUploadedRecord {
+            source_path: "/downloads/Severance.S01E01.mkv".into(),
+            remote_dir: "/TV/Severance (2022)/Season 01".into(),
+            remote_file_name: "Severance - S01E01.mkv".into(),
+            remote_target_path: "/TV/Severance (2022)/Season 01/Severance - S01E01.mkv".into(),
+            remote_file_id: "fid_scheme_b_1".into(),
+            pick_code: "pc_scheme_b_1".into(),
+            sha1: "AABBCCDDEEFF00112233445566778899AABBCCDD".into(),
+            file_size: 2_500_000_000,
+            media_type: "tv".into(),
+            tmdb_id: 95396,
+            tmdb_title: "Severance".into(),
+            tmdb_year: 2022,
+            season: 1,
+            episode: 1,
+            quality: "2160p".into(),
+            source: "WEB-DL".into(),
+            video_codec: "HEVC".into(),
+        };
+        let snap_id = state
+            .store
+            .create_share_transfer_snapshot(&ShareTransferSnapshotRow {
+                share_code: "pt_direct:42".into(),
+                save_path: "/TV/Severance (2022)/Season 01".into(),
+                task_index: 0,
+                top_level_json: "[]".into(),
+                files_json: serde_json::to_string(&[scheme_b_rec]).unwrap(),
+                status: "pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let job_id = state
+            .store
+            .create_media_pipeline_job(&MediaPipelineJobRow {
+                id: 0,
+                correlation_id: "pt-direct-cache-test".into(),
+                identity_mode: "locked".into(),
+                origin: "subscription".into(),
+                subscription_id: 0,
+                media_request_id: 0,
+                media_type: "tv".into(),
+                tmdb_id: 95396,
+                canonical_title: "Severance".into(),
+                original_title: "Severance".into(),
+                media_year: 2022,
+                season_number: Some(1),
+                start_episode_number: 1,
+                total_episode_count: 1,
+                organizer_task_index: 0,
+                strm_task_indexes_json: "[]".into(),
+                auto_organize: true,
+                auto_generate_strm: false,
+                overwrite_existing: false,
+                snapshot_id: snap_id,
+                stage: "organize".into(),
+                status: "pending".into(),
+                error_code: String::new(),
+                error_message: String::new(),
+                attempts: 0,
+                last_attempt_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let job_row = state
+            .store
+            .get_media_pipeline_job(job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        execute_single_media_pipeline_job(&state, &job_row, None).await;
+        let cached = state
+            .store
+            .get_remote_file_by_path(
+                "115",
+                "/TV/Severance (2022)/Season 01/Severance - S01E01.mkv",
+            )
+            .await
+            .unwrap()
+            .expect("PT Scheme B direct upload must upsert remote_file_cache");
+        assert_eq!(cached.file_id, "fid_scheme_b_1");
+        assert_eq!(cached.pick_code, "pc_scheme_b_1");
+        assert_eq!(cached.sha1, "AABBCCDDEEFF00112233445566778899AABBCCDD");
+
+        // 4. D5-P1-2: HexPool sync & post-STRM ingest skip tasks with hexpool_exclude = true
+        let mock_driver = Arc::new(
+            InMemoryCloudDriver::new(vec![
+                VfsFile {
+                    id: "f_pub".into(),
+                    parent_id: "d_pub".into(),
+                    name: "Public.2024.2160p.mkv".into(),
+                    path: "/Public/Public.2024.2160p.mkv".into(),
+                    size: 120 * 1024 * 1024,
+                    is_dir: false,
+                    pick_code: "pc_pub".into(),
+                    sha1: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f_priv".into(),
+                    parent_id: "d_priv".into(),
+                    name: "Private.2024.2160p.mkv".into(),
+                    path: "/Private/Private.2024.2160p.mkv".into(),
+                    size: 120 * 1024 * 1024,
+                    is_dir: false,
+                    pick_code: "pc_priv".into(),
+                    sha1: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+                    ..Default::default()
+                },
+            ])
+            .with_dir("/Public", "d_pub")
+            .with_dir("/Private", "d_priv"),
+        );
+        state.drivers.register("115", mock_driver);
+        {
+            let mut cfg = state.config.write();
+            cfg.hexpool.enabled = true;
+            cfg.hexpool.auto_sync = true;
+            cfg.strm.tasks = vec![
+                StrmTaskConfig {
+                    name: "Public Task".into(),
+                    path: "/Public".into(),
+                    storage_name: "115".into(),
+                    storage_type: "115".into(),
+                    enabled: true,
+                    hexpool_exclude: false,
+                    ..Default::default()
+                },
+                StrmTaskConfig {
+                    name: "Private Task".into(),
+                    path: "/Private".into(),
+                    storage_name: "115".into(),
+                    storage_type: "115".into(),
+                    enabled: true,
+                    hexpool_exclude: true,
+                    ..Default::default()
+                },
+            ];
+        }
+        let sync_res = run_hexpool_sync_once(&state).await.unwrap();
+        assert_eq!(sync_res["upserted"], 1);
+        let published = state
+            .store
+            .list_all_hexpool_published_files("", false)
+            .await
+            .unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].file_path, "/Public/Public.2024.2160p.mkv");
+
+        // Post-STRM report for excluded task must also be skipped by sync_hexpool_from_strm_reports
+        let excluded_rep = StrmRunReport {
+            task_name: "Private Task".into(),
+            added_entries: vec![StrmGeneratedEntry {
+                strm_path: "/strm/Private/Private.2024.2160p.strm".into(),
+                remote_path: "/Private/Private.2024.2160p.mkv".into(),
+                pick_code: "pc_priv".into(),
+                file_id: "f_priv".into(),
+                file_name: "Private.2024.2160p.mkv".into(),
+                file_size: 120 * 1024 * 1024,
+                sha1: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+                driver_name: "115".into(),
+                media_type: "movie".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            sync_hexpool_from_strm_reports(&state, &[excluded_rep])
+                .await
+                .is_none(),
+            "excluded STRM task report must not be ingested into HexPool"
+        );
     }
 }

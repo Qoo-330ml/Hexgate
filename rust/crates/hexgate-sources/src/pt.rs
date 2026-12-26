@@ -194,7 +194,6 @@ fn looks_like_torrent_download_url(raw: &str) -> bool {
 /// Parse RSS 2.0, Atom 1.0, NexusPHP, or M-Team/Torznab XML feeds into normalized [`PtRssFeedItem`]s.
 pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec<PtRssFeedItem>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut out = Vec::new();
     let mut in_entry = false;
@@ -373,7 +372,12 @@ pub fn parse_pt_rss_xml(xml: &str, site_id: &str, site_name: &str) -> Result<Vec
                         "description" | "summary" | "content" => description.push_str(&txt),
                         "pubdate" | "published" => pub_date.push_str(&txt),
                         "updated" if pub_date.is_empty() => pub_date.push_str(&txt),
-                        "category" if category.is_empty() => category.push_str(&txt),
+                        "category" if category.is_empty() => {
+                            let t = txt.trim();
+                            if !t.is_empty() {
+                                category.push_str(t);
+                            }
+                        }
                         "size" | "contentlength" => {
                             if let Ok(n) = txt.trim().parse::<i64>()
                                 && n > 0
@@ -1026,7 +1030,6 @@ fn parse_attrs(tag_inner: &str) -> HashMap<String, String> {
 /// attributes (`seeders`, `peers`/`leechers`, `size`, `downloadvolumefactor`, `hitandrun`, `imdbid`, `category`, `infohash`).
 pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceItem>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut out = Vec::new();
     let mut in_item = false;
@@ -1079,9 +1082,14 @@ pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceIt
                     if tag == "enclosure" {
                         for attr in e.attributes().flatten() {
                             let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                            let v = String::from_utf8_lossy(&attr.value);
+                            let v = attr
+                                .unescape_value()
+                                .map(|c| c.into_owned())
+                                .unwrap_or_else(|_| {
+                                    String::from_utf8_lossy(&attr.value).into_owned()
+                                });
                             if k == "url" {
-                                enclosure_url = v.into_owned();
+                                enclosure_url = v;
                             } else if k == "length" {
                                 enclosure_len = v.trim().parse::<i64>().unwrap_or(0);
                             }
@@ -1112,9 +1120,12 @@ pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceIt
                 if tag == "enclosure" {
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                        let v = String::from_utf8_lossy(&attr.value);
+                        let v = attr
+                            .unescape_value()
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
                         if k == "url" {
-                            enclosure_url = v.into_owned();
+                            enclosure_url = v;
                         } else if k == "length" {
                             enclosure_len = v.trim().parse::<i64>().unwrap_or(0);
                         }
@@ -1148,7 +1159,10 @@ pub fn parse_torznab_rss_items(xml: &str, provider: &str) -> Result<Vec<SourceIt
                         "pubdate" => pub_date.push_str(&txt),
                         "category" => {
                             if category.is_empty() {
-                                category.push_str(&txt);
+                                let t = txt.trim();
+                                if !t.is_empty() {
+                                    category.push_str(t);
+                                }
                             }
                         }
                         "size" => {
@@ -1325,7 +1339,10 @@ fn apply_torznab_attr(
     let mut value = String::new();
     for attr in e.attributes().flatten() {
         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-        let v = String::from_utf8_lossy(&attr.value);
+        let v = attr
+            .unescape_value()
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
         if k == "name" {
             name = v.trim().to_ascii_lowercase();
         } else if k == "value" {
@@ -1480,6 +1497,11 @@ impl PtTorznabSource {
             cookie: cookie.into(),
             http,
         }
+    }
+
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
     }
 
     pub async fn keepalive_ping(&self, url: &str) -> Result<u16> {
@@ -4527,22 +4549,13 @@ impl PtSource {
         let target_url = format!("{}{ck_path}", self.base_url);
 
         let (status, final_url, hdrs, raw) = if ck.method.eq_ignore_ascii_case("POST") {
-            let resp = self
-                .http
-                .post(&target_url)
-                .header("User-Agent", &self.user_agent)
-                .header("Cookie", &self.cookie)
-                .header("Referer", &target_url)
-                .form(&ck.body)
-                .send()
-                .await;
-            match resp {
-                Ok(r) => {
-                    let st = r.status().as_u16();
-                    let h = r.headers().clone();
-                    let b = r.bytes().await.unwrap_or_default().to_vec();
-                    (st, target_url.clone(), h, b)
-                }
+            let form_pairs: Vec<(String, String)> = ck
+                .body
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            match self.safe_post_form(&target_url, &form_pairs).await {
+                Ok(res) => res,
                 Err(e) => {
                     return PtCheckinResult {
                         ok: false,
@@ -4637,7 +4650,63 @@ impl PtSource {
             };
         }
 
-        let parsed = parse_checkin_response(&body);
+        let mut parsed = parse_checkin_response(&body);
+        let mut final_http_status = status;
+        // If GET attendance page displays a captcha-free confirmation form targeting attendance, submit once.
+        if parsed.status == "unconfirmed"
+            && !ck.method.eq_ignore_ascii_case("POST")
+            && !has_verification_challenge(&body)
+            && let Some((form_url, form_vals)) = detect_simple_attendance_form(&final_url, &body)
+            && self.is_trusted_origin(&form_url)
+            && let Ok((post_st, post_url, post_hdrs, post_raw)) =
+                self.safe_post_form(&form_url, &form_vals).await
+        {
+            let post_srv = post_hdrs
+                .get("server")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let post_body = String::from_utf8_lossy(&post_raw);
+            if is_challenge_or_anti_bot_page(post_st, post_srv, &post_body) {
+                return PtCheckinResult {
+                    ok: false,
+                    status: "challenge".into(),
+                    site_id: self.preset.id.clone(),
+                    already_signed: false,
+                    points_delta: 0,
+                    consecutive_signin: 0,
+                    http_status: post_st,
+                    checked_at: now_rfc,
+                    message: format!(
+                        "站点 {} 签到表单提交后触发验证码/人机验证，已中止",
+                        self.preset.id
+                    ),
+                };
+            }
+            if post_st == 401
+                || post_st == 403
+                || looks_like_login_redirect_or_page(&post_url, &post_body, &self.preset.auth_hints)
+            {
+                return PtCheckinResult {
+                    ok: false,
+                    status: "cookie_expired".into(),
+                    site_id: self.preset.id.clone(),
+                    already_signed: false,
+                    points_delta: 0,
+                    consecutive_signin: 0,
+                    http_status: post_st,
+                    checked_at: now_rfc,
+                    message: format!(
+                        "站点 {} Cookie 失效（HTTP {post_st}），签到失败",
+                        self.preset.id
+                    ),
+                };
+            }
+            if post_st < 400 {
+                final_http_status = post_st;
+                parsed = parse_checkin_response(&post_body);
+            }
+        }
+
         PtCheckinResult {
             ok: parsed.ok,
             status: parsed.status,
@@ -4645,11 +4714,157 @@ impl PtSource {
             already_signed: parsed.already_signed,
             points_delta: parsed.points_delta,
             consecutive_signin: parsed.streak,
-            http_status: status,
+            http_status: final_http_status,
             checked_at: now_rfc,
             message: parsed.message,
         }
     }
+
+    /// Perform a form POST following same-origin 30x redirects (switching to GET on redirect
+    /// while detecting login redirects via `Location` header).
+    async fn safe_post_form(
+        &self,
+        target_url: &str,
+        form: &[(String, String)],
+    ) -> Result<(u16, String, reqwest::header::HeaderMap, Vec<u8>)> {
+        let cur_url = reqwest::Url::parse(target_url)
+            .map_err(|e| HexError::InvalidInput(format!("invalid url {target_url:?}: {e}")))?;
+        let trusted = self.is_trusted_origin(cur_url.as_str());
+        let mut req = self
+            .http
+            .post(cur_url.clone())
+            .header("User-Agent", &self.user_agent)
+            .header("Referer", target_url);
+        if trusted && !self.cookie.is_empty() {
+            req = req.header("Cookie", &self.cookie);
+        }
+        if trusted {
+            for (k, v) in &self.preset.headers {
+                if !k.trim().is_empty() {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+            }
+        }
+        let resp = req
+            .form(form)
+            .send()
+            .await
+            .map_err(|e| HexError::Network(format!("请求站点失败: {e}")))?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if status.is_redirection()
+            && let Some(loc) = headers.get(reqwest::header::LOCATION)
+            && let Ok(loc_str) = loc.to_str()
+            && let Ok(next_url) = cur_url.join(loc_str.trim())
+        {
+            if looks_like_login_redirect_or_page(next_url.as_str(), "", &self.preset.auth_hints) {
+                let bytes = resp.bytes().await.unwrap_or_default().to_vec();
+                return Ok((status.as_u16(), next_url.to_string(), headers, bytes));
+            }
+            if same_url_origin(&cur_url, &next_url) && self.is_trusted_origin(next_url.as_str()) {
+                return self.safe_get(next_url.as_str(), true, &[]).await;
+            }
+            let bytes = resp.bytes().await.unwrap_or_default().to_vec();
+            return Ok((status.as_u16(), next_url.to_string(), headers, bytes));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| HexError::Network(format!("读取响应失败: {e}")))?;
+        Ok((status.as_u16(), cur_url.to_string(), headers, bytes.to_vec()))
+    }
+}
+
+fn re_input_or_button_tag() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?is)<(input|button)\b([^>]*)>").unwrap())
+}
+
+/// Detect a captcha-free confirmation `<form>` targeting an attendance/checkin/sign endpoint
+/// (ported from Go `sources/pt/keepalive.go:detectSimpleAttendanceForm`).
+pub fn detect_simple_attendance_form(
+    page_url: &str,
+    body: &str,
+) -> Option<(String, Vec<(String, String)>)> {
+    for (form_attrs_str, form_inner) in find_tag_blocks(body, "form") {
+        let form_attrs = parse_attrs(&form_attrs_str);
+        let action = form_attrs.get("action").map(|s| s.trim()).unwrap_or("");
+        let lower_action = action.to_ascii_lowercase();
+        if !action.is_empty()
+            && !lower_action.contains("attendance")
+            && !lower_action.contains("checkin")
+            && !lower_action.contains("sign")
+        {
+            continue;
+        }
+        let mut vals: Vec<(String, String)> = Vec::new();
+        let mut has_risk_input = false;
+        let mut has_submit = false;
+        for cap in re_input_or_button_tag().captures_iter(form_inner) {
+            let tag = cap[1].to_ascii_lowercase();
+            let attrs = parse_attrs(&cap[2]);
+            if tag == "input" {
+                let itype = attrs
+                    .get("type")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let name = attrs.get("name").map(|s| s.trim()).unwrap_or("");
+                let lower_name = name.to_ascii_lowercase();
+                if lower_name.contains("captcha")
+                    || lower_name.contains("image")
+                    || lower_name.contains("answer")
+                    || lower_name.contains("question")
+                {
+                    has_risk_input = true;
+                    break;
+                }
+                match itype.as_str() {
+                    "" | "text" | "password" | "radio" | "checkbox" => {
+                        has_risk_input = true;
+                        break;
+                    }
+                    "hidden" => {
+                        if !name.is_empty() {
+                            vals.push((
+                                name.to_owned(),
+                                attrs.get("value").cloned().unwrap_or_default(),
+                            ));
+                        }
+                    }
+                    "submit" => {
+                        has_submit = true;
+                        if !name.is_empty() {
+                            vals.push((
+                                name.to_owned(),
+                                attrs.get("value").cloned().unwrap_or_default(),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if tag == "button" {
+                let btype = attrs
+                    .get("type")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if btype.is_empty() || btype == "submit" {
+                    has_submit = true;
+                }
+            }
+        }
+        if has_risk_input || !has_submit {
+            continue;
+        }
+        let target = if action.is_empty() {
+            page_url.to_owned()
+        } else {
+            resolve_url(page_url, action)
+        };
+        if !target.is_empty() {
+            return Some((target, vals));
+        }
+    }
+    None
 }
 
 #[async_trait]
@@ -4676,7 +4891,8 @@ impl ResourceSource for PtSource {
             DRIVER_CUSTOM_SCRIPT => self.search_custom_script(query, 50).await?,
             DRIVER_MTEAM_API => self.search_mteam_api(query, None, 50).await?,
             DRIVER_TORZNAB => {
-                let tz = PtTorznabSource::new(&self.id, &self.base_url, &self.api_key, &self.cookie);
+                let tz = PtTorznabSource::new(&self.id, &self.base_url, &self.api_key, &self.cookie)
+                    .with_http_client(self.http.clone());
                 tz.search_torznab_items(query).await?
             }
             _ => self.search_nexusphp(query, None, 50).await?,
@@ -4691,6 +4907,18 @@ impl ResourceSource for PtSource {
         let mut warnings = Vec::new();
         if self.preset.driver == DRIVER_CUSTOM_SCRIPT {
             let items = self.feed_custom_script(since_unix, limit).await?;
+            return Ok(SourceItemsResponse { items, warnings });
+        }
+        if self.preset.driver == DRIVER_TORZNAB {
+            let tz = PtTorznabSource::new(&self.id, &self.base_url, &self.api_key, &self.cookie)
+                .with_http_client(self.http.clone());
+            let mut items = tz.search_torznab_items(&SearchQuery::default()).await?;
+            if since_unix > 0 {
+                items.retain(|it| it.published_at == 0 || it.published_at >= since_unix);
+            }
+            if limit > 0 && items.len() > limit {
+                items.truncate(limit);
+            }
             return Ok(SourceItemsResponse { items, warnings });
         }
         if self.preset.driver == DRIVER_MTEAM_API {
@@ -5955,5 +6183,172 @@ function download(ctx) {
         assert_eq!(converted[1].published_at, 1_735_689_600);
         assert_eq!(converted[2].download_factor, Some(1.0));
         assert!(converted[2].published_at > 0);
+    }
+
+    #[tokio::test]
+    async fn pt_xml_unescaping_torznab_fetch_feed_and_checkin_redirects_and_simple_form() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Torznab RSS unescapes XML entities (`&amp;passkey=`) in <enclosure url="..."> & <torznab:attr>
+        let tz_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+          <item>
+            <title>Dune.2024.2160p &amp; HDR</title>
+            <guid>https://tracker.local/details.php?id=55&amp;hit=1</guid>
+            <enclosure url="https://tracker.local/download.php?id=55&amp;passkey=abc999" length="987654321" type="application/x-bittorrent" />
+            <torznab:attr name="seeders" value="42" />
+            <torznab:attr name="downloadvolumefactor" value="0" />
+          </item>
+        </channel></rss>"#;
+        let parsed_items = parse_torznab_rss_items(tz_xml, "tz-test").unwrap();
+        assert_eq!(parsed_items.len(), 1);
+        assert_eq!(parsed_items[0].title, "Dune.2024.2160p & HDR");
+        assert_eq!(
+            parsed_items[0].download_url,
+            "https://tracker.local/download.php?id=55&passkey=abc999"
+        );
+        assert_eq!(parsed_items[0].seeders, Some(42));
+        assert_eq!(parsed_items[0].download_factor, Some(0.0));
+
+        // 2. detect_simple_attendance_form accepts clean hidden+submit form and rejects captcha/radio forms
+        let safe_form = r#"<html><body>
+            <form method="post" action="/attendance.php">
+                <input type="hidden" name="csrf" value="tok123" />
+                <input type="submit" name="confirm" value="签到" />
+            </form></body></html>"#;
+        let detected = detect_simple_attendance_form("http://pt.local/attendance.php", safe_form)
+            .expect("simple confirmation form must be detected");
+        assert_eq!(detected.0, "http://pt.local/attendance.php");
+        assert!(detected.1.contains(&("csrf".into(), "tok123".into())));
+
+        let quiz_form = r#"<html><body>
+            <form method="post" action="/attendance.php">
+                <input type="radio" name="choice" value="1" />
+                <input type="submit" value="提交" />
+            </form></body></html>"#;
+        assert!(
+            detect_simple_attendance_form("http://pt.local/attendance.php", quiz_form).is_none(),
+            "radio/quiz form must be rejected"
+        );
+
+        // 3. Mock HTTP server testing:
+        //    - Torznab `PtSource::fetch_feed`
+        //    - POST check-in following same-origin 302 redirect to confirmation page
+        //    - POST check-in detecting login redirect via Location -> cookie_expired
+        //    - GET attendance page auto-submitting simple confirmation form
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+
+                    let resp = if path.starts_with("/api?t=search") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            tz_xml.len(),
+                            tz_xml
+                        )
+                    } else if method == "POST" && path == "/checkin_302.php" {
+                        "HTTP/1.1 302 Found\r\nLocation: /checkin_done.php\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                    } else if path == "/checkin_done.php" {
+                        let body = "<html><body>本次签到获得 20 魔力，已连续签到 7 天</body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "POST" && path == "/checkin_login.php" {
+                        "HTTP/1.1 302 Found\r\nLocation: /login.php\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                    } else if method == "GET" && path == "/attendance_form.php" {
+                        let body = r#"<html><head><title>签到确认</title></head><body>
+                            <form method="post" action="/attendance_form.php">
+                                <input type="hidden" name="act" value="confirm" />
+                                <button type="submit">确认签到</button>
+                            </form></body></html>"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "POST" && path == "/attendance_form.php" {
+                        let body = "<html><body>签到成功！本次签到获得 10 魔力</body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 3a. Torznab fetch_feed
+        let tz_src = PtSource::from_config(PtSourceConfig {
+            id: "tz-feed-test".into(),
+            driver: DRIVER_TORZNAB.into(),
+            base_url: format!("http://{addr}/api"),
+            token: "apikey123".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let feed = tz_src.fetch_feed(0, 10).await.unwrap();
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(
+            feed.items[0].download_url,
+            "https://tracker.local/download.php?id=55&passkey=abc999"
+        );
+
+        // 3b. POST checkin following same-origin 302 redirect
+        let mut post_src = PtSource::from_config(PtSourceConfig {
+            id: "pt-post-302".into(),
+            base_url: format!("http://{addr}"),
+            token: "c_secure_uid=1".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        post_src.preset.checkin = Some(crate::ptcatalog::CheckinConfig {
+            supported: true,
+            method: "POST".into(),
+            path: "/checkin_302.php".into(),
+            ..Default::default()
+        });
+        let r302 = post_src.checkin().await;
+        assert!(r302.ok, "302 redirect POST checkin must succeed: {:?}", r302);
+        assert_eq!(r302.points_delta, 20);
+        assert_eq!(r302.consecutive_signin, 7);
+
+        // 3c. POST checkin detecting login redirect via Location -> cookie_expired
+        post_src.preset.checkin = Some(crate::ptcatalog::CheckinConfig {
+            supported: true,
+            method: "POST".into(),
+            path: "/checkin_login.php".into(),
+            ..Default::default()
+        });
+        let r_login = post_src.checkin().await;
+        assert!(!r_login.ok);
+        assert_eq!(r_login.status, "cookie_expired");
+
+        // 3d. GET attendance page auto-submitting simple confirmation form
+        post_src.preset.checkin = Some(crate::ptcatalog::CheckinConfig {
+            supported: true,
+            method: "GET".into(),
+            path: "/attendance_form.php".into(),
+            ..Default::default()
+        });
+        let r_form = post_src.checkin().await;
+        assert!(r_form.ok, "GET simple attendance form must auto-submit and succeed: {:?}", r_form);
+        assert_eq!(r_form.points_delta, 10);
+
+        srv.abort();
     }
 }
