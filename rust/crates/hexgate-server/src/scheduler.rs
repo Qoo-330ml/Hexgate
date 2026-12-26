@@ -70,6 +70,7 @@ use hexgate_services::{
     HexPoolTunnelClient, HexPoolTunnelEventHook, HexPoolTunnelStatusHook,
     MediaSegmentBackfillWorker, NotificationMessage, RichNotificationMessage,
 };
+use hexgate_sources::pt::PtRssFeedItem;
 use hexgate_sources::{
     dian115_scheduled_actions, fetch_pt_rss_feed, ptcatalog::DRIVER_CUSTOM_SCRIPT,
     AddTorrentOptions, DownloaderClient, PtSource, PtSourceConfig, ResourceSource,
@@ -130,6 +131,7 @@ const CRON_SUBSCRIPTION_METADATA_REFRESH: &str = "0 * * * *";
 const STATE_KEY_PLUGIN_SCHEDULER: &str = "plugin_scheduler_state";
 const STATE_KEY_PT_KEEPALIVE: &str = "pt_keepalive_status";
 const STATE_KEY_PT_RSS_AUTOFILL: &str = "pt_rss_autofill_state";
+const STATE_KEY_PT_RSS_CONFIG: &str = "pt_rss_autofill_config";
 const STATE_KEY_SOURCE_FEED_POLL: &str = "source_feed_poll_state";
 const PT_RSS_AUTOFILL_INITIAL_DELAY: Duration = Duration::from_secs(5);
 const PASSIVE_FEED_AIR_LEAD_DAYS: i64 = 1;
@@ -1682,7 +1684,7 @@ async fn run_cron_scheduler_loop(
                         let reg = registry.clone();
                         tokio::spawn(async move {
                             let _guard = reg.begin("pt_keepalive");
-                            let _ = run_pt_keepalive_sweep_inner(&st, false).await;
+                            let _ = run_pt_keepalive_sweep_due(&st).await;
                         });
                     }
 
@@ -3646,41 +3648,193 @@ fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn redact_url_sensitive_params(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
-        return trimmed.to_owned();
-    };
-    let pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(k, v)| {
-            let key = k.into_owned();
-            let low = key.to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "passkey" | "sign" | "authkey" | "token" | "apikey" | "api_key" | "key" | "secret"
-            ) {
-                (key, "***".to_owned())
-            } else {
-                (key, v.into_owned())
-            }
-        })
-        .collect();
-    if !pairs.is_empty() {
-        let mut qp = parsed.query_pairs_mut();
-        qp.clear();
-        for (k, v) in pairs {
-            qp.append_pair(&k, &v);
-        }
-    }
-    parsed.to_string()
-}
-
 pub(crate) async fn run_pt_keepalive_sweep(state: &AppState) -> (usize, usize) {
     run_pt_keepalive_sweep_inner(state, true).await
+}
+
+pub(crate) async fn run_pt_keepalive_sweep_due(state: &AppState) -> (usize, usize) {
+    run_pt_keepalive_sweep_inner(state, false).await
+}
+
+/// Authoritative per-site persisted state for `"pt_keepalive_status"` shared between the
+/// background scheduler and `/api/pt/keepalive/*` HTTP/MCP endpoints (Wave 22 D4-P1-1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct PtKeepaliveSitePersisted {
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub site_id: String,
+    #[serde(default)]
+    pub first_seen_at: String,
+    #[serde(default)]
+    pub last_keepalive_at: String,
+    #[serde(default)]
+    pub last_keepalive_status: String,
+    #[serde(default)]
+    pub last_keepalive_message: String,
+    #[serde(default)]
+    pub next_keepalive_at: String,
+    #[serde(default)]
+    pub last_checkin_at: String,
+    #[serde(default)]
+    pub last_checkin_date: String,
+    #[serde(default)]
+    pub last_checkin_status: String,
+    #[serde(default)]
+    pub last_checkin_message: String,
+    #[serde(default)]
+    pub checkin_streak: i64,
+    #[serde(default)]
+    pub last_points_delta: i64,
+    #[serde(default)]
+    pub next_checkin_at: String,
+    #[serde(default)]
+    pub last_manual_login_at: String,
+    #[serde(default)]
+    pub last_cookie_updated_at: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub total_keepalives: u64,
+    #[serde(default)]
+    pub total_checkins: u64,
+}
+
+/// Authoritative persisted state for `"pt_keepalive_status"` (Wave 22 D4-P1-1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PtKeepalivePersistedState {
+    #[serde(default = "default_state_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub last_run_at: String,
+    #[serde(default)]
+    pub last_summary: Option<Value>,
+    #[serde(default)]
+    pub keepalive_runs: usize,
+    #[serde(default)]
+    pub checkin_runs: usize,
+    #[serde(default)]
+    pub sites: BTreeMap<String, PtKeepaliveSitePersisted>,
+}
+
+impl Default for PtKeepalivePersistedState {
+    fn default() -> Self {
+        Self {
+            version: default_state_version(),
+            updated_at: String::new(),
+            last_run_at: String::new(),
+            last_summary: None,
+            keepalive_runs: 0,
+            checkin_runs: 0,
+            sites: BTreeMap::new(),
+        }
+    }
+}
+
+/// Deserialize `"pt_keepalive_status"` with backward-compatible migration from legacy top-level
+/// `"items": [...]` / `"summary"` payloads into the authoritative `"sites"` map.
+pub(crate) fn parse_pt_keepalive_persisted_state(raw: &str) -> PtKeepalivePersistedState {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PtKeepalivePersistedState::default();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return PtKeepalivePersistedState::default();
+    };
+    let mut persisted =
+        serde_json::from_value::<PtKeepalivePersistedState>(val.clone()).unwrap_or_default();
+
+    // Backward-compatible migration: legacy scheduler payloads stored `"items": [...]` without `"sites"`.
+    if persisted.sites.is_empty()
+        && let Some(items) = val.get("items").and_then(Value::as_array)
+    {
+        for it in items {
+            if let Ok(mut rec) = serde_json::from_value::<PtKeepaliveSitePersisted>(it.clone()) {
+                let id = rec.instance_id.trim().to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                rec.instance_id = id.clone();
+                if rec.status.is_empty() {
+                    if !rec.last_keepalive_status.is_empty() {
+                        rec.status = rec.last_keepalive_status.clone();
+                    } else if let Some(health) = it.get("health").and_then(Value::as_str) {
+                        rec.status = health.trim().to_owned();
+                    }
+                }
+                persisted.sites.insert(id, rec);
+            }
+        }
+    }
+    if persisted.last_summary.is_none()
+        && let Some(summary) = val.get("summary")
+        && !summary.is_null()
+    {
+        persisted.last_summary = Some(summary.clone());
+    }
+    persisted
+}
+
+pub(crate) async fn load_pt_keepalive_persisted_state(
+    state: &AppState,
+) -> PtKeepalivePersistedState {
+    match state
+        .store
+        .get_internal_state_json(STATE_KEY_PT_KEEPALIVE)
+        .await
+    {
+        Ok(Some(raw)) if !raw.trim().is_empty() => parse_pt_keepalive_persisted_state(&raw),
+        _ => PtKeepalivePersistedState::default(),
+    }
+}
+
+pub(crate) async fn save_pt_keepalive_persisted_state(
+    state: &AppState,
+    persisted: &mut PtKeepalivePersistedState,
+) {
+    persisted.version = default_state_version();
+    persisted.updated_at = Utc::now().to_rfc3339();
+    if let Ok(raw) = serde_json::to_string(persisted)
+        && let Err(e) = state
+            .store
+            .set_internal_state_json(STATE_KEY_PT_KEEPALIVE, &raw)
+            .await
+    {
+        warn!(error = %e, "failed to persist pt_keepalive_status");
+    }
+}
+
+pub(crate) fn ensure_pt_keepalive_site_entry<'a>(
+    persisted: &'a mut PtKeepalivePersistedState,
+    instance_id: &str,
+    site_id: &str,
+    now_iso: &str,
+) -> &'a mut PtKeepaliveSitePersisted {
+    let entry = persisted
+        .sites
+        .entry(instance_id.to_owned())
+        .or_insert_with(|| PtKeepaliveSitePersisted {
+            instance_id: instance_id.to_owned(),
+            site_id: site_id.to_owned(),
+            first_seen_at: now_iso.to_owned(),
+            ..Default::default()
+        });
+    if entry.instance_id.is_empty() {
+        entry.instance_id = instance_id.to_owned();
+    }
+    if !site_id.trim().is_empty() {
+        entry.site_id = site_id.to_owned();
+    }
+    if entry.first_seen_at.is_empty() {
+        entry.first_seen_at = now_iso.to_owned();
+    }
+    entry
 }
 
 async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usize, usize) {
@@ -3699,60 +3853,23 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
         .format("%Y-%m-%d")
         .to_string();
 
-    // Load prior persisted site records so schedules & history survive server restarts.
-    let prev_items: HashMap<String, Value> = state
-        .store
-        .get_internal_state_json(STATE_KEY_PT_KEEPALIVE)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|it| {
-                    let id = it
-                        .get("instance_id")
-                        .and_then(Value::as_str)?
-                        .trim()
-                        .to_owned();
-                    (!id.is_empty()).then_some((id, it))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Wave 22 D4-P1-1: Load unified authoritative `PtKeepalivePersistedState` (`sites` map)
+    // shared with `/api/pt/keepalive/*`, automatically migrating legacy `"items"` payloads.
+    let mut persisted = load_pt_keepalive_persisted_state(state).await;
 
     let mut keepalive_runs = 0usize;
     let mut checkin_runs = 0usize;
-    let mut items_out: Vec<Value> = Vec::new();
+
+    let mut total_cnt = 0usize;
+    let mut enabled_cnt = 0usize;
+    let mut ok_cnt = 0usize;
+    let mut need_attention = 0usize;
+    let mut expired_or_challenge = 0usize;
+    let mut manual_only = 0usize;
+    let mut auto_checkin_enabled = 0usize;
 
     for inst in instances.iter().filter(|i| is_pt_plugin_type(&i.plugin_type)) {
-        let prev = prev_items.get(&inst.id);
-        let prev_str = |k: &str| -> String {
-            prev.and_then(|v| v.get(k))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned()
-        };
-        let prev_i64 = |k: &str| -> i64 {
-            prev.and_then(|v| v.get(k))
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-        };
-
-        let mut last_ka_at = prev_str("last_keepalive_at");
-        let mut last_ka_status = prev_str("last_keepalive_status");
-        let mut last_ka_message = prev_str("last_keepalive_message");
-        let mut next_ka_at = prev_str("next_keepalive_at");
-
-        let mut last_ck_at = prev_str("last_checkin_at");
-        let mut last_ck_date = prev_str("last_checkin_date");
-        let mut last_ck_status = prev_str("last_checkin_status");
-        let mut last_ck_message = prev_str("last_checkin_message");
-        let mut next_ck_at = prev_str("next_checkin_at");
-        let mut checkin_streak = prev_i64("checkin_streak");
-        let mut last_points_delta = prev_i64("last_points_delta");
+        total_cnt += 1;
 
         let interval_days = plugin_extra_i64(inst, "keepalive_interval_days", 2).clamp(1, 30);
         let has_cookie = !inst.token.trim().is_empty()
@@ -3765,7 +3882,7 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
             None
         };
 
-        let (site_id, site_name, preset_mode, checkin_supported, inactivity_days) =
+        let (site_id, _site_name, preset_mode, checkin_supported, _inactivity_days) =
             if let Some(ref pt_src) = pt_src_opt {
                 (
                     pt_src.preset().id.clone(),
@@ -3797,32 +3914,49 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
         let want_checkin =
             inst.enabled && should_run_pt_auto_checkin(inst, checkin_supported, &preset_mode);
 
+        let prev_entry =
+            ensure_pt_keepalive_site_entry(&mut persisted, &inst.id, &site_id, &now_iso).clone();
+        let next_ka_at_prev = prev_entry.next_keepalive_at.trim().to_owned();
+        let last_ck_date_prev = prev_entry.last_checkin_date.trim().to_owned();
+        let next_ck_at_prev = prev_entry.next_checkin_at.trim().to_owned();
+
         if let Some(ref pt_src) = pt_src_opt
             && (want_keepalive || want_checkin)
         {
             let keepalive_due = want_keepalive
                 && has_cookie
-                && (force_all || parse_rfc3339_utc(&next_ka_at).is_none_or(|dt| now >= dt));
+                && (force_all || parse_rfc3339_utc(&next_ka_at_prev).is_none_or(|dt| now >= dt));
             let checkin_due = want_checkin
                 && has_cookie
                 && (force_all
-                    || (last_ck_date != today
-                        && parse_rfc3339_utc(&next_ck_at).is_none_or(|dt| now >= dt)));
+                    || (last_ck_date_prev != today
+                        && parse_rfc3339_utc(&next_ck_at_prev).is_none_or(|dt| now >= dt)));
 
             let mut checkin_allowed = checkin_due;
             if keepalive_due {
                 let ka_res = state.pt_keepalive.run_keepalive(pt_src).await;
                 if !ka_res.skipped {
                     keepalive_runs += 1;
-                    last_ka_at = if !ka_res.checked_at.trim().is_empty() {
+                    let rec = ensure_pt_keepalive_site_entry(
+                        &mut persisted,
+                        &inst.id,
+                        &site_id,
+                        &now_iso,
+                    );
+                    rec.last_keepalive_at = if !ka_res.checked_at.trim().is_empty() {
                         ka_res.checked_at.clone()
                     } else {
                         now_iso.clone()
                     };
-                    last_ka_status = ka_res.status.clone();
-                    last_ka_message = ka_res.message.clone();
+                    rec.last_keepalive_status = ka_res.status.clone();
+                    rec.last_keepalive_message = ka_res.message.clone();
+                    rec.status = ka_res.status.clone();
                     if ka_res.ok {
-                        next_ka_at = (now + ChronoDuration::days(interval_days)).to_rfc3339();
+                        rec.next_keepalive_at =
+                            (now + ChronoDuration::days(interval_days)).to_rfc3339();
+                        rec.total_keepalives = rec.total_keepalives.saturating_add(1);
+                        rec.consecutive_failures = 0;
+                        rec.last_error.clear();
                         state.emit_system_log(
                             "info",
                             "pt",
@@ -3839,7 +3973,9 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
                                 &ka_res.mode,
                             );
                     } else {
-                        next_ka_at = (now + ChronoDuration::hours(12)).to_rfc3339();
+                        rec.next_keepalive_at = (now + ChronoDuration::hours(12)).to_rfc3339();
+                        rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+                        rec.last_error = ka_res.message.clone();
                         checkin_allowed = false;
                         state.emit_system_log(
                             "warn",
@@ -3860,24 +3996,34 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
             if checkin_allowed {
                 let ck_res = state.pt_keepalive.run_checkin(pt_src).await;
                 checkin_runs += 1;
-                last_ck_at = if !ck_res.checked_at.trim().is_empty() {
+                let rec =
+                    ensure_pt_keepalive_site_entry(&mut persisted, &inst.id, &site_id, &now_iso);
+                rec.last_checkin_at = if !ck_res.checked_at.trim().is_empty() {
                     ck_res.checked_at.clone()
                 } else {
                     now_iso.clone()
                 };
-                last_ck_status = ck_res.status.clone();
-                last_ck_message = ck_res.message.clone();
+                rec.last_checkin_status = ck_res.status.clone();
+                rec.last_checkin_message = ck_res.message.clone();
                 if ck_res.points_delta > 0 {
-                    last_points_delta = i64::from(ck_res.points_delta);
+                    rec.last_points_delta = i64::from(ck_res.points_delta);
                 }
                 if ck_res.consecutive_signin > 0 {
-                    checkin_streak = i64::from(ck_res.consecutive_signin);
+                    rec.checkin_streak = i64::from(ck_res.consecutive_signin);
                 }
                 if ck_res.ok || ck_res.already_signed {
-                    last_ck_date = today.clone();
-                    next_ck_at = (now + ChronoDuration::hours(24)).to_rfc3339();
+                    rec.last_checkin_date = today.clone();
+                    rec.next_checkin_at = (now + ChronoDuration::hours(24)).to_rfc3339();
+                    rec.total_checkins = rec.total_checkins.saturating_add(1);
+                    rec.consecutive_failures = 0;
+                    rec.last_error.clear();
+                    if rec.status.is_empty() || matches!(rec.status.as_str(), "cookie_expired" | "challenge") {
+                        rec.status = "ok".to_owned();
+                    }
                 } else {
-                    next_ck_at = (now + ChronoDuration::hours(6)).to_rfc3339();
+                    rec.next_checkin_at = (now + ChronoDuration::hours(6)).to_rfc3339();
+                    rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+                    rec.last_error = ck_res.message.clone();
                 }
                 let level = if ck_res.ok { "info" } else { "warn" };
                 state.emit_system_log(
@@ -3892,6 +4038,17 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
             }
         }
 
+        let (last_ka_status, last_ck_status) = persisted
+            .sites
+            .get(&inst.id)
+            .map(|r| {
+                (
+                    r.last_keepalive_status.as_str(),
+                    r.last_checkin_status.as_str(),
+                )
+            })
+            .unwrap_or(("", ""));
+
         let health = if !inst.enabled {
             "disabled"
         } else if last_ka_status == "cookie_expired" || last_ck_status == "cookie_expired" {
@@ -3901,7 +4058,7 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
         } else if preset_mode != "manual_only" && !has_cookie {
             "no_cookie"
         } else if matches!(
-            last_ka_status.as_str(),
+            last_ka_status,
             "error" | "announcement_pending" | "rate_limited"
         ) {
             "warning"
@@ -3909,58 +4066,22 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
             "ok"
         };
 
-        let instance_name = if !inst.name.trim().is_empty() {
-            inst.name.trim().to_owned()
-        } else {
-            site_name.clone()
-        };
+        if let Some(rec) = persisted.sites.get_mut(&inst.id)
+            && rec.status.is_empty()
+        {
+            rec.status = health.to_owned();
+        }
 
-        items_out.push(json!({
-            "instance_id": inst.id,
-            "instance_name": instance_name,
-            "site_id": site_id,
-            "site_name": site_name,
-            "base_url": inst.base_url.trim(),
-            "enabled": inst.enabled,
-            "has_cookie": has_cookie,
-            "keepalive_mode": preset_mode,
-            "keepalive_enabled": want_keepalive,
-            "keepalive_interval_days": interval_days,
-            "auto_checkin": want_checkin,
-            "checkin_supported": checkin_supported,
-            "inactivity_days": inactivity_days,
-            "health": health,
-            "last_keepalive_at": last_ka_at,
-            "last_keepalive_status": last_ka_status,
-            "last_keepalive_message": last_ka_message,
-            "next_keepalive_at": next_ka_at,
-            "last_checkin_at": last_ck_at,
-            "last_checkin_date": last_ck_date,
-            "last_checkin_status": last_ck_status,
-            "last_checkin_message": last_ck_message,
-            "next_checkin_at": next_ck_at,
-            "checkin_streak": checkin_streak,
-            "last_points_delta": last_points_delta,
-        }));
-    }
-
-    let mut enabled_cnt = 0usize;
-    let mut ok_cnt = 0usize;
-    let mut need_attention = 0usize;
-    let mut expired_or_challenge = 0usize;
-    let mut manual_only = 0usize;
-    let mut auto_checkin_enabled = 0usize;
-    for it in &items_out {
-        if it.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+        if inst.enabled {
             enabled_cnt += 1;
         }
-        if it.get("keepalive_mode").and_then(Value::as_str) == Some("manual_only") {
+        if preset_mode == "manual_only" {
             manual_only += 1;
         }
-        if it.get("auto_checkin").and_then(Value::as_bool).unwrap_or(false) {
+        if want_checkin {
             auto_checkin_enabled += 1;
         }
-        match it.get("health").and_then(Value::as_str).unwrap_or("") {
+        match health {
             "ok" => ok_cnt += 1,
             "cookie_expired" | "challenge" => {
                 expired_or_challenge += 1;
@@ -3974,7 +4095,7 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
     }
 
     let summary = json!({
-        "total": items_out.len(),
+        "total": total_cnt,
         "enabled": enabled_cnt,
         "ok": ok_cnt,
         "need_attention": need_attention,
@@ -3982,56 +4103,234 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
         "manual_only": manual_only,
         "auto_checkin_enabled": auto_checkin_enabled,
     });
-    let persisted_payload = json!({
-        "summary": summary,
-        "items": items_out,
-        "last_run_at": now_iso,
-        "keepalive_runs": keepalive_runs,
-        "checkin_runs": checkin_runs,
-    });
-    if let Ok(raw) = serde_json::to_string(&persisted_payload)
-        && let Err(e) = state
-            .store
-            .set_internal_state_json(STATE_KEY_PT_KEEPALIVE, &raw)
-            .await
-    {
-        warn!(error = %e, "failed to persist pt_keepalive_status");
-    }
+    persisted.last_summary = Some(summary);
+    persisted.last_run_at = now_iso;
+    persisted.keepalive_runs = keepalive_runs;
+    persisted.checkin_runs = checkin_runs;
+    save_pt_keepalive_persisted_state(state, &mut persisted).await;
 
     (keepalive_runs, checkin_runs)
 }
 
+/// Authoritative per-site persisted status for `"pt_rss_autofill_state"` shared between the
+/// background scheduler and `/api/pt/rss/*` HTTP endpoints (Wave 22 D4-P1-2).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PtRssSiteAutofillState {
-    pub instance_id: String,
-    pub site_id: String,
-    pub site_name: String,
+pub(crate) struct PtRssSiteStatus {
     #[serde(default)]
-    pub effective_rss_url: String,
+    pub instance_id: String,
+    #[serde(default, alias = "site_name")]
+    pub instance_name: String,
+    #[serde(default)]
+    pub site_id: String,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default, alias = "passkey_discovered")]
+    pub discovered: bool,
+    #[serde(default)]
+    pub has_passkey: bool,
+    #[serde(default)]
+    pub feed_channel: String,
+    #[serde(default, alias = "effective_rss_url")]
+    pub effective_rss_url_masked: String,
     #[serde(default)]
     pub auto_rss_url: String,
     #[serde(default)]
-    pub passkey_discovered: bool,
+    pub last_discover_at: String,
+    #[serde(default, alias = "last_fetched_at")]
+    pub last_fetch_at: String,
     #[serde(default)]
-    pub last_fetched_at: String,
+    pub last_poll_at: String,
+    #[serde(default, alias = "item_count")]
+    pub last_item_count: usize,
     #[serde(default)]
-    pub item_count: usize,
+    pub last_items_count: usize,
+    #[serde(default, alias = "new_items")]
+    pub last_new_count: usize,
     #[serde(default)]
-    pub new_items: usize,
-    #[serde(default)]
-    pub seen_guids: Vec<String>,
+    pub last_status: String,
     #[serde(default)]
     pub last_error: String,
+    #[serde(default)]
+    pub last_etag: String,
+    #[serde(default)]
+    pub last_modified: String,
+    #[serde(default, alias = "seen_guids")]
+    pub seen_keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PtRssAutofillPersistedState {
+/// Authoritative persisted state for `"pt_rss_autofill_state"` (Wave 22 D4-P1-2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PtRssPersistedState {
     #[serde(default = "default_state_version")]
     pub version: u32,
     #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
     pub last_run_at: String,
     #[serde(default)]
-    pub sites: BTreeMap<String, PtRssSiteAutofillState>,
+    pub last_discover_at: String,
+    #[serde(default, alias = "seen_guids")]
+    pub seen_keys: Vec<String>,
+    #[serde(default)]
+    pub sites: BTreeMap<String, PtRssSiteStatus>,
+    #[serde(default)]
+    pub items: Vec<PtRssFeedItem>,
+}
+
+impl Default for PtRssPersistedState {
+    fn default() -> Self {
+        Self {
+            version: default_state_version(),
+            updated_at: String::new(),
+            last_run_at: String::new(),
+            last_discover_at: String::new(),
+            seen_keys: Vec::new(),
+            sites: BTreeMap::new(),
+            items: Vec::new(),
+        }
+    }
+}
+
+pub(crate) type PtRssAutofillPersistedState = PtRssPersistedState;
+
+pub(crate) fn mask_pt_rss_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            let masked_val = if matches!(
+                lower.as_str(),
+                "passkey"
+                    | "sign"
+                    | "token"
+                    | "authkey"
+                    | "apikey"
+                    | "api_key"
+                    | "key"
+                    | "rsskey"
+                    | "secret"
+            ) {
+                "***".to_owned()
+            } else {
+                v.into_owned()
+            };
+            (k.into_owned(), masked_val)
+        })
+        .collect();
+    if !pairs.is_empty() {
+        parsed.set_query(None);
+        let mut qp = parsed.query_pairs_mut();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+pub(crate) fn pt_rss_item_dedupe_key(item: &PtRssFeedItem) -> String {
+    if !item.info_hash.trim().is_empty() {
+        return format!("ih:{}", item.info_hash.trim().to_ascii_lowercase());
+    }
+    if !item.guid.trim().is_empty() {
+        return format!("guid:{}:{}", item.site_id.trim(), item.guid.trim());
+    }
+    if !item.torrent_url.trim().is_empty() {
+        return format!("url:{}", item.torrent_url.trim());
+    }
+    format!(
+        "title:{}:{}",
+        item.site_id.trim().to_ascii_lowercase(),
+        item.title.trim().to_ascii_lowercase()
+    )
+}
+
+pub(crate) fn pt_rss_item_is_seen(item: &PtRssFeedItem, seen_set: &HashSet<String>) -> bool {
+    let key = pt_rss_item_dedupe_key(item);
+    if seen_set.contains(&key) {
+        return true;
+    }
+    // Backward compatibility with legacy scheduler `seen_guids` (bare guid / info_hash / title).
+    let guid = item.guid.trim();
+    if !guid.is_empty() && seen_set.contains(guid) {
+        return true;
+    }
+    let ih = item.info_hash.trim().to_ascii_lowercase();
+    if !ih.is_empty() && seen_set.contains(&ih) {
+        return true;
+    }
+    let title = item.title.trim();
+    !title.is_empty() && seen_set.contains(title)
+}
+
+pub(crate) fn parse_pt_rss_persisted_state(raw: &str) -> PtRssPersistedState {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PtRssPersistedState::default();
+    }
+    let mut persisted =
+        serde_json::from_str::<PtRssPersistedState>(trimmed).unwrap_or_default();
+    let mut seen_set: HashSet<String> = persisted.seen_keys.iter().cloned().collect();
+    for site in persisted.sites.values_mut() {
+        if site.last_poll_at.is_empty() && !site.last_fetch_at.is_empty() {
+            site.last_poll_at = site.last_fetch_at.clone();
+        } else if site.last_fetch_at.is_empty() && !site.last_poll_at.is_empty() {
+            site.last_fetch_at = site.last_poll_at.clone();
+        }
+        if site.last_item_count == 0 && site.last_items_count > 0 {
+            site.last_item_count = site.last_items_count;
+        } else if site.last_items_count == 0 && site.last_item_count > 0 {
+            site.last_items_count = site.last_item_count;
+        }
+        for k in &site.seen_keys {
+            let kt = k.trim();
+            if !kt.is_empty() && seen_set.insert(kt.to_owned()) {
+                persisted.seen_keys.push(kt.to_owned());
+            }
+        }
+    }
+    if persisted.seen_keys.len() > 4000 {
+        let excess = persisted.seen_keys.len() - 4000;
+        persisted.seen_keys.drain(0..excess);
+    }
+    persisted
+}
+
+pub(crate) async fn load_pt_rss_persisted_state(state: &AppState) -> PtRssPersistedState {
+    match state
+        .store
+        .get_internal_state_json(STATE_KEY_PT_RSS_AUTOFILL)
+        .await
+    {
+        Ok(Some(raw)) if !raw.trim().is_empty() => parse_pt_rss_persisted_state(&raw),
+        _ => PtRssPersistedState::default(),
+    }
+}
+
+pub(crate) async fn save_pt_rss_persisted_state(
+    state: &AppState,
+    persisted: &mut PtRssPersistedState,
+) {
+    persisted.version = default_state_version();
+    persisted.updated_at = Utc::now().to_rfc3339();
+    if let Ok(raw) = serde_json::to_string(persisted)
+        && let Err(e) = state
+            .store
+            .set_internal_state_json(STATE_KEY_PT_RSS_AUTOFILL, &raw)
+            .await
+    {
+        warn!(error = %e, "failed to persist pt_rss_autofill_state");
+    }
 }
 
 fn build_pt_rss_http_client(proxy: Option<&str>, insecure_tls: bool) -> reqwest::Client {
@@ -4054,7 +4353,8 @@ fn build_pt_rss_http_client(proxy: Option<&str>, insecure_tls: bool) -> reqwest:
 /// - Auto-discovers NexusPHP passkey + `auto_rss_url` for enabled PT instances missing an RSS URL
 ///   (persisting discovered fields without overriding custom `rss_url`).
 /// - Fetches & parses RSS feeds via `hexgate_sources::fetch_pt_rss_feed`.
-/// - Persists discovered/fetched state to `pt_rss_autofill_state` in SQLite internal state.
+/// - Persists discovered/fetched state to `pt_rss_autofill_state` in SQLite internal state using
+///   the unified `PtRssPersistedState` schema shared with `/api/pt/rss/*` (Wave 22 D4-P1-2).
 /// - Optionally matches newly discovered feed items against active subscriptions with gaps.
 pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> {
     let _guard = state.pt_rss_lock.lock().await;
@@ -4067,20 +4367,41 @@ pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> 
     let state_dir = state.data_dir().join("plugins").join("state");
     let now_iso = Utc::now().to_rfc3339();
 
-    let mut persisted: PtRssAutofillPersistedState = state
+    let (max_cached_items, redact_passkey) = state
         .store
-        .get_internal_state_json(STATE_KEY_PT_RSS_AUTOFILL)
+        .get_internal_state_json(STATE_KEY_PT_RSS_CONFIG)
         .await
         .ok()
         .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|v| {
+            let max_c = v
+                .get("max_cached_items")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(10, 1000))
+                .unwrap_or(300);
+            let redact = v
+                .get("redact_passkey")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            (max_c, redact)
+        })
+        .unwrap_or((300, true));
+
+    let mut persisted = load_pt_rss_persisted_state(state).await;
+    let mut seen_set: HashSet<String> = persisted.seen_keys.iter().cloned().collect();
+    for s in persisted.sites.values() {
+        for k in &s.seen_keys {
+            seen_set.insert(k.clone());
+        }
+    }
 
     let mut sites_checked = 0usize;
     let mut discovered_count = 0usize;
     let mut fetched_items_total = 0usize;
     let mut new_items_total = 0usize;
     let mut new_source_items: Vec<(String, String, SourceItem)> = Vec::new();
+    let mut newly_cached_items: Vec<PtRssFeedItem> = Vec::new();
     let mut discovered_config_updates: Vec<(String, String, String)> = Vec::new();
 
     for inst in instances
@@ -4097,29 +4418,47 @@ pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> 
         } else {
             site_id.clone()
         };
+        let driver = {
+            let d = plugin_extra_string(inst, "driver");
+            if !d.is_empty() {
+                d
+            } else if inst.plugin_type.eq_ignore_ascii_case("torznab") {
+                "torznab".to_owned()
+            } else {
+                "nexusphp".to_owned()
+            }
+        };
 
         let mut site_state = persisted
             .sites
             .get(&inst.id)
             .cloned()
-            .unwrap_or_else(|| PtRssSiteAutofillState {
+            .unwrap_or_else(|| PtRssSiteStatus {
                 instance_id: inst.id.clone(),
+                instance_name: site_name.clone(),
                 site_id: site_id.clone(),
-                site_name: site_name.clone(),
+                driver: driver.clone(),
+                enabled: inst.enabled,
                 ..Default::default()
             });
+        site_state.instance_id = inst.id.clone();
+        site_state.instance_name = site_name.clone();
         site_state.site_id = site_id.clone();
-        site_state.site_name = site_name.clone();
+        site_state.driver = driver;
+        site_state.enabled = inst.enabled;
 
         let custom_rss = plugin_extra_string(inst, "rss_url");
         let existing_auto_rss = plugin_extra_string(inst, "auto_rss_url");
-        let mut effective_rss = if !custom_rss.is_empty() {
-            custom_rss.clone()
+        let (mut effective_rss, mut feed_channel) = if !custom_rss.is_empty() {
+            (custom_rss.clone(), "custom_rss".to_owned())
         } else if !existing_auto_rss.is_empty() {
-            existing_auto_rss.clone()
+            (existing_auto_rss.clone(), "auto_rss".to_owned())
         } else {
-            String::new()
+            (String::new(), "web".to_owned())
         };
+        if !existing_auto_rss.is_empty() {
+            site_state.auto_rss_url = mask_pt_rss_url_credentials(&existing_auto_rss);
+        }
 
         let has_cred = !inst.token.trim().is_empty()
             || !plugin_extra_string(inst, "cookie").is_empty()
@@ -4130,12 +4469,19 @@ pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> 
                 build_pt_source_from_instance(state, inst, &state_dir, global_proxy.as_deref())
         {
             let disc = pt_src.discover_rss(false).await;
+            site_state.supported = disc.supported;
+            site_state.last_discover_at = now_iso.clone();
             if disc.supported && (!disc.passkey.is_empty() || !disc.auto_rss_url.is_empty()) {
                 discovered_count += 1;
-                site_state.passkey_discovered = !disc.passkey.is_empty();
+                site_state.discovered = true;
+                site_state.has_passkey = !disc.passkey.is_empty()
+                    || !plugin_extra_string(inst, "passkey").is_empty();
+                if !disc.feed_channel.trim().is_empty() {
+                    feed_channel = disc.feed_channel.clone();
+                }
                 if !disc.auto_rss_url.is_empty() {
                     effective_rss = disc.auto_rss_url.clone();
-                    site_state.auto_rss_url = redact_url_sensitive_params(&disc.auto_rss_url);
+                    site_state.auto_rss_url = mask_pt_rss_url_credentials(&disc.auto_rss_url);
                 }
                 discovered_config_updates.push((
                     inst.id.clone(),
@@ -4145,11 +4491,17 @@ pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> 
             }
         }
 
+        site_state.has_passkey =
+            site_state.has_passkey || !plugin_extra_string(inst, "passkey").is_empty();
+        site_state.feed_channel = feed_channel;
+
         if effective_rss.is_empty() {
+            site_state.last_status = "no_rss_url".into();
             persisted.sites.insert(inst.id.clone(), site_state);
             continue;
         }
-        site_state.effective_rss_url = redact_url_sensitive_params(&effective_rss);
+        site_state.supported = true;
+        site_state.effective_rss_url_masked = mask_pt_rss_url_credentials(&effective_rss);
 
         let inst_proxy = {
             let p = plugin_extra_string(inst, "proxy_url");
@@ -4169,34 +4521,44 @@ pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> 
             Ok(feed_items) => {
                 let site_fetched = feed_items.len();
                 fetched_items_total += site_fetched;
-                let mut seen: HashSet<String> = site_state.seen_guids.iter().cloned().collect();
                 let mut site_new = 0usize;
                 for it in feed_items {
-                    let dedup_key = if !it.guid.trim().is_empty() {
-                        it.guid.trim().to_owned()
-                    } else if !it.info_hash.trim().is_empty() {
-                        it.info_hash.trim().to_ascii_lowercase()
-                    } else {
-                        it.title.trim().to_owned()
-                    };
-                    if dedup_key.is_empty() || !seen.insert(dedup_key.clone()) {
+                    if pt_rss_item_is_seen(&it, &seen_set) {
                         continue;
                     }
-                    site_state.seen_guids.push(dedup_key);
+                    let dedup_key = pt_rss_item_dedupe_key(&it);
+                    if dedup_key.is_empty() || !seen_set.insert(dedup_key.clone()) {
+                        continue;
+                    }
+                    persisted.seen_keys.push(dedup_key.clone());
+                    site_state.seen_keys.push(dedup_key);
                     site_new += 1;
                     new_items_total += 1;
+
+                    let mut cached = it.clone();
+                    if redact_passkey {
+                        cached.torrent_url = mask_pt_rss_url_credentials(&cached.torrent_url);
+                        cached.detail_url = mask_pt_rss_url_credentials(&cached.detail_url);
+                    }
+                    newly_cached_items.push(cached);
                     new_source_items.push((inst.id.clone(), "pt".to_owned(), it.into_source_item()));
                 }
-                if site_state.seen_guids.len() > 200 {
-                    let drop_n = site_state.seen_guids.len() - 200;
-                    site_state.seen_guids.drain(0..drop_n);
+                if site_state.seen_keys.len() > 200 {
+                    let drop_n = site_state.seen_keys.len() - 200;
+                    site_state.seen_keys.drain(0..drop_n);
                 }
-                site_state.item_count = site_fetched;
-                site_state.new_items = site_new;
-                site_state.last_fetched_at = now_iso.clone();
+                site_state.last_item_count = site_fetched;
+                site_state.last_items_count = site_fetched;
+                site_state.last_new_count = site_new;
+                site_state.last_fetch_at = now_iso.clone();
+                site_state.last_poll_at = now_iso.clone();
+                site_state.last_status = "ok".into();
                 site_state.last_error.clear();
             }
             Err(e) => {
+                site_state.last_fetch_at = now_iso.clone();
+                site_state.last_poll_at = now_iso.clone();
+                site_state.last_status = "error".into();
                 site_state.last_error = e.to_string();
                 warn!(
                     instance_id = %inst.id,
@@ -4269,16 +4631,21 @@ pub(crate) async fn run_pt_rss_autofill_pass(state: &AppState) -> Result<Value> 
         matched_dispatches = dispatched;
     }
 
-    persisted.version = 1;
-    persisted.last_run_at = now_iso.clone();
-    if let Ok(raw) = serde_json::to_string(&persisted)
-        && let Err(e) = state
-            .store
-            .set_internal_state_json(STATE_KEY_PT_RSS_AUTOFILL, &raw)
-            .await
-    {
-        warn!(error = %e, "failed to persist pt_rss_autofill_state");
+    if !newly_cached_items.is_empty() {
+        let mut merged = newly_cached_items;
+        merged.append(&mut persisted.items);
+        merged.truncate(max_cached_items);
+        persisted.items = merged;
     }
+    if persisted.seen_keys.len() > 4000 {
+        let excess = persisted.seen_keys.len() - 4000;
+        persisted.seen_keys.drain(0..excess);
+    }
+    persisted.last_run_at = now_iso.clone();
+    if discovered_count > 0 {
+        persisted.last_discover_at = now_iso.clone();
+    }
+    save_pt_rss_persisted_state(state, &mut persisted).await;
 
     if discovered_count > 0 || new_items_total > 0 || matched_dispatches > 0 {
         state.emit_system_log(
@@ -5120,28 +5487,7 @@ fn is_115_driver_name(state: &AppState, name: &str) -> bool {
 }
 
 fn strm_task_matches_driver(state: &AppState, task: &StrmTaskConfig, driver_hint: &str) -> bool {
-    let hint = driver_hint.trim();
-    let task_drv = if !task.storage_name.trim().is_empty() {
-        task.storage_name.trim()
-    } else {
-        task.storage_type.trim()
-    };
-    let hint_is_generic_115 = hint.is_empty()
-        || hint.eq_ignore_ascii_case("115")
-        || hint.eq_ignore_ascii_case("p115")
-        || hint.eq_ignore_ascii_case("dual115");
-    let task_is_generic_115 = task_drv.is_empty()
-        || task_drv.eq_ignore_ascii_case("115")
-        || task_drv.eq_ignore_ascii_case("p115")
-        || task_drv.eq_ignore_ascii_case("dual115");
-
-    if hint_is_generic_115 {
-        return is_115_driver_name(state, task_drv);
-    }
-    if task_is_generic_115 {
-        return is_115_driver_name(state, hint);
-    }
-    task_drv.eq_ignore_ascii_case(hint)
+    crate::state::strm_task_matches_organizer_driver(state, task, driver_hint)
 }
 
 fn path_under_cloud_root(path: &str, root: &str) -> bool {
@@ -5254,7 +5600,16 @@ async fn run_targeted_strm_for_paths(
         let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
         let scope = binding_scope_for_strm_task(idx);
         let binding_gen = state.store.get_binding_generation(&scope).await.unwrap_or(0);
+        let acct_key = resolve_strm_account_key(state, &effective_task, driver.as_ref());
+        let effective_out = effective_strm_output_dir(&effective_task, &strm_cfg);
         let opts = StrmRunOptions {
+            account_key: Some(acct_key.clone()),
+            baseline_task_key: Some(scoped_baseline_task_key_for_task(
+                &acct_key,
+                &effective_task.name,
+                &effective_task.path,
+                &effective_out,
+            )),
             system_host: system_host.clone(),
             redirect_port: 0,
             ..Default::default()
@@ -7959,12 +8314,115 @@ pub(crate) struct ServerWashCleanupBackend {
     pub(crate) state: AppState,
 }
 
-/// Resolve a cloud file's live metadata (`VfsFile`, including `id` and `size`) via
-/// `driver.get_dir_by_path(parent)` + `driver.search_file_in_dir(&dir.id, filename)`.
+/// Extract the 115 pickcode from a synthetic `"pickcode:<pc>"` remote reference (case-insensitive).
+fn parse_pickcode_remote_ref(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"pickcode:"))
+    {
+        let pc = trimmed[9..].trim();
+        if !pc.is_empty() {
+            return Some(pc);
+        }
+    }
+    None
+}
+
+/// Resolve a cloud file's live metadata (`VfsFile`, including `id` and `size`).
+/// - When `remote_path` starts with `pickcode:<pc>` (case-insensitive; Wave 22 D1-P1-2),
+///   resolves via local `remote_file_cache` -> `files` -> 115 driver `get_file_info_by_pick_code(pc)`
+///   (and backfills real `path` when available), NEVER routing `"pickcode:<pc>"` into
+///   `normalize_cloud_path` / root `"/"` search.
+/// - Otherwise resolves via `driver.get_dir_by_path(parent)` + `driver.search_file_in_dir(&dir.id, filename)`.
 async fn resolve_remote_file_by_path(
+    state: &AppState,
+    driver_name: &str,
     driver: &dyn StorageDriver,
     remote_path: &str,
 ) -> Result<VfsFile> {
+    if let Some(pc) = parse_pickcode_remote_ref(remote_path) {
+        let mut real_path = String::new();
+        if let Ok(Some(row)) = state.store.get_remote_file_by_pick_code(pc).await {
+            if !row.path.trim().is_empty() {
+                real_path = normalize_cloud_path(&row.path);
+            }
+            if !row.file_id.trim().is_empty() {
+                return Ok(VfsFile {
+                    id: row.file_id.trim().to_owned(),
+                    parent_id: row.parent_id,
+                    name: row.name,
+                    path: real_path,
+                    size: row.size,
+                    is_dir: row.is_dir,
+                    pick_code: pc.to_owned(),
+                    sha1: row.sha1,
+                    ..Default::default()
+                });
+            }
+        }
+        if let Ok(Some(file_row)) = state.store.get_file_by_pick_code(pc).await {
+            if real_path.is_empty() && !file_row.path.trim().is_empty() {
+                real_path = normalize_cloud_path(&file_row.path);
+            }
+            if !file_row.fid.trim().is_empty() {
+                return Ok(VfsFile {
+                    id: file_row.fid.trim().to_owned(),
+                    parent_id: file_row.cid,
+                    name: file_row.name,
+                    path: real_path,
+                    size: file_row.size,
+                    is_dir: file_row.is_dir != 0,
+                    pick_code: pc.to_owned(),
+                    sha1: file_row.sha1,
+                    thumb_url: file_row.thumb_url,
+                    ..Default::default()
+                });
+            }
+        }
+        if real_path.is_empty()
+            && let Ok(Some((mapped_path,))) = sqlx::query_as::<_, (String,)>(
+                "SELECT path FROM path_pickcode WHERE pick_code = ? ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(pc)
+            .fetch_optional(state.store.pool())
+            .await
+            && !mapped_path.trim().is_empty()
+        {
+            real_path = normalize_cloud_path(&mapped_path);
+        }
+
+        let clean_drv = normalize_storage_id(driver_name).trim().to_owned();
+        let is_generic_115 = clean_drv.is_empty()
+            || clean_drv.eq_ignore_ascii_case("115")
+            || clean_drv.eq_ignore_ascii_case("p115")
+            || clean_drv.eq_ignore_ascii_case("pan115")
+            || clean_drv.eq_ignore_ascii_case("default");
+        let p115_driver = if is_generic_115 {
+            state.pool115.primary_driver()
+        } else {
+            state.resolve_115_driver_strict(&clean_drv)
+        };
+        if let Some(d115) = p115_driver {
+            let mut f = d115.get_file_info_by_pick_code(pc).await?;
+            if !f.id.trim().is_empty() {
+                if f.pick_code.trim().is_empty() {
+                    f.pick_code = pc.to_owned();
+                }
+                if f.path.trim().is_empty() && !real_path.is_empty() {
+                    f.path = real_path;
+                } else if !f.path.trim().is_empty() {
+                    f.path = normalize_cloud_path(&f.path);
+                }
+                return Ok(f);
+            }
+        }
+        return Err(HexError::NotFound(format!(
+            "failed to resolve remote file from pickcode: {pc}"
+        )));
+    }
+
     let norm = normalize_cloud_path(remote_path);
     let Some((parent, name)) = norm.rsplit_once('/') else {
         return Err(HexError::InvalidInput(format!(
@@ -8078,7 +8536,7 @@ impl WashCleanupBackend for ServerWashCleanupBackend {
                         "解析洗版回收存储驱动失败: {storage}"
                     )));
                 };
-                let entry = resolve_remote_file_by_path(driver.as_ref(), &norm_path)
+                let entry = resolve_remote_file_by_path(&state, &storage, driver.as_ref(), &norm_path)
                     .await
                     .map_err(|e| {
                         HexError::NotFound(format!(
@@ -8093,7 +8551,8 @@ impl WashCleanupBackend for ServerWashCleanupBackend {
                 && !req.old_remote_path.trim().is_empty()
                 && norm_path != "/"
                 && let Some(driver) = driver_opt.as_ref()
-                && let Ok(entry) = resolve_remote_file_by_path(driver.as_ref(), &norm_path).await
+                && let Ok(entry) =
+                    resolve_remote_file_by_path(&state, &storage, driver.as_ref(), &norm_path).await
                 && entry.size > 0
             {
                 size_bytes = entry.size;
@@ -8127,7 +8586,8 @@ impl WashCleanupBackend for ServerWashCleanupBackend {
                 let mut new_file_id: Option<String> = None;
                 if let Some(driver) = driver_opt.as_ref()
                     && let Ok(new_entry) =
-                        resolve_remote_file_by_path(driver.as_ref(), &new_norm_path).await
+                        resolve_remote_file_by_path(&state, &storage, driver.as_ref(), &new_norm_path)
+                            .await
                 {
                     let nid = new_entry.id.trim().to_owned();
                     if !nid.is_empty() {
@@ -11818,34 +12278,37 @@ fn resolve_local_strm_paths_for_deletion(
         }
     }
 
-    let norm_remote = normalize_cloud_path(remote_path);
-    if !norm_remote.is_empty() && norm_remote != "/" {
-        for task in &strm_cfg.tasks {
-            if !driver_name.trim().is_empty()
-                && !task.storage_name.trim().is_empty()
-                && !task.storage_name.trim().eq_ignore_ascii_case(driver_name.trim())
-            {
-                continue;
-            }
-            let out_dir = effective_strm_output_dir(task, strm_cfg);
-            if out_dir.trim().is_empty() {
-                continue;
-            }
-            let root = normalize_cloud_path(&task.path);
-            if path_under_cloud_root(&norm_remote, &root) {
-                if let Ok(Some((_, local_p))) = resolve_strm_output_path(
-                    Path::new(&out_dir),
-                    &norm_remote,
-                    &root,
-                    task.strip_prefix,
-                ) {
-                    push_unique(local_p);
-                }
-                if root != "/"
-                    && let Ok(Some((_, full_local_p))) =
-                        resolve_strm_output_path(Path::new(&out_dir), &norm_remote, "/", 0)
+    // Skip meaningless `resolve_strm_output_path("/pickcode:<pc>")` for synthetic pickcode refs.
+    if parse_pickcode_remote_ref(remote_path).is_none() {
+        let norm_remote = normalize_cloud_path(remote_path);
+        if !norm_remote.is_empty() && norm_remote != "/" {
+            for task in &strm_cfg.tasks {
+                if !driver_name.trim().is_empty()
+                    && !task.storage_name.trim().is_empty()
+                    && !task.storage_name.trim().eq_ignore_ascii_case(driver_name.trim())
                 {
-                    push_unique(full_local_p);
+                    continue;
+                }
+                let out_dir = effective_strm_output_dir(task, strm_cfg);
+                if out_dir.trim().is_empty() {
+                    continue;
+                }
+                let root = normalize_cloud_path(&task.path);
+                if path_under_cloud_root(&norm_remote, &root) {
+                    if let Ok(Some((_, local_p))) = resolve_strm_output_path(
+                        Path::new(&out_dir),
+                        &norm_remote,
+                        &root,
+                        task.strip_prefix,
+                    ) {
+                        push_unique(local_p);
+                    }
+                    if root != "/"
+                        && let Ok(Some((_, full_local_p))) =
+                            resolve_strm_output_path(Path::new(&out_dir), &norm_remote, "/", 0)
+                    {
+                        push_unique(full_local_p);
+                    }
                 }
             }
         }
@@ -11860,11 +12323,16 @@ async fn cleanup_caches_and_strm_for_purged_deletion(
     state: &AppState,
     cfg: &HexgateConfig,
     item: &PendingDeletionRow,
-    cached_pick_code: Option<&str>,
+    cached_pick_codes: &[String],
 ) -> Vec<String> {
-    let norm_path = normalize_cloud_path(&item.remote_path);
+    let inline_pick_code = parse_pickcode_remote_ref(&item.remote_path);
+    let norm_path = if inline_pick_code.is_some() {
+        String::new()
+    } else {
+        normalize_cloud_path(&item.remote_path)
+    };
 
-    // 1. Clean `path_pickcode` by BOTH path and pick_code, and evict 115 direct-link cache.
+    // 1. Clean `path_pickcode` by BOTH path and pick_code(s), and evict 115 direct-link cache.
     if !norm_path.is_empty() && norm_path != "/" {
         let _ = state.store.delete_path_pickcode_by_path(&norm_path).await;
         if let Some(trimmed) = norm_path.strip_prefix('/')
@@ -11873,7 +12341,15 @@ async fn cleanup_caches_and_strm_for_purged_deletion(
             let _ = state.store.delete_path_pickcode_by_path(trimmed).await;
         }
     }
-    if let Some(pc) = cached_pick_code.map(str::trim).filter(|s| !s.is_empty()) {
+    let mut pick_codes_to_clean: BTreeSet<String> = cached_pick_codes
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(pc) = inline_pick_code {
+        pick_codes_to_clean.insert(pc.to_owned());
+    }
+    for pc in &pick_codes_to_clean {
         let _ = state.store.delete_path_pickcode_by_pick_code(pc).await;
         let _ = state.pool115.evict_direct_cache_by_pickcode(pc);
     }
@@ -12049,8 +12525,17 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
     };
 
     for item in local_only {
-        let norm_path = normalize_cloud_path(&item.remote_path);
-        let pick_code = lookup_cached_pickcode_for_deletion(state, &item.driver_name, &norm_path).await;
+        let mut pick_codes = Vec::new();
+        if let Some(pc) = parse_pickcode_remote_ref(&item.remote_path) {
+            pick_codes.push(pc.to_owned());
+        } else {
+            let norm_path = normalize_cloud_path(&item.remote_path);
+            if let Some(pc) =
+                lookup_cached_pickcode_for_deletion(state, &item.driver_name, &norm_path).await
+            {
+                pick_codes.push(pc);
+            }
+        }
         let _ = state
             .store
             .update_pending_deletion_status(item.id, "purged", "")
@@ -12059,7 +12544,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
             state,
             &cfg,
             &item,
-            pick_code.as_deref(),
+            &pick_codes,
         )
         .await;
         push_removed(removed);
@@ -12079,10 +12564,15 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
         };
 
         let mut aborted_driver = false;
-        let mut resolved_rows: Vec<PendingDeletionRow> = Vec::with_capacity(rows.len());
+        let mut resolved_rows: Vec<(PendingDeletionRow, Vec<String>)> =
+            Vec::with_capacity(rows.len());
         for mut item in rows {
+            let mut known_pcs = Vec::new();
+            if let Some(inline_pc) = parse_pickcode_remote_ref(&item.remote_path) {
+                known_pcs.push(inline_pc.to_owned());
+            }
             if !item.remote_file_id.trim().is_empty() {
-                resolved_rows.push(item);
+                resolved_rows.push((item, known_pcs));
                 continue;
             }
             if aborted_driver {
@@ -12096,10 +12586,26 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                     .await;
                 continue;
             }
-            match resolve_remote_file_by_path(driver.as_ref(), &item.remote_path).await {
+            match resolve_remote_file_by_path(state, &driver_name, driver.as_ref(), &item.remote_path)
+                .await
+            {
                 Ok(vfs_file) => {
                     item.remote_file_id = vfs_file.id.trim().to_owned();
-                    resolved_rows.push(item);
+                    let resolved_pc = vfs_file.pick_code.trim();
+                    if !resolved_pc.is_empty() && !known_pcs.iter().any(|p| p == resolved_pc) {
+                        known_pcs.push(resolved_pc.to_owned());
+                    }
+                    // Backfill real cloud path when resolved from a `pickcode:<pc>` reference so
+                    // downstream path cache & .strm cleanup can remove associated artifacts too.
+                    let resolved_path = vfs_file.path.trim();
+                    if parse_pickcode_remote_ref(&item.remote_path).is_some()
+                        && !resolved_path.is_empty()
+                        && resolved_path != "/"
+                        && parse_pickcode_remote_ref(resolved_path).is_none()
+                    {
+                        item.remote_path = normalize_cloud_path(resolved_path);
+                    }
+                    resolved_rows.push((item, known_pcs));
                 }
                 Err(e) => {
                     if e.is_rate_limited_or_risk() || e.is_auth() {
@@ -12123,7 +12629,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
 
         for chunk in resolved_rows.chunks(PURGE_BATCH_CHUNK) {
             if aborted_driver {
-                for item in chunk {
+                for (item, _) in chunk {
                     let _ = state
                         .store
                         .update_pending_deletion_status(
@@ -12137,22 +12643,34 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
             }
 
             // Capture cached pick_codes BEFORE deleting so both path & pick_code caches get evicted.
-            let mut chunk_pickcodes = Vec::with_capacity(chunk.len());
-            for item in chunk {
-                let norm_path = normalize_cloud_path(&item.remote_path);
-                let pc =
-                    lookup_cached_pickcode_for_deletion(state, &item.driver_name, &norm_path).await;
-                chunk_pickcodes.push(pc);
+            let mut chunk_pickcodes: Vec<Vec<String>> = Vec::with_capacity(chunk.len());
+            for (item, known_pcs) in chunk {
+                let mut pcs = known_pcs.clone();
+                if let Some(inline_pc) = parse_pickcode_remote_ref(&item.remote_path) {
+                    if !pcs.iter().any(|p| p == inline_pc) {
+                        pcs.push(inline_pc.to_owned());
+                    }
+                } else {
+                    let norm_path = normalize_cloud_path(&item.remote_path);
+                    if let Some(pc) =
+                        lookup_cached_pickcode_for_deletion(state, &item.driver_name, &norm_path)
+                            .await
+                        && !pcs.iter().any(|p| p == &pc)
+                    {
+                        pcs.push(pc);
+                    }
+                }
+                chunk_pickcodes.push(pcs);
             }
 
             let file_ids: Vec<String> = chunk
                 .iter()
-                .map(|r| r.remote_file_id.trim().to_owned())
+                .map(|(r, _)| r.remote_file_id.trim().to_owned())
                 .collect();
 
             match driver.delete_files(&file_ids).await {
                 Ok(()) => {
-                    for (item, pc) in chunk.iter().zip(chunk_pickcodes.iter()) {
+                    for ((item, _), pcs) in chunk.iter().zip(chunk_pickcodes.iter()) {
                         let _ = state
                             .store
                             .update_pending_deletion_status(item.id, "purged", "")
@@ -12161,7 +12679,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                             state,
                             &cfg,
                             item,
-                            pc.as_deref(),
+                            pcs,
                         )
                         .await;
                         push_removed(removed);
@@ -12176,7 +12694,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                             error = %msg,
                             "aborting remaining delayed deletions after rate-limit/risk/auth error"
                         );
-                        for item in chunk {
+                        for (item, _) in chunk {
                             let _ = state
                                 .store
                                 .update_pending_deletion_status(item.id, "failed", &msg)
@@ -12186,7 +12704,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                         continue;
                     }
                     // Item-level fallback for non-fatal partial failures (e.g. one invalid file_id).
-                    for (idx, (item, pc)) in chunk.iter().zip(chunk_pickcodes.iter()).enumerate() {
+                    for (idx, ((item, _), pcs)) in chunk.iter().zip(chunk_pickcodes.iter()).enumerate() {
                         let fid = item.remote_file_id.trim().to_owned();
                         match driver.delete_files(std::slice::from_ref(&fid)).await {
                             Ok(()) => {
@@ -12198,7 +12716,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                                     state,
                                     &cfg,
                                     item,
-                                    pc.as_deref(),
+                                    pcs,
                                 )
                                 .await;
                                 push_removed(removed);
@@ -12211,7 +12729,7 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                                     .update_pending_deletion_status(item.id, "failed", &imsg)
                                     .await;
                                 if item_err.is_rate_limited_or_risk() || item_err.is_auth() {
-                                    for rem in &chunk[idx + 1..] {
+                                    for (rem, _) in &chunk[idx + 1..] {
                                         let _ = state
                                             .store
                                             .update_pending_deletion_status(
@@ -14443,10 +14961,10 @@ mod tests {
             .unwrap()
             .expect("pt_keepalive_status must be persisted");
         let ka_json: Value = serde_json::from_str(&raw_ka).unwrap();
-        assert_eq!(ka_json["summary"]["total"], 2);
-        assert_eq!(ka_json["summary"]["manual_only"], 1);
+        assert_eq!(ka_json["last_summary"]["total"], 2);
+        assert_eq!(ka_json["last_summary"]["manual_only"], 1);
         assert!(ka_json["last_run_at"].is_string());
-        assert_eq!(ka_json["items"].as_array().unwrap().len(), 2);
+        assert_eq!(ka_json["sites"].as_object().unwrap().len(), 2);
 
         // 2. PT RSS Autofill fetches & parses via fetch_pt_rss_feed, persists pt_rss_autofill_state, deduplicates!
         let rss1 = run_pt_rss_autofill_pass(&state).await.unwrap();
@@ -14461,9 +14979,9 @@ mod tests {
             .unwrap()
             .expect("pt_rss_autofill_state must be persisted");
         let rss_state: Value = serde_json::from_str(&raw_rss).unwrap();
-        assert_eq!(rss_state["sites"]["pt-live"]["new_items"], 1);
+        assert_eq!(rss_state["sites"]["pt-live"]["last_new_count"], 1);
         assert!(
-            !rss_state["sites"]["pt-live"]["effective_rss_url"]
+            !rss_state["sites"]["pt-live"]["effective_rss_url_masked"]
                 .as_str()
                 .unwrap_or("")
                 .contains("secretpass1234567890"),
@@ -20526,5 +21044,450 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle)
             .await
             .expect("economy loop must exit cleanly on cancel");
+    }
+
+    #[tokio::test]
+    async fn wave22_b4_delayed_pending_deletions_pickcode_prefix_resolve_and_cleanup() {
+        struct GuardedPickcodeDeleteDriver {
+            deleted_ids: Arc<std::sync::Mutex<Vec<String>>>,
+            dir_lookups: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for GuardedPickcodeDeleteDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn list_flat_tree(
+                &self,
+                _dir_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(Vec::new())
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                self.dir_lookups.lock().unwrap().push(path.to_owned());
+                Err(HexError::NotFound(format!(
+                    "unexpected get_dir_by_path({path}) for pickcode:<pc> ref"
+                )))
+            }
+            async fn resolve_download(&self, _pick_code: &str, _ua: &str) -> Result<DownloadInfo> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn mkdir(&self, _parent_id: &str, _name: &str) -> Result<String> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn move_files(&self, _dst_dir_id: &str, _file_ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _renames: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, ids: &[String]) -> Result<()> {
+                self.deleted_ids
+                    .lock()
+                    .unwrap()
+                    .extend(ids.iter().cloned());
+                Ok(())
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &Path,
+                _remote_dir_id: &str,
+                _remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn list_changes(
+                &self,
+                _offset: usize,
+                _limit: usize,
+            ) -> Result<Vec<BehaviorEvent>> {
+                Ok(Vec::new())
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let strm_dir = dir.path().join("strm");
+        tokio::fs::create_dir_all(strm_dir.join("Movies"))
+            .await
+            .unwrap();
+        let strm_cache_hit = strm_dir.join("Movies").join("CacheHit.strm");
+        tokio::fs::write(&strm_cache_hit, "http://127.0.0.1/play")
+            .await
+            .unwrap();
+        let strm_explicit = strm_dir.join("ExplicitFilesHit.strm");
+        tokio::fs::write(&strm_explicit, "http://127.0.0.1/play")
+            .await
+            .unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.delayed_delete_enabled = true;
+            cfg.emby.delete_remote_115_enabled = true;
+            cfg.emby.auto_delete_batch_limit_files = 50;
+            cfg.emby.auto_delete_batch_limit_gb = 100;
+            cfg.strm.output_dir = strm_dir.to_string_lossy().into_owned();
+            cfg.strm.tasks.push(StrmTaskConfig {
+                name: "Movies".into(),
+                path: "/Movies".into(),
+                output_dir: strm_dir.to_string_lossy().into_owned(),
+                storage_name: "115".into(),
+                storage_type: "115".into(),
+                enabled: true,
+                ..Default::default()
+            });
+        }
+
+        let deleted_ids = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let dir_lookups = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        state.drivers.register(
+            "115",
+            Arc::new(GuardedPickcodeDeleteDriver {
+                deleted_ids: deleted_ids.clone(),
+                dir_lookups: dir_lookups.clone(),
+            }),
+        );
+
+        // Case A: `remote_path = "pickcode:pc_cache_hit"` resolved from `remote_file_cache`,
+        // backfilling real path `/Movies/CacheHit.mkv` for both cache & `.strm` cleanup.
+        state
+            .store
+            .upsert_remote_files_batch(&[RemoteFileCacheRow {
+                id: 0,
+                driver_name: "115".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/CacheHit.mkv".into(),
+                file_id: "fid_from_cache".into(),
+                parent_id: "cid_movies".into(),
+                name: "CacheHit.mkv".into(),
+                is_dir: false,
+                size: 4096,
+                modified_at: 0,
+                pick_code: "pc_cache_hit".into(),
+                sha1: String::new(),
+                updated_at: String::new(),
+            }])
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_path_pickcodes_batch(
+                &[("/Movies/CacheHit.mkv".to_owned(), "pc_cache_hit".to_owned())],
+                0,
+            )
+            .await
+            .unwrap();
+
+        // Case B: `remote_path = "PICKCODE:pc_files_hit"` (case-insensitive) resolved from `files`
+        // table with empty path, so cleanup must directly evict `pc_files_hit` and skip `/pickcode:...`.
+        sqlx::query(
+            "INSERT INTO files (fid, cid, name, path, size, pick_code, sha1, is_dir, type, mod_time, create_time, thumb_url) \
+             VALUES ('fid_from_files', 'cid_root', 'FilesHit.mkv', '', 2048, 'pc_files_hit', '', 0, 1, 0, 0, '')",
+        )
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        state
+            .store
+            .upsert_path_pickcodes_batch(
+                &[("/Other/FilesHit.mkv".to_owned(), "pc_files_hit".to_owned())],
+                0,
+            )
+            .await
+            .unwrap();
+
+        // Case C: pre-populated `remote_file_id` + synthetic `remote_path = "pickcode:pc_inline"`
+        // must still clean `pc_inline` from `path_pickcode` without root lookup.
+        state
+            .store
+            .upsert_path_pickcodes_batch(
+                &[("/Inline/Demo.mkv".to_owned(), "pc_inline".to_owned())],
+                0,
+            )
+            .await
+            .unwrap();
+
+        let past = (Utc::now() - ChronoDuration::hours(2)).to_rfc3339();
+        let id_a = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby_delete".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "pickcode:pc_cache_hit".into(),
+                local_path: String::new(),
+                size_bytes: 4096,
+                reason: "emby delete pickcode cache hit".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let id_b = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby_delete".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "PICKCODE:pc_files_hit".into(),
+                local_path: strm_explicit.to_string_lossy().into_owned(),
+                size_bytes: 2048,
+                reason: "emby delete pickcode files hit".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let id_c = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "filemanager".into(),
+                driver_name: "115".into(),
+                remote_file_id: "fid_inline".into(),
+                remote_path: "pickcode:pc_inline".into(),
+                local_path: String::new(),
+                size_bytes: 1024,
+                reason: "inline pickcode ref".into(),
+                status: "pending".into(),
+                purge_after: past,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let purged = run_delayed_pending_deletions_once(&state).await.unwrap();
+        assert_eq!(purged, 3);
+        assert!(
+            dir_lookups.lock().unwrap().is_empty(),
+            "pickcode:<pc> must never fall back to normalize_cloud_path / get_dir_by_path('/')"
+        );
+
+        let mut deleted = deleted_ids.lock().unwrap().clone();
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            vec![
+                "fid_from_cache".to_owned(),
+                "fid_from_files".to_owned(),
+                "fid_inline".to_owned(),
+            ]
+        );
+
+        for id in [id_a, id_b, id_c] {
+            let row = state.store.get_pending_deletion(id).await.unwrap().unwrap();
+            assert_eq!(row.status, "purged", "row #{id} must be purged");
+        }
+        assert!(
+            !strm_cache_hit.exists(),
+            "backfilled real remote_path must clean associated .strm file"
+        );
+        assert!(
+            !strm_explicit.exists(),
+            "explicit local_path .strm must still be removed"
+        );
+        assert!(
+            state
+                .store
+                .get_pickcode_by_path("/Movies/CacheHit.mkv", 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "pc_cache_hit must be evicted from path_pickcode"
+        );
+        assert!(
+            state
+                .store
+                .get_pickcode_by_path("/Other/FilesHit.mkv", 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "pc_files_hit must be evicted from path_pickcode"
+        );
+        assert!(
+            state
+                .store
+                .get_pickcode_by_path("/Inline/Demo.mkv", 0)
+                .await
+                .unwrap()
+                .is_none(),
+            "pc_inline must be evicted from path_pickcode"
+        );
+        assert!(
+            state
+                .store
+                .get_remote_file_by_pick_code("pc_cache_hit")
+                .await
+                .unwrap()
+                .is_none(),
+            "pc_cache_hit must be evicted from remote_file_cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave22_b4_run_targeted_strm_for_paths_updates_scoped_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let strm_dir = dir.path().join("strm_movies");
+        tokio::fs::create_dir_all(&strm_dir).await.unwrap();
+        let strm_dir_str = strm_dir.to_string_lossy().into_owned();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let task = StrmTaskConfig {
+            name: "Movies".into(),
+            path: "/Movies".into(),
+            output_dir: strm_dir_str.clone(),
+            storage_name: "主账号".into(),
+            storage_type: "115".into(),
+            strm_format: "pickcode".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        {
+            let mut cfg = state.config.write();
+            cfg.system.host = "http://127.0.0.1:8080".into();
+            cfg.strm.output_dir = strm_dir_str.clone();
+            cfg.cookies.main_cookies.push(hexgate_core::CookieAccount {
+                name: "主账号".into(),
+                cookie: "UID=778899_A1_1; CID=abc; SEID=def".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            cfg.cookies.main_cookies.push(hexgate_core::CookieAccount {
+                name: "副账号".into(),
+                cookie: "UID=990011_A1_1; CID=xyz; SEID=uvw".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            cfg.strm.tasks.push(task.clone());
+        }
+
+        let mock_driver = Arc::new(
+            InMemoryCloudDriver::new(vec![VfsFile {
+                id: "fid_new_movie".into(),
+                parent_id: "cid_movies".into(),
+                name: "Dune.2024.2160p.mkv".into(),
+                path: "/Movies/Dune.2024.2160p.mkv".into(),
+                size: 10_000_000,
+                pick_code: "pc_dune_new".into(),
+                sha1: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                ..Default::default()
+            }])
+            .with_dir("/Movies", "cid_movies"),
+        );
+        state.drivers.register("主账号", mock_driver.clone());
+        state.drivers.register("115", mock_driver.clone());
+
+        // Verify `strm_task_matches_driver` delegates to unified multi-account matcher in `state.rs`.
+        assert!(strm_task_matches_driver(&state, &task, "主账号"));
+        assert!(strm_task_matches_driver(&state, &task, "cookie:uid:778899"));
+        assert!(!strm_task_matches_driver(&state, &task, "副账号"));
+        assert!(!strm_task_matches_driver(&state, &task, "cookie:uid:990011"));
+
+        // Seed an active incremental baseline under the exact scoped key used by scheduled STRM.
+        let acct_key = resolve_strm_account_key(&state, &task, mock_driver.as_ref());
+        assert_eq!(acct_key, "uid:778899");
+        let scoped_key =
+            scoped_baseline_task_key_for_task(&acct_key, &task.name, &task.path, &strm_dir_str);
+
+        let mut seed_map = HashMap::new();
+        seed_map.insert(
+            "fid_old_movie".to_owned(),
+            hexgate_strm::BaselineFileEntry {
+                path: "/Movies/Old.2020.mkv".into(),
+                pick_code: "pc_old".into(),
+                name: "Old.2020.mkv".into(),
+                size: 5_000_000,
+                sha1: String::new(),
+                is_media: true,
+            },
+        );
+        let seed_snap = hexgate_strm::BaselineSnapshot {
+            task_key: scoped_key.clone(),
+            root_path: "/Movies".into(),
+            root_dir_id: "cid_movies".into(),
+            file_map: seed_map,
+            files: vec![hexgate_strm::ObservedFile {
+                file_id: "fid_old_movie".into(),
+                path: "/Movies/Old.2020.mkv".into(),
+                name: "Old.2020.mkv".into(),
+                size: 5_000_000,
+                sha1: String::new(),
+                pick_code: "pc_old".into(),
+            }],
+            captured_at: Utc::now().timestamp(),
+            ..Default::default()
+        };
+        hexgate_strm::save_baseline_snapshot(
+            &state.store,
+            &acct_key,
+            &strm_dir_str,
+            0,
+            "cid_movies",
+            &seed_snap,
+        )
+        .await
+        .unwrap();
+
+        let (reports, local_strms) = run_targeted_strm_for_paths(
+            &state,
+            &[-1],
+            "cookie:uid:778899",
+            &["/Movies/Dune.2024.2160p.mkv".to_owned()],
+        )
+        .await;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].strm_written, 1);
+        assert_eq!(local_strms.len(), 1);
+
+        // Active scoped incremental baseline MUST now contain BOTH the prior entry AND the new targeted file!
+        let loaded = load_baseline_snapshot_with_meta(&state.store, &scoped_key)
+            .await
+            .unwrap()
+            .expect("active scoped baseline must exist");
+        assert!(
+            loaded.snapshot.file_map.contains_key("fid_old_movie"),
+            "existing baseline entry must be preserved"
+        );
+        assert!(
+            loaded.snapshot.file_map.contains_key("fid_new_movie"),
+            "targeted STRM entry must be merged into active scoped baseline"
+        );
+        assert_eq!(
+            loaded.snapshot.file_map["fid_new_movie"].path,
+            "/Movies/Dune.2024.2160p.mkv"
+        );
+        assert_eq!(
+            loaded.snapshot.file_map["fid_new_movie"].pick_code,
+            "pc_dune_new"
+        );
     }
 }

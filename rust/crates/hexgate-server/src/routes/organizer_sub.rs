@@ -49,7 +49,8 @@ use hexgate_subscription::{
     evaluate_rule_set_for_media, evaluate_upgrade, extract_115_share_code, extract_hexpool_sha1,
     inspect_resource_links, is_115_storage_provider, is_backfill_release,
     is_locked_dian115_reference, load_pinned_shares, load_smart_memory,
-    load_wanted_selection_state, match_prepared_identity, match_share_files_to_wanted,
+    load_wanted_selection_state, match_prepared_identity,
+    match_share_files_to_wanted_with_satisfied_parts,
     merge_unique_parts, normalize_storage_provider, normalize_title, parse_candidate,
     pick_rule_set, prepare_media_identity, quality_vector, route_candidate_input,
     save_pinned_shares, save_smart_memory_optimistic, save_wanted_selection_state,
@@ -13525,12 +13526,28 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                         if entries.is_empty() {
                                             empty_share_skip = true;
                                         } else if !batch_wanted.is_empty() {
-                                            let (fids, matched_units) = match_share_files_to_wanted(
-                                                media_kind_str,
-                                                entries,
-                                                &batch_wanted,
-                                                &seasons,
-                                            );
+                                            let mut satisfied_parts_by_wanted: HashMap<
+                                                i64,
+                                                Vec<i32>,
+                                            > = HashMap::new();
+                                            for w in &batch_wanted {
+                                                if let Ok(Some(st)) =
+                                                    load_wanted_selection_state(&state.store, w.id)
+                                                        .await
+                                                    && !st.fulfilled_parts.is_empty()
+                                                {
+                                                    satisfied_parts_by_wanted
+                                                        .insert(w.id, st.fulfilled_parts);
+                                                }
+                                            }
+                                            let (fids, matched_units) =
+                                                match_share_files_to_wanted_with_satisfied_parts(
+                                                    media_kind_str,
+                                                    entries,
+                                                    &batch_wanted,
+                                                    &seasons,
+                                                    &satisfied_parts_by_wanted,
+                                                );
                                             if !fids.is_empty() && !matched_units.is_empty() {
                                                 let fid_set: HashSet<&str> =
                                                     fids.iter().map(String::as_str).collect();
@@ -20703,5 +20720,170 @@ mod tests {
         assert_eq!(rpc_calls.lock().unwrap().len(), 3);
         uds_handle.abort();
         http_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave22_b3_share_dispatch_skips_satisfied_parts_and_only_transfers_missing_part() {
+        use hexgate_subscription::WantedSelectionState;
+
+        let (_dir, state, _app, _tok) = setup().await;
+        let drv = Arc::new(SelectiveShareAndEmptyOfflineDriver::new("queued"));
+        drv.share_listings.lock().unwrap().insert(
+            "sw_part1_only".into(),
+            vec![VfsFile {
+                id: "fid_p1_only".into(),
+                name: "大侦探.S01E01(上).mkv".into(),
+                path: "/大侦探/大侦探.S01E01(上).mkv".into(),
+                size: 2_000_000_000,
+                is_dir: false,
+                ..Default::default()
+            }],
+        );
+        drv.share_listings.lock().unwrap().insert(
+            "sw_both_parts".into(),
+            vec![
+                VfsFile {
+                    id: "fid_p1".into(),
+                    name: "大侦探.S01E01(上).mkv".into(),
+                    path: "/大侦探/大侦探.S01E01(上).mkv".into(),
+                    size: 2_000_000_000,
+                    is_dir: false,
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "fid_p2".into(),
+                    name: "大侦探.S01E01(下).mkv".into(),
+                    path: "/大侦探/大侦探.S01E01(下).mkv".into(),
+                    size: 1_800_000_000,
+                    is_dir: false,
+                    ..Default::default()
+                },
+            ],
+        );
+        state.drivers.register("115", drv.clone());
+
+        let variety = test_media_row("tv", 988221, "大侦探", 2024, "2024-03-01");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&variety, &[(1, 1)], "115")
+            .await
+            .unwrap();
+        let wanted = state.store.list_wanted_items(sub_id).await.unwrap();
+        let w_e1 = wanted
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 1)
+            .expect("S01E01 wanted row must exist")
+            .id;
+
+        // Put S01E01 into part follow-up state with Part 1 ("上") already fulfilled via WantedSelectionState
+        // (leaving current_file_path empty so only `satisfied_parts_by_wanted` can skip Part 1).
+        save_wanted_selection_state(
+            &state.store,
+            w_e1,
+            Some(&WantedSelectionState {
+                fulfilled_parts: vec![1],
+                part_followup_pending: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 1. Share containing ONLY already-satisfied Part 1 ("上") must NOT match or transfer.
+        let cand_p1_only = CandidateInput {
+            fingerprint: "fp-w22-b3-p1-only".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            title: "大侦探.S01E01.2024.1080p.WEB-DL.CHS".into(),
+            tmdb_id: 988221,
+            download_url: "https://115cdn.com/s/sw_part1_only?password=1111".into(),
+            receive_code: "1111".into(),
+            size_bytes: 2_000_000_000,
+            ..Default::default()
+        };
+        let out_p1_only = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            988221,
+            &[cand_p1_only],
+            &QualityPreference::default(),
+            Some(w_e1),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out_p1_only.delivered_count, 0,
+            "share containing only already-satisfied Part 1 must not be transferred: {:?}",
+            out_p1_only.deliveries
+        );
+        assert!(
+            drv.received.lock().unwrap().is_empty(),
+            "receive_share_selective must not be called when all share files are already-satisfied parts"
+        );
+        assert!(
+            state
+                .store
+                .get_share_skip(sub_id, "sw_part1_only")
+                .await
+                .unwrap()
+                .is_some(),
+            "already-satisfied-only share must be recorded in subscription_share_skips"
+        );
+
+        // 2. Share containing BOTH Part 1 ("上", 2GB) and Part 2 ("下", 1.8GB) must selectively
+        //    transfer ONLY Part 2 (fid_p2) and skip already-satisfied Part 1 (fid_p1).
+        let cand_both = CandidateInput {
+            fingerprint: "fp-w22-b3-both-parts".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            title: "大侦探.S01E01.2024.1080p.WEB-DL.CHS".into(),
+            tmdb_id: 988221,
+            download_url: "https://115cdn.com/s/sw_both_parts?password=2222".into(),
+            receive_code: "2222".into(),
+            size_bytes: 3_800_000_000,
+            ..Default::default()
+        };
+        let out_both = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            988221,
+            &[cand_both],
+            &QualityPreference::default(),
+            Some(w_e1),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out_both.delivered_count, 1,
+            "share with missing Part 2 should deliver once: {:?}",
+            out_both.deliveries
+        );
+        let recvd = drv.received.lock().unwrap().clone();
+        assert_eq!(recvd.len(), 1);
+        assert_eq!(recvd[0].0, "sw_both_parts");
+        assert_eq!(
+            recvd[0].3.as_deref(),
+            Some(&["fid_p2".to_owned()][..]),
+            "only missing Part 2 (下集, fid_p2) must be transferred; Part 1 (上集, fid_p1) must be skipped"
+        );
+
+        let sel_after = load_wanted_selection_state(&state.store, w_e1)
+            .await
+            .unwrap()
+            .expect("selection state must remain present after part follow-up dispatch");
+        assert_eq!(sel_after.fulfilled_parts, vec![1]);
+        assert!(sel_after.part_followup_pending);
+        assert!(
+            !sel_after.active_part_nums.contains(&1),
+            "already-satisfied Part 1 must not be re-added to active_part_nums: {:?}",
+            sel_after.active_part_nums
+        );
+        assert!(
+            sel_after.active_part_nums.contains(&3),
+            "selected 下集 (part 3) must be recorded in active_part_nums: {:?}",
+            sel_after.active_part_nums
+        );
     }
 }

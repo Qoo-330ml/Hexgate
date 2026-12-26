@@ -830,8 +830,8 @@ impl PluginHostManager {
     }
 
     /// Gracefully stops a running external plugin (closes stdin pipe, sends `SIGTERM` on Unix,
-    /// waits up to 3s, force-kills if still alive, and cleans up its stale socket file).
-    pub async fn stop_plugin(&self, id: &str) -> Result<()> {
+    /// waits up to `grace`, force-kills if still alive, and cleans up its stale socket file).
+    async fn stop_plugin_with_grace(&self, id: &str, grace: Duration) -> Result<()> {
         let id = normalize_plugin_id(id);
         if id.is_empty() {
             return Ok(());
@@ -850,7 +850,7 @@ impl PluginHostManager {
         if let Some(entry) = removed {
             let managed = entry.process.lock().take();
             if let Some(child) = managed {
-                terminate_child(child, STOP_GRACE_PERIOD).await;
+                terminate_child(child, grace).await;
             }
             if entry.owned_socket && !entry.socket_path.as_os_str().is_empty() {
                 let _ = std::fs::remove_file(&entry.socket_path);
@@ -859,12 +859,28 @@ impl PluginHostManager {
         Ok(())
     }
 
-    /// Stops all currently running external plugins cleanly.
-    pub async fn stop_all(&self) {
+    /// Gracefully stops a running external plugin (closes stdin pipe, sends `SIGTERM` on Unix,
+    /// waits up to 3s, force-kills if still alive, and cleans up its stale socket file).
+    pub async fn stop_plugin(&self, id: &str) -> Result<()> {
+        self.stop_plugin_with_grace(id, STOP_GRACE_PERIOD).await
+    }
+
+    /// Stops all currently running external plugins concurrently within a single shared `grace`
+    /// window so `N` plugins never stack `N × grace` serially during shutdown.
+    pub async fn stop_all_with_timeout(&self, grace: Duration) {
         let ids: Vec<String> = self.running.read().keys().cloned().collect();
-        for id in ids {
-            let _ = self.stop_plugin(&id).await;
+        if ids.is_empty() {
+            return;
         }
+        futures_util::future::join_all(ids.into_iter().map(|id| async move {
+            let _ = self.stop_plugin_with_grace(&id, grace).await;
+        }))
+        .await;
+    }
+
+    /// Stops all currently running external plugins cleanly and concurrently.
+    pub async fn stop_all(&self) {
+        self.stop_all_with_timeout(STOP_GRACE_PERIOD).await;
     }
 
     /// Stops a plugin if currently running, re-discovers its binary slot, and starts it fresh.
@@ -1976,5 +1992,163 @@ srv.serve_forever()
         );
 
         mgr.stop_all().await;
+    }
+
+    fn write_shutdown_test_plugin_script(
+        path: &Path,
+        plugin_id: &str,
+        sleep_on_sigterm_secs: f64,
+        ignore_sigterm: bool,
+    ) {
+        let sig_behavior = if ignore_sigterm {
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\nsignal.signal(signal.SIGINT, signal.SIG_IGN)"
+                .to_owned()
+        } else {
+            format!(
+                r#"def stop_srv(*_a):
+    def _delayed():
+        time.sleep({sleep_on_sigterm_secs})
+        srv.shutdown()
+    threading.Thread(target=_delayed, daemon=True).start()
+
+signal.signal(signal.SIGTERM, stop_srv)
+signal.signal(signal.SIGINT, stop_srv)"#
+            )
+        };
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import http.server, json, os, signal, socketserver, sys, threading, time
+
+if os.environ.get("HEXGATE_PLUGIN_MAGIC") != "hexgate.vfs.v1":
+    sys.exit(2)
+
+sock = None
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "-socket":
+        sock = args[i + 1]; i += 2
+    elif args[i] == "-state-dir":
+        i += 2
+    elif args[i] == "-watch-stdin":
+        i += 1
+    else:
+        i += 1
+
+if not sock:
+    sys.exit(2)
+if os.path.exists(sock):
+    os.unlink(sock)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+    def do_GET(self):
+        if self.path == "/v1/health":
+            body = json.dumps({{
+                "status": "ok",
+                "plugin_id": "{plugin_id}",
+                "api_version": "vfs.v1",
+                "boot_id": "boot-{plugin_id}",
+                "instances": 0,
+            }}).encode()
+        elif self.path == "/v1/manifest":
+            body = json.dumps({{
+                "id": "{plugin_id}",
+                "category": "storage",
+                "display_name": "Mock {plugin_id}",
+                "version": "1.0.0",
+                "api_version": "vfs.v1",
+                "capabilities": ["vfs_read"],
+            }}).encode()
+        else:
+            body = b"{{}}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+srv = UnixServer(sock, Handler)
+{sig_behavior}
+srv.serve_forever()
+"#
+        );
+        std::fs::write(path, script).expect("write shutdown test plugin script");
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("chmod shutdown test plugin");
+    }
+
+    #[tokio::test]
+    async fn wave22_b1_stop_all_fans_out_concurrently_without_serial_stacking() {
+        let dir = external_test_root();
+        let data_dir = dir.path().join("data");
+        let drivers_dir = data_dir.join("plugins/drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+
+        let cfg = PluginHostConfig {
+            data_dir: data_dir.clone(),
+            install_root: data_dir.join("plugins"),
+            run_dir: data_dir.join("run"),
+            state_dir: data_dir.join("plugins/state"),
+            tmp_dir: data_dir.join(".tmp"),
+            extra_plugin_dirs: vec![],
+            builtin_ids: HashSet::new(),
+        };
+        let mgr = PluginHostManager::new(cfg);
+
+        // Part 1: 3 plugins that each take 450ms to exit on SIGTERM -> serial would take >= 1350ms,
+        // concurrent `stop_all()` must complete well under 1000ms.
+        let slow_ids = ["slow1", "slow2", "slow3"];
+        let mut slow_sockets = Vec::new();
+        for id in slow_ids {
+            let bin = drivers_dir.join(format!("hexgate-driver-{id}"));
+            write_shutdown_test_plugin_script(&bin, id, 0.45, false);
+            let snap = mgr.start_plugin(id).await.expect("start slow plugin");
+            slow_sockets.push(PathBuf::from(snap.socket_path));
+        }
+        assert_eq!(mgr.list_running_plugins().len(), 3);
+
+        let started = Instant::now();
+        mgr.stop_all().await;
+        let elapsed_slow = started.elapsed();
+
+        assert!(mgr.list_running_plugins().is_empty());
+        for sock in &slow_sockets {
+            assert!(!sock.exists(), "socket {} should be cleaned up", sock.display());
+        }
+        assert!(
+            elapsed_slow < Duration::from_millis(1050),
+            "stop_all() must stop 3 plugins concurrently (~450ms) rather than serially (>=1350ms), elapsed={elapsed_slow:?}"
+        );
+
+        // Part 2: 3 plugins that completely ignore SIGTERM -> shared 350ms grace triggers parallel SIGKILL
+        // well under serial 3 * 350ms = 1050ms.
+        let hang_ids = ["hang1", "hang2", "hang3"];
+        let mut hang_sockets = Vec::new();
+        for id in hang_ids {
+            let bin = drivers_dir.join(format!("hexgate-driver-{id}"));
+            write_shutdown_test_plugin_script(&bin, id, 0.0, true);
+            let snap = mgr.start_plugin(id).await.expect("start hanging plugin");
+            hang_sockets.push(PathBuf::from(snap.socket_path));
+        }
+        assert_eq!(mgr.list_running_plugins().len(), 3);
+
+        let started_hang = Instant::now();
+        mgr.stop_all_with_timeout(Duration::from_millis(350)).await;
+        let elapsed_hang = started_hang.elapsed();
+
+        assert!(mgr.list_running_plugins().is_empty());
+        for sock in &hang_sockets {
+            assert!(!sock.exists(), "socket {} should be cleaned up after SIGKILL", sock.display());
+        }
+        assert!(
+            elapsed_hang < Duration::from_millis(850),
+            "stop_all_with_timeout(350ms) must SIGKILL 3 hanging plugins concurrently rather than serially (>=1050ms), elapsed={elapsed_hang:?}"
+        );
     }
 }

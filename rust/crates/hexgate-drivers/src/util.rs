@@ -121,23 +121,29 @@ pub(crate) fn resolve_driver_state_paths(
 }
 
 /// Apply an optional HTTP/SOCKS proxy URL to a `reqwest::ClientBuilder`,
-/// ignoring empty strings and warning on invalid URLs.
+/// recognizing `"direct"`/`"none"`/`"off"` as explicit no-proxy overrides,
+/// ignoring empty strings, and warning on invalid URLs.
 pub(crate) fn apply_optional_proxy(
     mut builder: reqwest::ClientBuilder,
     proxy_url: Option<&str>,
 ) -> reqwest::ClientBuilder {
     if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        match reqwest::Proxy::all(raw_proxy) {
-            Ok(proxy) => {
-                builder = builder.proxy(proxy);
+        match raw_proxy.to_ascii_lowercase().as_str() {
+            "direct" | "none" | "off" => {
+                builder = builder.no_proxy();
             }
-            Err(err) => {
-                tracing::warn!(
-                    proxy = %raw_proxy,
-                    error = %err,
-                    "ignoring invalid storage driver proxy_url"
-                );
-            }
+            _ => match reqwest::Proxy::all(raw_proxy) {
+                Ok(proxy) => {
+                    builder = builder.proxy(proxy);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        proxy = %raw_proxy,
+                        error = %err,
+                        "ignoring invalid storage driver proxy_url"
+                    );
+                }
+            },
         }
     }
     builder
@@ -885,5 +891,31 @@ mod state_migration_tests {
             reqwest::redirect::Policy::none(),
             Some("://not-a-valid-proxy"),
         );
+    }
+
+    #[tokio::test]
+    async fn wave22_a2_apply_optional_proxy_direct_none_off_builds_direct_client() {
+        let direct_server = mock_http::MockServer::start(|_req| {
+            mock_http::MockResponse::text(200, "text/plain", b"direct-ok".to_vec())
+        })
+        .await;
+
+        for directive in ["direct", "NONE", "off", "  Direct  ", "Off"] {
+            let client = apply_optional_proxy(
+                reqwest::Client::builder().timeout(Duration::from_secs(5)),
+                Some(directive),
+            )
+            .build()
+            .expect("direct proxy override should build valid reqwest::Client");
+
+            let resp = client
+                .get(format!("{}/ping", direct_server.base_url))
+                .send()
+                .await
+                .expect("direct client should reach local server without proxy");
+            assert_eq!(resp.status().as_u16(), 200);
+            assert_eq!(resp.text().await.unwrap(), "direct-ok");
+        }
+        assert_eq!(direct_server.requests().len(), 5);
     }
 }

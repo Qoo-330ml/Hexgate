@@ -4413,17 +4413,6 @@ fn matching_strm_tasks_for_organizer(
             .unwrap_or_default();
     }
 
-    let org_drv = normalize_storage_id(&task.driver_name).trim();
-    let is_115_name = |name: &str| {
-        let t = normalize_storage_id(name).trim();
-        t.is_empty()
-            || t.eq_ignore_ascii_case("115")
-            || t.eq_ignore_ascii_case("p115")
-            || t.eq_ignore_ascii_case("dual115")
-            || state.pool115.driver_by_name(t).is_some()
-    };
-    let org_is_115 = is_115_name(org_drv);
-
     strm_cfg
         .tasks
         .iter()
@@ -4432,17 +4421,7 @@ fn matching_strm_tasks_for_organizer(
             if !st.enabled || st.path.trim().is_empty() {
                 return false;
             }
-            let st_drv = if !st.storage_name.trim().is_empty() {
-                st.storage_name.trim()
-            } else {
-                st.storage_type.trim()
-            };
-            let driver_ok = if org_is_115 && is_115_name(st_drv) {
-                true
-            } else {
-                normalize_storage_id(st_drv).eq_ignore_ascii_case(org_drv)
-            };
-            if !driver_ok {
+            if !crate::state::strm_task_matches_organizer_driver(state, st, &task.driver_name) {
                 return false;
             }
             (!task.movie_dest_path.trim().is_empty()

@@ -1079,7 +1079,289 @@ fn looks_like_115_account_ref(raw: &str) -> bool {
         return true;
     }
     let low = t.to_ascii_lowercase();
-    low.starts_with("cookie:uid:") || low.starts_with("uid:") || low.starts_with("115:")
+    low.starts_with("cookie:uid:")
+        || low.starts_with("cookie:")
+        || low.starts_with("uid:")
+        || low.starts_with("115:")
+        || low.starts_with("p115:")
+        || low.starts_with("dual115:")
+        || low.starts_with("115open:")
+}
+
+fn extract_explicit_115_uid(raw: &str) -> Option<String> {
+    let mut s = normalize_storage_id(raw).trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if let Some(rest) = ["115:", "p115:", "dual115:", "115open:", "cookie:"]
+            .into_iter()
+            .find_map(|prefix| lower.starts_with(prefix).then(|| s[prefix.len()..].trim()))
+        {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("uid:") {
+        let head = rest.trim().split('_').next().unwrap_or("").trim();
+        if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(head.to_owned());
+        }
+    }
+    let (without_close, open_ch) = if let Some(r) = s.strip_suffix(')') {
+        (r, '(')
+    } else {
+        let r = s.strip_suffix('）')?;
+        (r, '（')
+    };
+    let open_idx = without_close.rfind(open_ch)?;
+    let inner = without_close[open_idx + open_ch.len_utf8()..].trim();
+    let inner_low = inner.to_ascii_lowercase();
+    let rest = inner_low.strip_prefix("uid")?;
+    if !rest.starts_with(char::is_whitespace) && !rest.starts_with(':') {
+        return None;
+    }
+    let uid = rest.trim_start_matches([':', ' ', '\t']).trim();
+    let head = uid.split('_').next().unwrap_or(uid).trim();
+    if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) {
+        Some(head.to_owned())
+    } else {
+        None
+    }
+}
+
+fn resolve_115_uid_for_match(
+    pool115: &Pool115,
+    cfg: Option<&HexgateConfig>,
+    raw: &str,
+) -> Option<String> {
+    if let Some(uid) = pool115
+        .resolve_uid_by_account_ref(raw)
+        .or_else(|| extract_explicit_115_uid(raw))
+    {
+        return Some(uid);
+    }
+    let cfg = cfg?;
+    let norm = hexgate_strm::incremental::normalize_115_account_ref(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    for acct in &cfg.cookies.main_cookies {
+        let acct_norm = hexgate_strm::incremental::normalize_115_account_ref(&acct.name);
+        if !acct_norm.is_empty()
+            && acct_norm.eq_ignore_ascii_case(&norm)
+            && let Some(uid) = acct.uid()
+        {
+            return Some(uid.to_string());
+        }
+    }
+    for acct in &cfg.open_platform.accounts {
+        let acct_norm = hexgate_strm::incremental::normalize_115_account_ref(&acct.name);
+        let eff_uid = acct.effective_user_id();
+        let uid = eff_uid.trim();
+        if !acct_norm.is_empty()
+            && acct_norm.eq_ignore_ascii_case(&norm)
+            && !uid.is_empty()
+            && uid.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(uid.to_owned());
+        }
+    }
+    None
+}
+
+fn same_specific_115_account_ref(
+    pool115: &Pool115,
+    cfg: Option<&HexgateConfig>,
+    a: &str,
+    b: &str,
+) -> bool {
+    let uid_a = resolve_115_uid_for_match(pool115, cfg, a);
+    let uid_b = resolve_115_uid_for_match(pool115, cfg, b);
+    if let (Some(ua), Some(ub)) = (&uid_a, &uid_b) {
+        return ua.eq_ignore_ascii_case(ub);
+    }
+    let norm_a = hexgate_strm::incremental::normalize_115_account_ref(a);
+    let norm_b = hexgate_strm::incremental::normalize_115_account_ref(b);
+    !norm_a.is_empty() && norm_a.eq_ignore_ascii_case(&norm_b)
+}
+
+fn same_115_account_ref_with_pool(
+    pool115: &Pool115,
+    cfg: Option<&HexgateConfig>,
+    primary_115_name: Option<&str>,
+    a_raw: &str,
+    b_raw: &str,
+) -> bool {
+    let a = normalize_storage_id(a_raw).trim();
+    let b = normalize_storage_id(b_raw).trim();
+    let a_generic = is_generic_115_driver_ref(a);
+    let b_generic = is_generic_115_driver_ref(b);
+
+    if a_generic && b_generic {
+        return true;
+    }
+    if a_generic || b_generic {
+        let specific = if a_generic { b } else { a };
+        if let Some(primary) = primary_115_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if is_generic_115_driver_ref(primary) {
+                return true;
+            }
+            return same_specific_115_account_ref(pool115, cfg, specific, primary);
+        }
+        return false;
+    }
+
+    same_specific_115_account_ref(pool115, cfg, a, b)
+}
+
+fn is_known_non_115_storage_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "webdav"
+            | "openlist"
+            | "alist"
+            | "alipan"
+            | "aliyun"
+            | "123pan"
+            | "pan123"
+            | "cloud189"
+            | "189"
+            | "guangya"
+            | "guangyapan"
+            | "local"
+            | "localfs"
+            | "smb"
+            | "s3"
+            | "ftp"
+            | "sftp"
+    )
+}
+
+fn is_non_115_registered_driver(state: &AppState, clean_ref: &str) -> bool {
+    if clean_ref.is_empty() {
+        return false;
+    }
+    if let Some(drv) = state.drivers.get(clean_ref) {
+        return !matches!(drv.kind(), VfsKind::P115 | VfsKind::P115Open);
+    }
+    let cfg = state.config.read();
+    cfg.plugins.instances.iter().any(|inst| {
+        inst.normalized_category() == "storage"
+            && ((!inst.id.trim().is_empty() && inst.id.trim().eq_ignore_ascii_case(clean_ref))
+                || (!inst.name.trim().is_empty()
+                    && inst.name.trim().eq_ignore_ascii_case(clean_ref)))
+    })
+}
+
+fn is_115_driver_ref_for_state(state: &AppState, raw: &str) -> bool {
+    let clean = normalize_storage_id(raw).trim();
+    if is_generic_115_driver_ref(clean) {
+        return true;
+    }
+    if looks_like_115_account_ref(clean) || state.pool115.is_known_account_ref(clean) {
+        return true;
+    }
+    if let Some(drv) = state.drivers.get(clean) {
+        return matches!(drv.kind(), VfsKind::P115 | VfsKind::P115Open);
+    }
+    let norm_clean = hexgate_strm::incremental::normalize_115_account_ref(clean);
+    if !norm_clean.is_empty() {
+        let cfg = state.config.read();
+        if cfg.cookies.main_cookies.iter().any(|a| {
+            let n = hexgate_strm::incremental::normalize_115_account_ref(&a.name);
+            !n.is_empty() && n.eq_ignore_ascii_case(&norm_clean)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn primary_115_account_name_for_state(state: &AppState) -> Option<String> {
+    if let Some(primary) = state.pool115.primary_driver() {
+        return Some(primary.account_name().to_owned());
+    }
+    if let Some(drv) = state.drivers.default_115() {
+        let name = drv.account_name().trim().to_owned();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    let cfg = state.config.read();
+    cfg.cookies
+        .main_cookies
+        .iter()
+        .find(|a| a.enabled && !a.cookie.trim().is_empty())
+        .map(|a| a.name.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Shared driver matcher deciding whether a STRM task matches an organizer's target driver.
+///
+/// Reused across file/STRM API handlers and scheduled organizer/STRM pipelines so multi-account
+/// 115 isolation (strict UID priority, terminal-suffix normalization, primary-only generic
+/// matching) and non-115 `storage:`/`plugin:` prefix stripping remain consistent.
+pub(crate) fn strm_task_matches_organizer_driver(
+    state: &AppState,
+    task: &hexgate_core::StrmTaskConfig,
+    org_driver: &str,
+) -> bool {
+    let org_clean = normalize_storage_id(org_driver).trim();
+    if org_driver.trim().is_empty() || org_clean.is_empty() {
+        return true;
+    }
+
+    let task_type_clean = normalize_storage_id(&task.storage_type).trim();
+    let task_name_clean = normalize_storage_id(&task.storage_name).trim();
+
+    let task_is_115 = if !task_type_clean.is_empty() && !is_generic_115_driver_ref(task_type_clean)
+    {
+        is_115_driver_ref_for_state(state, task_type_clean)
+    } else if task_name_clean.is_empty() {
+        true
+    } else if is_non_115_registered_driver(state, task_name_clean)
+        || is_known_non_115_storage_type(task_name_clean)
+    {
+        false
+    } else {
+        is_115_driver_ref_for_state(state, task_name_clean)
+    };
+
+    let org_is_115 = if is_non_115_registered_driver(state, org_clean)
+        || is_known_non_115_storage_type(org_clean)
+    {
+        false
+    } else {
+        is_115_driver_ref_for_state(state, org_clean)
+    };
+
+    if org_is_115 && task_is_115 {
+        let task_ref = if !task_name_clean.is_empty() {
+            task_name_clean
+        } else {
+            task_type_clean
+        };
+        let primary_name = primary_115_account_name_for_state(state);
+        let cfg = state.config.read();
+        return same_115_account_ref_with_pool(
+            &state.pool115,
+            Some(&cfg),
+            primary_name.as_deref(),
+            org_clean,
+            task_ref,
+        );
+    }
+
+    if org_is_115 != task_is_115 {
+        return false;
+    }
+
+    if !task_name_clean.is_empty() {
+        task_name_clean.eq_ignore_ascii_case(org_clean)
+    } else {
+        !task_type_clean.is_empty() && task_type_clean.eq_ignore_ascii_case(org_clean)
+    }
 }
 
 fn resolve_strm_account_key_for_parts(
@@ -1229,21 +1511,13 @@ impl ServerPostUploadHook {
     }
 
     fn same_115_account_ref(&self, a: &str, b: &str) -> bool {
-        let a = normalize_storage_id(a).trim();
-        let b = normalize_storage_id(b).trim();
-        if is_generic_115_driver_ref(a) || is_generic_115_driver_ref(b) {
-            return true;
-        }
-        if a.eq_ignore_ascii_case(b) {
-            return true;
-        }
-        if let (Some(uid_a), Some(uid_b)) = (
-            self.pool115.resolve_uid_by_account_ref(a),
-            self.pool115.resolve_uid_by_account_ref(b),
-        ) {
-            return uid_a == uid_b;
-        }
-        false
+        let primary_name = self
+            .pool115
+            .primary_driver()
+            .map(|d| d.account_name().to_owned())
+            .or_else(|| self.drivers.default_115().map(|d| d.account_name().to_owned()));
+        let cfg = self.config.read();
+        same_115_account_ref_with_pool(&self.pool115, Some(&cfg), primary_name.as_deref(), a, b)
     }
 
     fn path_under_root(path: &str, root: &str) -> bool {
@@ -1998,6 +2272,46 @@ fn is_source_plugin_for_proxy_inheritance(
         return cat.eq_ignore_ascii_case("source");
     }
     is_known_source_plugin_type(plugin_id)
+}
+
+fn resolve_local_aware_storage_proxy(
+    inst: &PluginInstanceConfig,
+    global_proxy: Option<&str>,
+) -> Option<String> {
+    let explicit = {
+        let p = yaml_extra_str(inst, "proxy_url");
+        if !p.is_empty() {
+            p
+        } else {
+            yaml_extra_str(inst, "proxy")
+        }
+    };
+    if !explicit.is_empty() {
+        if is_direct_proxy_override(&explicit) {
+            return None;
+        }
+        return Some(explicit);
+    }
+    let target_base_url = {
+        let b = inst.base_url.trim();
+        if !b.is_empty() {
+            b.to_owned()
+        } else {
+            let eb = yaml_extra_str(inst, "base_url");
+            if !eb.is_empty() {
+                eb
+            } else {
+                yaml_extra_str(inst, "url")
+            }
+        }
+    };
+    if is_private_or_local_base_url(&target_base_url) {
+        return None;
+    }
+    global_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn resolve_instance_target_base_url(
@@ -3089,8 +3403,16 @@ impl AppState {
     }
 
     /// Gracefully shut down all live TG background workers/MTProto sessions and stop all running
-    /// external UDS plugin child processes.
+    /// external UDS plugin child processes within a single shared 3-second budget.
     pub async fn shutdown_runtime_plugins(&self) {
+        self.shutdown_runtime_plugins_with_timeout(Duration::from_secs(3))
+            .await;
+    }
+
+    /// Gracefully shut down all live TG background workers/MTProto sessions and stop all running
+    /// external UDS plugin child processes concurrently within a single shared `budget` (plus a
+    /// 500ms hard outer safety cap so shutdown never exceeds the container SIGKILL window).
+    pub async fn shutdown_runtime_plugins_with_timeout(&self, budget: Duration) {
         let tg_keys: Vec<String> = self
             .tg_sources
             .iter()
@@ -3102,11 +3424,28 @@ impl AppState {
                 tg_instances.push(src);
             }
         }
-        for src in tg_instances {
-            src.shutdown().await;
-        }
         self.dian115_sources.clear();
-        self.plugin_host.stop_all().await;
+
+        let tg_fut = futures_util::future::join_all(
+            tg_instances
+                .into_iter()
+                .map(|src| async move { src.shutdown_with_timeout(budget).await }),
+        );
+        let plugins_fut = self.plugin_host.stop_all_with_timeout(budget);
+        let hard_cap = budget.saturating_add(Duration::from_millis(500));
+
+        if tokio::time::timeout(hard_cap, async move {
+            tokio::join!(tg_fut, plugins_fut);
+        })
+        .await
+        .is_err()
+        {
+            warn!(
+                budget_ms = budget.as_millis() as u64,
+                hard_cap_ms = hard_cap.as_millis() as u64,
+                "shutdown_runtime_plugins timed out waiting for TG sources and external plugins"
+            );
+        }
     }
 
     /// Write a system log entry to `LogBatcher` with `hexgate.log.v1` structured JSON metadata
@@ -4661,15 +5000,19 @@ impl AppState {
 
         // 1. Storage drivers (all 6 cloud drivers built via Stage 2B `::from_plugin_instance(...)`
         //    so `extra.access_token`, `root_path`, `insecure_tls`, and `system.proxy` fallback are
-        //    consistently honored).
+        //    consistently honored). For `webdav` and `openlist`/`alist`, skip `system.proxy`
+        //    fallback on loopback/LAN/private base URLs (and on explicit `direct`/`none`/`off`)
+        //    so a global proxy never breaks local NAS connections.
         let effective_proxy_opt =
             (!effective_proxy.is_empty()).then_some(effective_proxy.as_str());
+        let local_aware_proxy = resolve_local_aware_storage_proxy(inst, global_proxy);
+        let local_aware_proxy_opt = local_aware_proxy.as_deref();
 
         match kind.as_str() {
             "webdav" if !inst.base_url.trim().is_empty() => {
                 let drv = Arc::new(WebDavDriver::new_with_config(
                     WebDavConfig::from_plugin_instance(inst)
-                        .with_proxy_fallback(effective_proxy_opt),
+                        .with_proxy_fallback(local_aware_proxy_opt),
                 ));
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
@@ -4686,7 +5029,7 @@ impl AppState {
             "openlist" | "alist" if !inst.base_url.trim().is_empty() => {
                 let drv = Arc::new(OpenListDriver::new_with_config(
                     OpenListConfig::from_plugin_instance(inst)
-                        .with_proxy_fallback(effective_proxy_opt),
+                        .with_proxy_fallback(local_aware_proxy_opt),
                 ));
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
@@ -8218,5 +8561,481 @@ mod tests {
         );
         assert!(out_storage["extra"].get("proxy_url").is_none());
         assert!(out_storage["extra"].get("_proxy_source").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave22_b1_shutdown_runtime_plugins_with_timeout_runs_tg_and_plugins_concurrently() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+
+        // Start 3 SIGTERM-ignoring UDS plugins under state.plugin_host
+        let drivers_dir = dir.path().join("plugins/drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+        for id in ["w22hang1", "w22hang2", "w22hang3"] {
+            let bin = drivers_dir.join(format!("hexgate-driver-{id}"));
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, os, signal, socketserver, sys
+if os.environ.get("HEXGATE_PLUGIN_MAGIC") != "hexgate.vfs.v1":
+    sys.exit(2)
+sock = None
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "-socket":
+        sock = args[i + 1]; i += 2
+    elif args[i] == "-state-dir":
+        i += 2
+    elif args[i] == "-watch-stdin":
+        i += 1
+    else:
+        i += 1
+if os.path.exists(sock):
+    os.unlink(sock)
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args): pass
+    def do_GET(self):
+        if self.path == "/v1/health":
+            body = json.dumps({{"status":"ok","plugin_id":"{id}","api_version":"vfs.v1","boot_id":"b-{id}","instances":0}}).encode()
+        else:
+            body = json.dumps({{"id":"{id}","category":"storage","display_name":"{id}","version":"1.0.0","api_version":"vfs.v1","capabilities":["vfs_read"]}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+UnixServer(sock, Handler).serve_forever()
+"#
+            );
+            std::fs::write(&bin, script).unwrap();
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+            state
+                .plugin_host
+                .start_plugin(id)
+                .await
+                .expect("start hanging test plugin");
+        }
+
+        // Also register 2 TG channel sources in state.tg_sources
+        for idx in 1..=2 {
+            let tg = Arc::new(
+                TgChannelSource::from_config(TgChannelConfig {
+                    id: format!("tg-w22-{idx}"),
+                    channels: vec![format!("ch{idx}")],
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            state
+                .tg_sources
+                .insert(format!("tg-w22-{idx}"), (format!("fp-{idx}"), tg));
+        }
+        assert_eq!(state.plugin_host.list_running_plugins().len(), 3);
+        assert_eq!(state.tg_sources.len(), 2);
+
+        // With 3 hanging plugins and a 350ms budget: serial would take >= 1050ms;
+        // concurrent shutdown must finish near 350ms (well below 850ms).
+        let started = Instant::now();
+        state
+            .shutdown_runtime_plugins_with_timeout(Duration::from_millis(350))
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(state.tg_sources.is_empty());
+        assert!(state.plugin_host.list_running_plugins().is_empty());
+        assert!(
+            elapsed < Duration::from_millis(850),
+            "shutdown_runtime_plugins_with_timeout(350ms) should run TG + 3 plugins concurrently instead of stacking serially, elapsed={elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave22_b1_register_plugin_instance_skips_system_proxy_for_private_webdav_and_openlist()
+    {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let sys_proxy = "http://127.0.0.1:7890";
+
+        // 1. Helper unit assertions: LAN/loopback base_url (and extra.base_url / extra.url) skip system.proxy
+        for (kind, url) in [
+            ("webdav", "http://192.168.1.10:5244"),
+            ("webdav", "http://127.0.0.1:5005"),
+            ("openlist", "http://192.168.1.10:5244"),
+            ("openlist", "http://127.0.0.1:5005"),
+            ("openlist", "http://nas.local:5244"),
+        ] {
+            let inst = PluginInstanceConfig {
+                id: format!("priv-{kind}"),
+                plugin_type: kind.into(),
+                category: "storage".into(),
+                enabled: true,
+                base_url: url.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_local_aware_storage_proxy(&inst, Some(sys_proxy)),
+                None,
+                "{kind} with private base_url {url} must NOT inherit system.proxy"
+            );
+        }
+
+        // Private URL stored only in extra["base_url"] or extra["url"] when inst.base_url is empty
+        for extra_key in ["base_url", "url"] {
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                extra_key.into(),
+                serde_yaml_ng::Value::String("http://192.168.1.10:5244".into()),
+            );
+            let inst = PluginInstanceConfig {
+                id: "priv-extra".into(),
+                plugin_type: "openlist".into(),
+                category: "storage".into(),
+                enabled: true,
+                base_url: String::new(),
+                extra,
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_local_aware_storage_proxy(&inst, Some(sys_proxy)),
+                None,
+                "private extra.{extra_key} must NOT inherit system.proxy"
+            );
+        }
+
+        // Public URL falls back to system.proxy; explicit direct/none/off stays direct
+        let pub_inst = PluginInstanceConfig {
+            id: "pub-openlist".into(),
+            plugin_type: "openlist".into(),
+            category: "storage".into(),
+            enabled: true,
+            base_url: "https://openlist.example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_local_aware_storage_proxy(&pub_inst, Some(sys_proxy)).as_deref(),
+            Some(sys_proxy),
+            "public openlist must fall back to system.proxy"
+        );
+        for direct_val in ["direct", "none", "OFF"] {
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "proxy_url".into(),
+                serde_yaml_ng::Value::String(direct_val.into()),
+            );
+            let inst_dir = PluginInstanceConfig {
+                id: "pub-direct".into(),
+                plugin_type: "openlist".into(),
+                category: "storage".into(),
+                enabled: true,
+                base_url: "https://openlist.example.com".into(),
+                extra,
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_local_aware_storage_proxy(&inst_dir, Some(sys_proxy)),
+                None,
+                "explicit {direct_val} must stay direct"
+            );
+        }
+
+        // 2. End-to-end verification through `register_plugin_instance`:
+        // Start a mock proxy listener that counts every connection routed to it,
+        // and a local mock backend on 127.0.0.1 that serves both WebDAV PROPFIND and OpenList /api/fs/list.
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+        let proxy_hits_srv = proxy_hits.clone();
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = proxy_listener.accept().await {
+                proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let local_hits = Arc::new(AtomicUsize::new(0));
+        let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_base = format!("http://{}", local_listener.local_addr().unwrap());
+        let local_hits_srv = local_hits.clone();
+        let local_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = local_listener.accept().await {
+                local_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("PROPFIND") {
+                    let body = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+                    let resp = format!(
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = r#"{"code":200,"message":"success","data":{"content":[],"total":0}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = proxy_url.clone();
+            cfg.plugins.instances = vec![
+                PluginInstanceConfig {
+                    id: "local-dav".into(),
+                    name: "Local DAV".into(),
+                    plugin_type: "webdav".into(),
+                    category: "storage".into(),
+                    enabled: true,
+                    base_url: local_base.clone(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "local-ol".into(),
+                    name: "Local OpenList".into(),
+                    plugin_type: "openlist".into(),
+                    category: "storage".into(),
+                    enabled: true,
+                    base_url: local_base.clone(),
+                    token: "static-token".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "public-ol".into(),
+                    name: "Public OpenList".into(),
+                    plugin_type: "openlist".into(),
+                    category: "storage".into(),
+                    enabled: true,
+                    base_url: "https://openlist.example.com".into(),
+                    token: "static-token".into(),
+                    ..Default::default()
+                },
+            ];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        // Local WebDAV & OpenList connect directly to local_listener and NEVER hit proxy_listener
+        let dav = state.drivers.get("local-dav").expect("local-dav registered");
+        let _ = dav.list_dir("/").await;
+        let ol = state.drivers.get("local-ol").expect("local-ol registered");
+        let _ = ol.list_dir("/").await;
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "local webdav/openlist must bypass system.proxy"
+        );
+        assert!(
+            local_hits.load(Ordering::SeqCst) >= 2,
+            "local webdav and openlist should connect directly to local backend"
+        );
+
+        // Public OpenList DOES route through system.proxy (triggering proxy_listener)
+        let pub_ol = state
+            .drivers
+            .get("public-ol")
+            .expect("public-ol registered");
+        let _ = pub_ol.list_dir("/").await;
+        assert!(
+            proxy_hits.load(Ordering::SeqCst) >= 1,
+            "public openlist https://openlist.example.com must route through system.proxy"
+        );
+
+        proxy_task.abort();
+        local_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wave22_b1_strm_task_matches_organizer_driver_multi_115_and_non_115() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies = vec![
+                hexgate_core::CookieAccount {
+                    name: "主号 115 Web".into(),
+                    cookie: "UID=11111_A1_1700000000; CID=cid1; SEID=seid1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                hexgate_core::CookieAccount {
+                    name: "副号 115 App".into(),
+                    cookie: "UID=22222_A1_1700000000; CID=cid2; SEID=seid2".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                // Deliberately same base logical name ("同名账号") as another account would be
+                // distinguished strictly by UID:
+                hexgate_core::CookieAccount {
+                    name: "同名 115 Web".into(),
+                    cookie: "UID=33333_A1_1700000000; CID=cid3; SEID=seid3".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                hexgate_core::CookieAccount {
+                    name: "同名 115 App".into(),
+                    cookie: "UID=44444_A1_1700000000; CID=cid4; SEID=seid4".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ];
+            cfg.plugins.instances = vec![PluginInstanceConfig {
+                id: "nas-dav".into(),
+                name: "NAS WebDAV".into(),
+                plugin_type: "webdav".into(),
+                category: "storage".into(),
+                enabled: true,
+                base_url: "http://192.168.1.10:5005".into(),
+                ..Default::default()
+            }];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        let make_task = |storage_type: &str, storage_name: &str| hexgate_core::StrmTaskConfig {
+            name: "t".into(),
+            path: "/Media".into(),
+            storage_type: storage_type.into(),
+            storage_name: storage_name.into(),
+            ..Default::default()
+        };
+
+        // 1. Empty org_driver matches by default
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &make_task("115", "主号 115 Web"),
+            ""
+        ));
+
+        // 2. Same UID with terminal suffix alias ("主号 115 Web" vs "主号", "storage:115:主号", "cookie:uid:11111")
+        let task_primary = make_task("115", "主号 115 Web");
+        assert!(strm_task_matches_organizer_driver(&state, &task_primary, "主号"));
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_primary,
+            "storage:115:主号"
+        ));
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_primary,
+            "cookie:uid:11111"
+        ));
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &make_task("115", "主号"),
+            "主号 115 Web"
+        ));
+
+        // 3. Multi-115 strict UID isolation: different UIDs MUST NEVER match
+        let task_secondary = make_task("115", "副号 115 App");
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &task_primary,
+            "副号"
+        ));
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &task_primary,
+            "cookie:uid:22222"
+        ));
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &task_secondary,
+            "主号"
+        ));
+        // Even when terminal-suffix-stripped names collide ("同名"), different UIDs MUST NOT match!
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &make_task("115", "同名 115 Web"),
+            "同名 115 App"
+        ));
+
+        // 4. Generic "115" / empty matches primary ONLY, NOT secondary
+        let task_generic = make_task("115", "");
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_generic,
+            "115"
+        ));
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_generic,
+            "主号 115 Web"
+        ));
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_primary,
+            "115"
+        ));
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &task_generic,
+            "副号 115 App"
+        ));
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &task_secondary,
+            "115"
+        ));
+
+        // 5. Non-115 driver with `storage:` / `plugin:` prefixes matches case-insensitively
+        let task_dav = make_task("webdav", "nas-dav");
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_dav,
+            "storage:nas-dav"
+        ));
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_dav,
+            "plugin:NAS-DAV"
+        ));
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &task_dav,
+            "115"
+        ));
+        assert!(!strm_task_matches_organizer_driver(
+            &state,
+            &task_dav,
+            "storage:other-dav"
+        ));
+        // Non-115 fallback to storage_type when storage_name is empty
+        let task_dav_type_only = make_task("webdav", "");
+        assert!(strm_task_matches_organizer_driver(
+            &state,
+            &task_dav_type_only,
+            "storage:WebDAV"
+        ));
     }
 }

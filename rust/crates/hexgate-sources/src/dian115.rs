@@ -3541,11 +3541,13 @@ impl Dian115Source {
                     .unlock_share_payload(num_id, 0, allow_paid_unlock)
                     .await;
             }
-            if let Ok(payload) = self
+            match self
                 .resolve_resource_detail_and_unlock(None, Some(num_id), allow_paid_unlock)
                 .await
             {
-                return Ok(payload);
+                Ok(payload) => return Ok(payload),
+                Err(HexError::NotFound(_)) => {}
+                Err(e) => return Err(e),
             }
             return self
                 .unlock_share_payload(num_id, 0, allow_paid_unlock)
@@ -7729,6 +7731,234 @@ extra:
         assert!(
             matches!(err_dead, HexError::NotFound(_)),
             "expected NotFound when all shares are inactive, got {err_dead:?}"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave22_a2_bare_numeric_id_propagates_risk_blocked_and_falls_back_only_on_not_found() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let unlock_calls = Arc::new(AtomicUsize::new(0));
+        let unlock_calls_srv = Arc::clone(&unlock_calls);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let unlock_calls_c = Arc::clone(&unlock_calls_srv);
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        data.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&data[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end
+                            && data.len() >= hend + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&data).to_string();
+                    let full_path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path = full_path.split('?').next().unwrap_or("/");
+                    let key_bp = resource_by_id_key(701);
+                    let key_over_cost = resource_by_id_key(702);
+                    let key_not_found = resource_by_id_key(703);
+
+                    let (status_line, body, extra) = if path == "/api/portal/auth/browser-challenge"
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "code": "ok", "proof": "pf-w22", "ttl": 300 }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/auth/browser-session" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "server_time_ms": Utc::now().timestamp_millis(),
+                                "ttl": 300
+                            })
+                            .to_string(),
+                            "Set-Cookie: __Host-portal_browser=br-w22; Path=/; HttpOnly\r\n",
+                        )
+                    } else if path == "/api/portal/auth/policy" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({ "turnstile_enabled": false, "turnstile_site_key": "" })
+                                .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/me/entitlements" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "entitlements": {
+                                    "benefits": { "unlock_daily": 20, "big_package_daily": 5 },
+                                    "usage": { "date": shanghai_date_key(), "unlocks": 0, "big_package_unlocks": 0 },
+                                    "remaining": { "unlock_daily": 20, "big_package_daily": 5 }
+                                }
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/resource-detail" && full_path.contains(&key_bp) {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "resource": { "id": 701, "kind": "big_package", "media_type": "tv", "title": "BigPack 701" },
+                                "shares": [{
+                                    "id": 7011,
+                                    "resource_id": 701,
+                                    "status": "active",
+                                    "share_kind": "115",
+                                    "unlock_cost": 5,
+                                    "is_unlocked": false
+                                }]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/resource-detail"
+                        && full_path.contains(&key_over_cost)
+                    {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "resource": { "id": 702, "kind": "normal", "media_type": "movie", "title": "Expensive 702" },
+                                "shares": [{
+                                    "id": 7021,
+                                    "resource_id": 702,
+                                    "status": "active",
+                                    "share_kind": "115",
+                                    "unlock_cost": 50,
+                                    "is_unlocked": false
+                                }]
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/resource-detail"
+                        && full_path.contains(&key_not_found)
+                    {
+                        (
+                            "HTTP/1.1 404 Not Found",
+                            json!({ "code": "not_found" }).to_string(),
+                            "",
+                        )
+                    } else if path == "/api/portal/unlock" {
+                        unlock_calls_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "ok",
+                                "payload": {
+                                    "url_115": "https://115cdn.com/s/sw703fallback?password=ok73",
+                                    "receive_code": "ok73"
+                                },
+                                "unlock": { "cost_points": 0, "already": false }
+                            })
+                            .to_string(),
+                            "",
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 404 Not Found",
+                            json!({ "code": "not_found" }).to_string(),
+                            "",
+                        )
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = Dian115Source::from_config(Dian115Config {
+            id: "dian-w22-numeric".into(),
+            base_url: format!("http://{addr}"),
+            token: "tok-w22".into(),
+            auto_unlock_paid: true,
+            max_unlock_cost_per_item: 20,
+            daily_point_budget: 200,
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Bare numeric ID resolving to a big_package resource MUST return RiskBlocked and NEVER call /api/portal/unlock
+        let err_bp = src.unlock_resource("701").await.unwrap_err();
+        assert!(
+            matches!(err_bp, HexError::RiskBlocked(ref m) if m.contains("大包")),
+            "expected big_package RiskBlocked for bare numeric resource ID 701, got {err_bp:?}"
+        );
+        assert_eq!(
+            unlock_calls.load(Ordering::SeqCst),
+            0,
+            "/api/portal/unlock must NOT be called when big_package guardrail blocks"
+        );
+
+        // 2. Bare numeric ID resolving to a share exceeding max_unlock_cost_per_item MUST return RiskBlocked and NEVER call /api/portal/unlock
+        let err_cost = src.unlock_resource("702").await.unwrap_err();
+        assert!(
+            matches!(err_cost, HexError::RiskBlocked(ref m) if m.contains("单次上限")),
+            "expected max_unlock_cost_per_item RiskBlocked for bare numeric resource ID 702, got {err_cost:?}"
+        );
+        assert_eq!(
+            unlock_calls.load(Ordering::SeqCst),
+            0,
+            "/api/portal/unlock must NOT be called when cost guardrail blocks"
+        );
+
+        // 3. Bare numeric ID that returns 404 NotFound from resource-detail MUST fall back to share_id unlock
+        let fallback_ok = src.unlock_resource("703").await.unwrap();
+        assert_eq!(
+            fallback_ok.url,
+            "https://115cdn.com/s/sw703fallback?password=ok73"
+        );
+        assert_eq!(fallback_ok.receive_code, "ok73");
+        assert_eq!(
+            unlock_calls.load(Ordering::SeqCst),
+            1,
+            "expected exactly one fallback /api/portal/unlock call for 404 NotFound bare share_id"
         );
 
         srv.abort();

@@ -59,12 +59,12 @@ pub use smart::{
 pub use shares::{
     commit_part_state_on_fulfilled, detect_episode_part_from_title, extract_115_share_code,
     format_part_list_label, has_active_part_followup_window, has_part_num, load_pinned_shares,
-    match_share_files_to_wanted, merge_unique_parts, plan_part_followup_candidates,
-    revert_part_followup_state, save_pinned_shares, wanted_unit_keys, CachedShareList,
-    PartFollowupOptions, PartFollowupPlan, PinnedShare, PinnedShareWatcher,
-    ShareAndPartWatchReport, ShareCacheManager, ShareFileEntry, ShareListFetchStatus,
-    ShareListFetcher, ShareTransferBackend, ShareTransferOutcome, ShareTransferRequest,
-    ShareWatchReport,
+    match_share_files_to_wanted, match_share_files_to_wanted_with_satisfied_parts,
+    merge_unique_parts, plan_part_followup_candidates, revert_part_followup_state,
+    save_pinned_shares, wanted_unit_keys, CachedShareList, PartFollowupOptions, PartFollowupPlan,
+    PinnedShare, PinnedShareWatcher, ShareAndPartWatchReport, ShareCacheManager, ShareFileEntry,
+    ShareListFetchStatus, ShareListFetcher, ShareTransferBackend, ShareTransferOutcome,
+    ShareTransferRequest, ShareWatchReport,
 };
 
 // Schedule obligations & movie hibernation exports

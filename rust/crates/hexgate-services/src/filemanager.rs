@@ -3030,7 +3030,200 @@ impl FileManagerService {
         self.store().enqueue_pending_deletion(&row).await
     }
 
+    async fn resolve_pending_deletion_remote_file_id(
+        &self,
+        driver: &Arc<dyn StorageDriver>,
+        item: &PendingDeletionRow,
+    ) -> Result<String> {
+        let direct_id = item.remote_file_id.trim();
+        if !direct_id.is_empty() {
+            return Ok(direct_id.to_owned());
+        }
+        let raw_remote = item.remote_path.trim();
+        if raw_remote.is_empty() {
+            return Err(HexError::InvalidInput(
+                "pending deletion has neither remote_file_id nor remote_path".into(),
+            ));
+        }
+
+        if let Some(rest) = strip_prefix_ignore_ascii_case(raw_remote, "pickcode:") {
+            let pc = rest.trim();
+            if pc.is_empty() {
+                return Err(HexError::InvalidInput(format!(
+                    "invalid empty pickcode in remote_path: {raw_remote}"
+                )));
+            }
+            let store = self.store();
+            if let Ok(Some(cached)) = store.get_remote_file_by_pick_code(pc).await
+                && !cached.file_id.trim().is_empty()
+            {
+                return Ok(cached.file_id.trim().to_owned());
+            }
+            if let Ok(Some(file_row)) = store.get_file_by_pick_code(pc).await
+                && !file_row.fid.trim().is_empty()
+            {
+                return Ok(file_row.fid.trim().to_owned());
+            }
+            if driver.kind() == VfsKind::P115 {
+                if let Ok(d115) = self.resolve_115_driver(&item.driver_name) {
+                    let vf = d115.get_file_info_by_pick_code(pc).await?;
+                    if !vf.id.trim().is_empty() {
+                        return Ok(vf.id.trim().to_owned());
+                    }
+                    return Err(HexError::NotFound(format!(
+                        "115 driver returned empty file_id for pickcode: {pc}"
+                    )));
+                }
+                if let Some(fid) = hexgate_core::pick_code_to_id_string(pc) {
+                    return Ok(fid);
+                }
+            }
+            if let Ok(Some(mapped_path)) = store.get_path_by_pickcode(pc).await
+                && !mapped_path.trim().is_empty()
+            {
+                return Self::resolve_remote_file_id_from_cloud_path(driver, &mapped_path).await;
+            }
+            return Err(HexError::NotFound(format!(
+                "failed to resolve remote_file_id from pickcode: {pc}"
+            )));
+        }
+
+        Self::resolve_remote_file_id_from_cloud_path(driver, raw_remote).await
+    }
+
+    async fn resolve_remote_file_id_from_cloud_path(
+        driver: &Arc<dyn StorageDriver>,
+        raw_remote: &str,
+    ) -> Result<String> {
+        let norm = hexgate_core::normalize_cloud_path(raw_remote);
+        match norm.rsplit_once('/') {
+            Some((parent, name)) if !name.is_empty() => {
+                let parent_dir = if parent.is_empty() { "/" } else { parent };
+                let dir = driver.get_dir_by_path(parent_dir).await?;
+                match driver.search_file_in_dir(&dir.id, name).await? {
+                    Some(f) if !f.id.trim().is_empty() => Ok(f.id.trim().to_owned()),
+                    _ => Err(HexError::NotFound(format!(
+                        "failed to resolve remote_file_id from remote_path: {norm}"
+                    ))),
+                }
+            }
+            _ => Err(HexError::InvalidInput(format!(
+                "invalid remote_path without filename: {}",
+                raw_remote.trim()
+            ))),
+        }
+    }
+
+    fn collect_local_deletion_roots(&self, extra_roots: Option<&[PathBuf]>) -> Vec<PathBuf> {
+        let raw_roots: Vec<PathBuf> = match extra_roots {
+            Some(roots) => roots.to_vec(),
+            None => self
+                .local
+                .roots()
+                .into_iter()
+                .map(|r| r.path)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect(),
+        };
+        let mut allowed = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in raw_roots {
+            if let Ok(canon) = fs::canonicalize(&raw)
+                && canon.is_dir()
+                && canon.parent().is_some()
+                && seen.insert(canon.clone())
+            {
+                allowed.push(canon);
+            }
+        }
+        allowed
+    }
+
+    async fn remove_pending_deletion_local_path(
+        &self,
+        raw_local_path: &str,
+        extra_roots: Option<&[PathBuf]>,
+    ) -> Result<()> {
+        let enforce_roots = extra_roots.is_some() || !self.local.roots().is_empty();
+        let allowed_roots = if enforce_roots {
+            self.collect_local_deletion_roots(extra_roots)
+        } else {
+            Vec::new()
+        };
+
+        for part in raw_local_path.split('|') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let candidate = Path::new(trimmed);
+            if candidate
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                warn!(
+                    path = %trimmed,
+                    "blocked pending deletion local file containing path traversal component"
+                );
+                return Err(HexError::InvalidInput(format!(
+                    "local_path contains forbidden path traversal: {trimmed}"
+                )));
+            }
+            let sym_meta = match fs::symlink_metadata(candidate) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err(e)),
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                warn!(
+                    path = %trimmed,
+                    "blocked pending deletion local path that is a symlink or non-regular file"
+                );
+                return Err(HexError::InvalidInput(format!(
+                    "local_path is not a regular file: {trimmed}"
+                )));
+            }
+
+            let target_to_remove = if enforce_roots {
+                let canon = fs::canonicalize(candidate).map_err(io_err)?;
+                if !canon.is_file()
+                    || !allowed_roots
+                        .iter()
+                        .any(|root| canon.starts_with(root) && canon != *root)
+                {
+                    warn!(
+                        path = %trimmed,
+                        resolved = %canon.display(),
+                        "blocked pending deletion local file outside allowed roots"
+                    );
+                    return Err(HexError::InvalidInput(format!(
+                        "local_path is outside allowed local roots: {trimmed}"
+                    )));
+                }
+                canon
+            } else {
+                candidate.to_path_buf()
+            };
+
+            if let Err(e) = tokio::fs::remove_file(&target_to_remove).await
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(io_err(e));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn purge_due_deletions(&self, limit: i64) -> Result<usize> {
+        self.purge_due_deletions_with_allowed_roots(limit, None)
+            .await
+    }
+
+    pub async fn purge_due_deletions_with_allowed_roots(
+        &self,
+        limit: i64,
+        allowed_roots: Option<&[PathBuf]>,
+    ) -> Result<usize> {
         let store = self.store();
         let due = store.list_due_pending_deletions(limit).await?;
         if due.is_empty() {
@@ -3062,15 +3255,19 @@ impl FileManagerService {
 
         let mut purged = 0usize;
         for (driver_name, rows) in grouped {
-            let (remote_rows, local_only_rows): (Vec<_>, Vec<_>) = rows
-                .into_iter()
-                .partition(|r| !r.remote_file_id.trim().is_empty());
+            // D1-P1-1: Only treat a row as local-only when BOTH `remote_file_id` and
+            // `remote_path` are empty. Rows with an empty `remote_file_id` and non-empty
+            // `remote_path` must resolve the remote target and delete on cloud before purging.
+            let (remote_rows, local_only_rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| {
+                !r.remote_file_id.trim().is_empty() || !r.remote_path.trim().is_empty()
+            });
 
             for item in local_only_rows {
                 let mut err_msg = String::new();
-                if !item.local_path.is_empty()
-                    && let Err(e) = tokio::fs::remove_file(&item.local_path).await
-                    && e.kind() != std::io::ErrorKind::NotFound
+                if !item.local_path.trim().is_empty()
+                    && let Err(e) = self
+                        .remove_pending_deletion_local_path(&item.local_path, allowed_roots)
+                        .await
                 {
                     err_msg = e.to_string();
                 }
@@ -3102,15 +3299,78 @@ impl FileManagerService {
                 }
             };
 
+            let mut aborted_driver = false;
+            let mut resolved_remote_rows: Vec<PendingDeletionRow> =
+                Vec::with_capacity(remote_rows.len());
+            for mut item in remote_rows {
+                if !item.remote_file_id.trim().is_empty() {
+                    item.remote_file_id = item.remote_file_id.trim().to_owned();
+                    resolved_remote_rows.push(item);
+                    continue;
+                }
+                if aborted_driver {
+                    let _ = store
+                        .update_pending_deletion_status(
+                            item.id,
+                            "failed",
+                            "aborted due to upstream rate limit or auth error",
+                        )
+                        .await;
+                    continue;
+                }
+                match self
+                    .resolve_pending_deletion_remote_file_id(&driver, &item)
+                    .await
+                {
+                    Ok(fid) => {
+                        item.remote_file_id = fid;
+                        resolved_remote_rows.push(item);
+                    }
+                    Err(e) => {
+                        if e.is_rate_limited_or_risk() || e.is_auth() {
+                            aborted_driver = true;
+                        }
+                        let msg = e.to_string();
+                        let _ = store
+                            .update_pending_deletion_status(item.id, "failed", &msg)
+                            .await;
+                    }
+                }
+            }
+
             let mut any_remote_deleted = false;
-            for chunk in remote_rows.chunks(PURGE_BATCH_CHUNK) {
+            for chunk in resolved_remote_rows.chunks(PURGE_BATCH_CHUNK) {
+                if aborted_driver {
+                    for item in chunk {
+                        let _ = store
+                            .update_pending_deletion_status(
+                                item.id,
+                                "failed",
+                                "aborted due to upstream rate limit or auth error",
+                            )
+                            .await;
+                    }
+                    continue;
+                }
                 let ids: Vec<String> = chunk.iter().map(|r| r.remote_file_id.clone()).collect();
                 match driver.delete_files(&ids).await {
                     Ok(()) => {
                         any_remote_deleted = true;
                         for item in chunk {
-                            if !item.local_path.is_empty() {
-                                let _ = tokio::fs::remove_file(&item.local_path).await;
+                            if !item.local_path.trim().is_empty()
+                                && let Err(e) = self
+                                    .remove_pending_deletion_local_path(
+                                        &item.local_path,
+                                        allowed_roots,
+                                    )
+                                    .await
+                            {
+                                warn!(
+                                    id = item.id,
+                                    local_path = %item.local_path,
+                                    error = %e,
+                                    "remote deletion succeeded but skipped unsafe/disallowed local_path cleanup"
+                                );
                             }
                             purged += 1;
                             let _ = store
@@ -3161,6 +3421,15 @@ impl FileManagerService {
     }
 
     pub async fn purge_single_deletion(&self, id: i64) -> Result<()> {
+        self.purge_single_deletion_with_allowed_roots(id, None)
+            .await
+    }
+
+    pub async fn purge_single_deletion_with_allowed_roots(
+        &self,
+        id: i64,
+        allowed_roots: Option<&[PathBuf]>,
+    ) -> Result<()> {
         let store = self.store();
         let item = store
             .get_pending_deletion(id)
@@ -3172,34 +3441,47 @@ impl FileManagerService {
                 item.status
             )));
         }
-        let mut remote_err: Option<HexError> = None;
-        if !item.remote_file_id.trim().is_empty() {
-            match self.resolve_driver(&item.driver_name) {
-                Ok(driver) => {
-                    if let Err(e) = driver
-                        .delete_files(std::slice::from_ref(&item.remote_file_id))
-                        .await
-                    {
-                        remote_err = Some(e);
-                    } else {
-                        self.invalidate_storage_cache_persistent(&item.driver_name)
-                            .await;
-                    }
-                }
-                Err(e) => {
-                    remote_err = Some(e);
-                }
+        let has_remote_target =
+            !item.remote_file_id.trim().is_empty() || !item.remote_path.trim().is_empty();
+        if has_remote_target {
+            let remote_res: Result<()> = async {
+                let driver = self.resolve_driver(&item.driver_name)?;
+                let fid = self
+                    .resolve_pending_deletion_remote_file_id(&driver, &item)
+                    .await?;
+                driver.delete_files(std::slice::from_ref(&fid)).await?;
+                self.invalidate_storage_cache_persistent(&item.driver_name)
+                    .await;
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = remote_res {
+                let err_msg = err.to_string();
+                store
+                    .update_pending_deletion_status(id, "failed", &err_msg)
+                    .await?;
+                return Err(err);
             }
         }
-        if let Some(err) = remote_err {
-            let err_msg = err.to_string();
-            store
-                .update_pending_deletion_status(id, "failed", &err_msg)
-                .await?;
-            return Err(err);
-        }
-        if !item.local_path.is_empty() {
-            let _ = tokio::fs::remove_file(&item.local_path).await;
+        if !item.local_path.trim().is_empty()
+            && let Err(err) = self
+                .remove_pending_deletion_local_path(&item.local_path, allowed_roots)
+                .await
+        {
+            if !has_remote_target {
+                let err_msg = err.to_string();
+                store
+                    .update_pending_deletion_status(id, "failed", &err_msg)
+                    .await?;
+                return Err(err);
+            }
+            warn!(
+                id,
+                local_path = %item.local_path,
+                error = %err,
+                "remote deletion succeeded but skipped unsafe/disallowed local_path cleanup"
+            );
         }
         store
             .update_pending_deletion_status(id, "purged", "")
@@ -4203,5 +4485,482 @@ mod tests {
         let purged_row = store.get_pending_deletion(ok_id).await.unwrap().unwrap();
         assert_eq!(purged_row.status, "purged");
         assert!(!local_strm.exists());
+    }
+
+    #[tokio::test]
+    async fn wave22_a1_purge_single_and_due_deletions_resolve_remote_path_pickcode_and_enforce_local_roots()
+    {
+        struct LookupDeleteDriver {
+            fail_delete: AtomicBool,
+            deleted_ids: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for LookupDeleteDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                if hexgate_core::normalize_cloud_path(path) == "/Movies" {
+                    return Ok(VfsFile {
+                        id: "dir_movies".into(),
+                        name: "Movies".into(),
+                        path: "/Movies".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(format!("dir not found: {path}")))
+            }
+            async fn list_dir(&self, dir_id: &str) -> Result<Vec<VfsFile>> {
+                if dir_id == "dir_movies" {
+                    return Ok(vec![
+                        VfsFile {
+                            id: "fid_found_path".into(),
+                            parent_id: "dir_movies".into(),
+                            name: "Found.mkv".into(),
+                            path: "/Movies/Found.mkv".into(),
+                            size: 1024,
+                            is_dir: false,
+                            ..Default::default()
+                        },
+                        VfsFile {
+                            id: "fid_due_path".into(),
+                            parent_id: "dir_movies".into(),
+                            name: "DueFound.mkv".into(),
+                            path: "/Movies/DueFound.mkv".into(),
+                            size: 1024,
+                            is_dir: false,
+                            ..Default::default()
+                        },
+                    ]);
+                }
+                Ok(vec![])
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok("new".into())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, ids: &[String]) -> Result<()> {
+                if self.fail_delete.load(Ordering::SeqCst) {
+                    return Err(HexError::Upstream {
+                        code: 500,
+                        message: "remote delete boom".into(),
+                    });
+                }
+                self.deleted_ids
+                    .lock()
+                    .unwrap()
+                    .extend(ids.iter().cloned());
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let drv = Arc::new(LookupDeleteDriver {
+            fail_delete: AtomicBool::new(false),
+            deleted_ids: Mutex::new(Vec::new()),
+        });
+        let reg = DriverRegistry::new();
+        reg.register("115", drv.clone());
+        let fm = FileManagerService::new(reg, store.clone());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_dir = tmp.path().join("allowed_strm");
+        let outside_dir = tmp.path().join("outside_secret");
+        tokio::fs::create_dir_all(&allowed_dir).await.unwrap();
+        tokio::fs::create_dir_all(&outside_dir).await.unwrap();
+        fm.set_local_roots(&[LocalRootConfig {
+            name: "strm".into(),
+            path: allowed_dir.to_string_lossy().into_owned(),
+            extra: Default::default(),
+        }])
+        .unwrap();
+
+        let past = (Utc::now() - ChronoDuration::hours(1)).to_rfc3339();
+        let future = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339();
+
+        // 1. Empty remote_file_id + resolvable normal remote_path -> resolves & deletes remotely + removes local file
+        let found_local = allowed_dir.join("Found.strm");
+        tokio::fs::write(&found_local, "http://example/found")
+            .await
+            .unwrap();
+        let found_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/Found.mkv".into(),
+                local_path: found_local.to_string_lossy().into_owned(),
+                size_bytes: 1024,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        fm.purge_single_deletion(found_id).await.unwrap();
+        assert_eq!(
+            store.get_pending_deletion(found_id).await.unwrap().unwrap().status,
+            "purged"
+        );
+        assert!(!found_local.exists());
+        assert!(drv.deleted_ids.lock().unwrap().contains(&"fid_found_path".to_owned()));
+
+        // 2. Empty remote_file_id + unresolvable remote_path -> marks "failed", returns Err, preserves local file
+        let missing_local = allowed_dir.join("Missing.strm");
+        tokio::fs::write(&missing_local, "http://example/missing")
+            .await
+            .unwrap();
+        let missing_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/DoesNotExist.mkv".into(),
+                local_path: missing_local.to_string_lossy().into_owned(),
+                size_bytes: 1024,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            fm.purge_single_deletion(missing_id).await,
+            Err(HexError::NotFound(_))
+        ));
+        assert_eq!(
+            store.get_pending_deletion(missing_id).await.unwrap().unwrap().status,
+            "failed"
+        );
+        assert!(
+            missing_local.exists(),
+            "local .strm must NOT be deleted when remote_path lookup fails"
+        );
+
+        // 3. Empty remote_file_id + `PICKCODE:` (case-insensitive) via remote_file_cache, files table, and 115 decode
+        //    Seed right before Step 3 (Step 1 invalidated driver "115" persistent remote_file_cache).
+        store
+            .upsert_remote_file(&RemoteFileCacheRow {
+                id: 0,
+                driver_name: "115".into(),
+                parent_path: "/Movies".into(),
+                path: "/Movies/CachedPick.mkv".into(),
+                file_id: "fid_from_cache".into(),
+                parent_id: "dir_movies".into(),
+                name: "CachedPick.mkv".into(),
+                is_dir: false,
+                size: 512,
+                modified_at: 0,
+                pick_code: "pc_cached_1".into(),
+                sha1: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO files (fid, cid, name, path, size, is_dir, pick_code, sha1) VALUES ('fid_from_files', 'dir_movies', 'FilesPick.mkv', '/Movies/FilesPick.mkv', 512, 0, 'pc_files_1', '')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        for (idx, (rpath, expected_fid)) in [
+            ("PICKCODE:pc_cached_1", "fid_from_cache"),
+            ("pickcode:pc_files_1", "fid_from_files"),
+            ("pickcode:a0xxxx", "15"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lp = allowed_dir.join(format!("pick_{idx}.strm"));
+            tokio::fs::write(&lp, "http://example/pick").await.unwrap();
+            let pid = store
+                .enqueue_pending_deletion(&PendingDeletionRow {
+                    id: 0,
+                    source: "test".into(),
+                    driver_name: "115".into(),
+                    remote_file_id: String::new(),
+                    remote_path: rpath.into(),
+                    local_path: lp.to_string_lossy().into_owned(),
+                    size_bytes: 512,
+                    reason: "test".into(),
+                    status: "pending".into(),
+                    purge_after: future.clone(),
+                    error_message: String::new(),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .await
+                .unwrap();
+            fm.purge_single_deletion(pid).await.unwrap();
+            assert_eq!(
+                store.get_pending_deletion(pid).await.unwrap().unwrap().status,
+                "purged"
+            );
+            assert!(!lp.exists());
+            assert!(
+                drv.deleted_ids
+                    .lock()
+                    .unwrap()
+                    .contains(&expected_fid.to_owned()),
+                "expected {rpath} to resolve to {expected_fid}"
+            );
+        }
+
+        // 4. Unresolvable `pickcode:` -> marks "failed", preserves local file
+        let bad_pc_local = allowed_dir.join("bad_pc.strm");
+        tokio::fs::write(&bad_pc_local, "http://example/bad")
+            .await
+            .unwrap();
+        let bad_pc_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "pickcode:pc_unknown_xyz".into(),
+                local_path: bad_pc_local.to_string_lossy().into_owned(),
+                size_bytes: 512,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            fm.purge_single_deletion(bad_pc_id).await,
+            Err(HexError::NotFound(_))
+        ));
+        assert_eq!(
+            store.get_pending_deletion(bad_pc_id).await.unwrap().unwrap().status,
+            "failed"
+        );
+        assert!(bad_pc_local.exists());
+
+        // 5. Missing driver with empty remote_file_id + non-empty remote_path -> marks "failed", preserves local file
+        let no_drv_local = allowed_dir.join("no_drv.strm");
+        tokio::fs::write(&no_drv_local, "http://example/nodrv")
+            .await
+            .unwrap();
+        let no_drv_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "missing_drv".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/Found.mkv".into(),
+                local_path: no_drv_local.to_string_lossy().into_owned(),
+                size_bytes: 512,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(fm.purge_single_deletion(no_drv_id).await.is_err());
+        assert_eq!(
+            store.get_pending_deletion(no_drv_id).await.unwrap().unwrap().status,
+            "failed"
+        );
+        assert!(no_drv_local.exists());
+
+        // 6. Local root containment (D1-P1-2): refuse bare deletion outside configured local_roots
+        let outside_file = outside_dir.join("secret.txt");
+        tokio::fs::write(&outside_file, "do-not-delete")
+            .await
+            .unwrap();
+        let outside_local_only_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: outside_file.to_string_lossy().into_owned(),
+                size_bytes: 13,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            fm.purge_single_deletion(outside_local_only_id).await,
+            Err(HexError::InvalidInput(_))
+        ));
+        assert_eq!(
+            store
+                .get_pending_deletion(outside_local_only_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert!(
+            outside_file.exists(),
+            "local file outside allowed_roots must never be deleted"
+        );
+
+        // Remote row with disallowed local_path still deletes remote, but refuses bare local deletion
+        let outside_remote_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: "fid_remote_outside_local".into(),
+                remote_path: "/Movies/Any.mkv".into(),
+                local_path: outside_file.to_string_lossy().into_owned(),
+                size_bytes: 13,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: future,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        fm.purge_single_deletion(outside_remote_id).await.unwrap();
+        assert!(
+            outside_file.exists(),
+            "remote purge must not bare-delete local_path outside allowed_roots"
+        );
+
+        // 7. `purge_due_deletions` resolves empty-id remote_path & pickcode:, fails unresolved,
+        //    and blocks outside-root local-only deletion.
+        let due_ok_local = allowed_dir.join("DueFound.strm");
+        let due_fail_local = allowed_dir.join("DueMissing.strm");
+        tokio::fs::write(&due_ok_local, "http://example/due_ok")
+            .await
+            .unwrap();
+        tokio::fs::write(&due_fail_local, "http://example/due_fail")
+            .await
+            .unwrap();
+        let due_ok_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/DueFound.mkv".into(),
+                local_path: due_ok_local.to_string_lossy().into_owned(),
+                size_bytes: 1024,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let due_fail_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: "/Movies/DueMissing.mkv".into(),
+                local_path: due_fail_local.to_string_lossy().into_owned(),
+                size_bytes: 1024,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let due_outside_local_id = store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "test".into(),
+                driver_name: "115".into(),
+                remote_file_id: String::new(),
+                remote_path: String::new(),
+                local_path: outside_file.to_string_lossy().into_owned(),
+                size_bytes: 13,
+                reason: "test".into(),
+                status: "pending".into(),
+                purge_after: past,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let purged = fm.purge_due_deletions(50).await.unwrap();
+        assert_eq!(purged, 1);
+        assert_eq!(
+            store.get_pending_deletion(due_ok_id).await.unwrap().unwrap().status,
+            "purged"
+        );
+        assert!(!due_ok_local.exists());
+        assert!(drv.deleted_ids.lock().unwrap().contains(&"fid_due_path".to_owned()));
+        assert_eq!(
+            store.get_pending_deletion(due_fail_id).await.unwrap().unwrap().status,
+            "failed"
+        );
+        assert!(due_fail_local.exists());
+        assert_eq!(
+            store
+                .get_pending_deletion(due_outside_local_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert!(outside_file.exists());
     }
 }

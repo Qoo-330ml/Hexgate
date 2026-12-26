@@ -2563,6 +2563,8 @@ impl PostDeliveryOrchestrator {
                 200,
             )
             .await?;
+        let candidates =
+            crate::shares::filter_candidates_for_subscription(&sub.source_ids_json, &candidates);
 
         let media_meta: MediaIdentityMeta = self
             .store
@@ -2797,7 +2799,20 @@ impl PostDeliveryOrchestrator {
                 old_att.failure_reason = retain_reason;
             }
             self.store.save_subscription_attempt(&old_att).await?;
-            let _ = self.store.release_episode_claims_by_attempt(old_att.id).await?;
+            let rebound = self
+                .store
+                .rebind_episode_claims_attempt(old_att.id, trial_att.id, &trial_att.info_hash)
+                .await?;
+            if rebound == 0 && !unit_ids.is_empty() {
+                let _ = self
+                    .store
+                    .bind_episode_claims_attempt_for_wanted_ids(
+                        trial_att.subscription_id,
+                        &unit_ids,
+                        trial_att.id,
+                    )
+                    .await?;
+            }
         }
 
         let _ = self
@@ -3222,6 +3237,7 @@ impl PostDeliveryOrchestrator {
 
                     // Wash / upgrade deletion (ONLY after new file is verified!)
                     let mut pending_del_id = 0_i64;
+                    let mut wash_cleanup_err: Option<String> = None;
                     if let Some(ref s) = sel
                         && s.upgrade_pending
                         && !s.upgrade_from_file_path.trim().is_empty()
@@ -3283,21 +3299,27 @@ impl PostDeliveryOrchestrator {
                                 report.wash_deletions_enqueued += 1;
                             }
                             Err(e) => {
-                                // Wash deletion queue failed: do NOT lose track; rollback cleanly to preserve safety!
-                                report.warnings.push(format!(
-                                    "洗版旧文件入回收队列失败({}): {e}",
+                                // Wave 22 [D3-P1-1]: Organizer already produced a verified new_path; never
+                                // rollback to old path/quality on wash cleanup enqueue error (e.g. same
+                                // physical object guard or old file already overwritten/removed), otherwise
+                                // it triggers an infinite wash loop (matches Go upgrade.go:219-233).
+                                let warn_msg = format!(
+                                    "洗版旧文件入延迟回收队列失败({}): {e}",
                                     s.upgrade_from_file_path
-                                ));
-                                self.rollback_organizing_unit(
-                                    &mut w,
-                                    sel.as_ref(),
-                                    &format!("洗版旧文件回收登记失败（{e}），已回退保留原版本"),
-                                    false,
-                                    &mut report,
-                                )
-                                .await?;
-                                touched_subs.insert(w.subscription_id);
-                                continue;
+                                );
+                                report.warnings.push(warn_msg.clone());
+                                let _ = self
+                                    .store
+                                    .record_subscription_activity(&SubscriptionActivityRow {
+                                        subscription_id: w.subscription_id,
+                                        wanted_item_id: Some(w.id),
+                                        event_type: "wash_cleanup_warn".into(),
+                                        summary: warn_msg,
+                                        ..Default::default()
+                                    })
+                                    .await;
+                                pending_del_id = 0;
+                                wash_cleanup_err = Some(e.to_string());
                             }
                         }
                     }
@@ -3305,9 +3327,16 @@ impl PostDeliveryOrchestrator {
                     let next_sel = if let Some(ref s) = sel
                         && s.upgrade_pending
                     {
+                        let reason = if let Some(ref err_msg) = wash_cleanup_err {
+                            format!("洗版完成（旧文件回收登记告警，已保留新版：{err_msg}）")
+                        } else if pending_del_id > 0 {
+                            format!("洗版完成，旧文件已登记待清理 #{pending_del_id}")
+                        } else {
+                            "洗版完成".into()
+                        };
                         Some(WantedSelectionState {
                             phase: "ready".into(),
-                            reason: format!("洗版完成，旧文件已登记待清理 #{pending_del_id}"),
+                            reason,
                             pending_deletion_id: pending_del_id,
                             current_quality: s.upgrade_target_quality.clone(),
                             locked_series_key: s.locked_series_key.clone(),
@@ -4796,10 +4825,16 @@ mod tests {
             "retained"
         );
 
-        // 3. Wash deletion enqueue error triggers zero-loss rollback!
+        // 3. Wash deletion enqueue error warns only and STILL fulfills new version (no rollback loop)!
         let mut w0 = store.get_wanted_item(wanted[0].id).await.unwrap().unwrap();
         w0.status = "organizing".into();
         store.upsert_wanted_item(&w0).await.unwrap();
+        let target_q = QualitySnapshot {
+            version: 1,
+            resolution: "2160p".into(),
+            source_tier: "remux".into(),
+            ..Default::default()
+        };
         save_wanted_selection_state(
             &store,
             w0.id,
@@ -4814,6 +4849,7 @@ mod tests {
                     source_tier: "web-dl".into(),
                     ..Default::default()
                 }),
+                upgrade_target_quality: Some(target_q.clone()),
                 pipeline_job_id: Some(808),
                 ..Default::default()
             }),
@@ -4837,10 +4873,24 @@ mod tests {
             enqueued: Mutex::new(Vec::new()),
         };
         let wash_rep = orch.poll_organizing_wanted(&failing_wash, now).await.unwrap();
-        assert_eq!(wash_rep.wash_reverted, 1);
+        assert_eq!(wash_rep.wash_reverted, 0);
+        assert_eq!(wash_rep.fulfilled, 1);
+        assert_eq!(wash_rep.wash_deletions_enqueued, 0);
+        assert_eq!(wash_rep.warnings.len(), 1);
         let w0_after = store.get_wanted_item(w0.id).await.unwrap().unwrap();
         assert_eq!(w0_after.status, "fulfilled");
-        assert_eq!(w0_after.current_file_path, "/movies/Dune.2021.1080p.mkv");
+        assert_eq!(
+            w0_after.current_file_path,
+            "/movies/Dune.2021.2160p.REMUX.mkv"
+        );
+        let sel_after = load_wanted_selection_state(&store, w0.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sel_after.phase, "ready");
+        assert!(!sel_after.upgrade_pending);
+        assert_eq!(sel_after.pending_deletion_id, 0);
+        assert_eq!(sel_after.current_quality, Some(target_q));
     }
 
     #[tokio::test]
@@ -6637,6 +6687,615 @@ mod tests {
                 )
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn wave22_a3_wash_enqueue_err_warns_and_fulfills_without_rollback_loop() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 1396,
+                imdb_id: "tt0903747".into(),
+                douban_id: String::new(),
+                title: "Breaking Bad".into(),
+                original_title: "Breaking Bad".into(),
+                year: 2008,
+                status: "Ended".into(),
+                release_date: "2008-01-20".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "episode".into(),
+                season_number: 1,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2008-01-20".into(),
+                status: "organizing".into(),
+                search_attempts: 2,
+                current_file_path: "/tv/Breaking Bad/S01/Breaking.Bad.S01E01.1080p.mkv".into(),
+                current_storage_id: "115".into(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+        let w_id = wanted[0].id;
+
+        // Hold an active episode claim for this wanted item to verify it is released on fulfill
+        let expires_at = (now + ChronoDuration::hours(2)).to_rfc3339();
+        let (claims, conflicts) = store
+            .acquire_episode_claims_batch(
+                &[hexgate_db::DownloadEpisodeClaimInput {
+                    scope_key: "tmdb:1396:s1".into(),
+                    episode: 1,
+                    subscription_id: sub_id,
+                    wanted_item_id: Some(w_id),
+                    attempt_id: Some(77),
+                    task_id: "wash-task".into(),
+                    source_type: "cloud_offline".into(),
+                    owner: "orchestrator".into(),
+                    expires_at: Some(expires_at),
+                }],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert!(conflicts.is_empty());
+
+        let old_q = QualitySnapshot {
+            version: 1,
+            resolution: "1080p".into(),
+            source_tier: "web-dl".into(),
+            ..Default::default()
+        };
+        let new_q = QualitySnapshot {
+            version: 1,
+            resolution: "2160p".into(),
+            source_tier: "remux".into(),
+            ..Default::default()
+        };
+        save_wanted_selection_state(
+            &store,
+            w_id,
+            Some(&WantedSelectionState {
+                phase: "upgrading".into(),
+                upgrade_pending: true,
+                upgrade_from_storage_id: "115".into(),
+                upgrade_from_file_path: "/tv/Breaking Bad/S01/Breaking.Bad.S01E01.1080p.mkv".into(),
+                upgrade_from_quality: Some(old_q),
+                upgrade_target_quality: Some(new_q.clone()),
+                pipeline_job_id: Some(909),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let new_path = "/tv/Breaking Bad/S01/Breaking.Bad.S01E01.2160p.REMUX.mkv".to_string();
+        let mut insps = HashMap::new();
+        insps.insert(
+            909,
+            PipelineJobInspection {
+                status: "succeeded".into(),
+                used_organizer: true,
+                organized_files: vec![(1, 1, new_path.clone())],
+                error_message: String::new(),
+            },
+        );
+        let failing_wash = MockWashBackend {
+            inspections: Mutex::new(insps),
+            fail_enqueue: true,
+            enqueued: Mutex::new(Vec::new()),
+        };
+
+        let rep = orch.poll_organizing_wanted(&failing_wash, now).await.unwrap();
+        assert_eq!(rep.checked, 1);
+        assert_eq!(rep.fulfilled, 1);
+        assert_eq!(rep.wash_reverted, 0);
+        assert_eq!(rep.wash_deletions_enqueued, 0);
+        assert_eq!(rep.warnings.len(), 1);
+        assert!(rep.warnings[0].contains("Breaking.Bad.S01E01.1080p.mkv"));
+
+        let w_after = store.get_wanted_item(w_id).await.unwrap().unwrap();
+        assert_eq!(w_after.status, "fulfilled");
+        assert_eq!(w_after.current_file_path, new_path);
+
+        let sel_after = load_wanted_selection_state(&store, w_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sel_after.phase, "ready");
+        assert!(!sel_after.upgrade_pending);
+        assert_eq!(sel_after.pending_deletion_id, 0);
+        assert_eq!(sel_after.current_quality, Some(new_q));
+
+        // Claim released
+        assert!(
+            store
+                .list_active_episode_claims(Some(sub_id), 20)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Activity log recorded both wash_cleanup_warn and upgrade_completed
+        let (acts, _) = store
+            .list_subscription_activities(sub_id, 20, 0)
+            .await
+            .unwrap();
+        assert!(acts.iter().any(|a| a.event_type == "wash_cleanup_warn"));
+        assert!(acts.iter().any(|a| a.event_type == "upgrade_completed"));
+
+        // Polling again is a no-op (no rollback / wash loop)
+        let rep2 = orch.poll_organizing_wanted(&failing_wash, now).await.unwrap();
+        assert_eq!(rep2.checked, 0);
+        assert_eq!(rep2.wash_reverted, 0);
+    }
+
+    #[tokio::test]
+    async fn wave22_a3_parallel_trial_replacement_respects_source_ids_whitelist() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            stalled_minutes_before_replace: 10,
+            stalled_minutes_before_fallback: 60,
+            trial_min_bytes_growth: 1024,
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "movie".into(),
+                tmdb_id: 438631,
+                imdb_id: "tt1160419".into(),
+                douban_id: String::new(),
+                title: "沙丘".into(),
+                original_title: "Dune".into(),
+                year: 2021,
+                status: "Released".into(),
+                release_date: "2021-10-22".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                // Strict whitelist: only pt-allowed is permitted!
+                source_ids_json: r#"["pt-allowed"]"#.into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2021-10-22".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115".into(),
+                active_info_hash: "stalled_old_hash".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+
+        let old_cand = store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-stalled-old".into(),
+                source_instance_id: "pt-allowed".into(),
+                source_kind: "torrent".into(),
+                provider: "pt-allowed".into(),
+                title: "Dune.2021.1080p.WEB-DL.HEVC.CHS-OldGrp".into(),
+                download_url: "https://pt.allowed/download.php?id=1".into(),
+                info_hash: "stalled_old_hash".into(),
+                tmdb_id: 438631,
+                hit_and_run: Some(false),
+                seeders: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Candidate from a non-whitelisted source with higher resolution (would win if unfiltered!)
+        let _forbidden_cand = store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-forbidden-4k".into(),
+                source_instance_id: "pt-forbidden".into(),
+                source_kind: "torrent".into(),
+                provider: "pt-forbidden".into(),
+                title: "Dune.2021.2160p.REMUX.HEVC.CHS-ForbiddenGrp".into(),
+                download_url: "https://pt.forbidden/download.php?id=99".into(),
+                info_hash: "forbidden_4k_hash".into(),
+                tmdb_id: 438631,
+                hit_and_run: Some(false),
+                seeders: Some(200),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let old_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_id: Some(old_cand.id),
+                candidate_fingerprint: "fp-stalled-old".into(),
+                units_json: serde_json::to_string(&vec![wanted[0].id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "stalled_old_hash".into(),
+                save_path: "/downloads/dune".into(),
+                status: "active".into(),
+                stalled_since: Some((now - ChronoDuration::minutes(30)).to_rfc3339()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut tmap = HashMap::new();
+        tmap.insert(
+            "stalled_old_hash".to_owned(),
+            PtTorrentStatus {
+                info_hash: "stalled_old_hash".into(),
+                state: "stalledDL".into(),
+                progress: 0.0,
+                downloaded_bytes: 0,
+                download_speed: 0,
+                save_path: "/downloads/dune".into(),
+                ..Default::default()
+            },
+        );
+        let backend = MockPtBackend {
+            torrents: Mutex::new(tmap),
+            deleted: Mutex::new(Vec::new()),
+            landing_ok: true,
+        };
+
+        // Only forbidden source exists -> must NOT start trial!
+        let r1 = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(r1.trial_started, 0);
+        assert_eq!(
+            store
+                .get_subscription_attempt(old_att_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+
+        // Now add a lower-res candidate from the whitelisted source -> trial MUST pick it, not forbidden 4K!
+        let _allowed_cand = store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-allowed-1080p".into(),
+                source_instance_id: "pt-allowed".into(),
+                source_kind: "torrent".into(),
+                provider: "pt-allowed".into(),
+                title: "Dune.2021.1080p.WEB-DL.HEVC.CHS-AllowedGrp".into(),
+                download_url: "https://pt.allowed/download.php?id=2".into(),
+                info_hash: "allowed_1080p_hash".into(),
+                tmdb_id: 438631,
+                hit_and_run: Some(false),
+                seeders: Some(20),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let r2 = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(r2.trial_started, 1);
+        let attempts = store.list_subscription_attempts(sub_id, 10).await.unwrap();
+        let trial_att = attempts
+            .iter()
+            .find(|a| a.status == "trial")
+            .expect("trial attempt must be created from allowed source");
+        assert_eq!(trial_att.candidate_fingerprint, "fp-allowed-1080p");
+    }
+
+    #[tokio::test]
+    async fn wave22_a3_promote_trial_attempt_atomically_rebinds_episode_claims() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let cfg = SubscriptionConfig {
+            stalled_minutes_before_replace: 10,
+            stalled_minutes_before_fallback: 60,
+            trial_min_bytes_growth: 1024,
+            ..Default::default()
+        };
+        let orch = PostDeliveryOrchestrator::new(store.clone(), cfg);
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95396,
+                imdb_id: "tt11280740".into(),
+                douban_id: String::new(),
+                title: "Severance".into(),
+                original_title: "Severance".into(),
+                year: 2022,
+                status: "Returning Series".into(),
+                release_date: "2022-02-18".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[2]".into(),
+                follow_future: true,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "episode".into(),
+                season_number: 2,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2025-01-17".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115".into(),
+                active_info_hash: "old_pt_hash".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted = store.list_wanted_items(sub_id).await.unwrap();
+        let w_id = wanted[0].id;
+
+        let old_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-old-ep1".into(),
+                units_json: serde_json::to_string(&vec![w_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "old_pt_hash".into(),
+                save_path: "/downloads/sev".into(),
+                status: "replacement_pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let trial_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-trial-ep1".into(),
+                units_json: serde_json::to_string(&vec![w_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115".into(),
+                downloader_id: "qb-1".into(),
+                info_hash: "trial_pt_hash".into(),
+                save_path: "/downloads/sev-trial".into(),
+                status: "trial".into(),
+                replaced_attempt_id: Some(old_att_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Bind episode claim to old_att_id before promotion
+        let expires_at = (now + ChronoDuration::hours(2)).to_rfc3339();
+        let (claims, conflicts) = store
+            .acquire_episode_claims_batch(
+                &[hexgate_db::DownloadEpisodeClaimInput {
+                    scope_key: "tmdb:95396:s2".into(),
+                    episode: 1,
+                    subscription_id: sub_id,
+                    wanted_item_id: Some(w_id),
+                    attempt_id: Some(old_att_id),
+                    task_id: "old_pt_hash".into(),
+                    source_type: "pt".into(),
+                    owner: "orchestrator".into(),
+                    expires_at: Some(expires_at.clone()),
+                }],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert!(conflicts.is_empty());
+
+        let mut tmap = HashMap::new();
+        tmap.insert(
+            "old_pt_hash".to_owned(),
+            PtTorrentStatus {
+                info_hash: "old_pt_hash".into(),
+                state: "stalledDL".into(),
+                progress: 0.0,
+                downloaded_bytes: 0,
+                download_speed: 0,
+                save_path: "/downloads/sev".into(),
+                ..Default::default()
+            },
+        );
+        tmap.insert(
+            "trial_pt_hash".to_owned(),
+            PtTorrentStatus {
+                info_hash: "trial_pt_hash".into(),
+                state: "downloading".into(),
+                progress: 0.30,
+                downloaded_bytes: 4_000_000,
+                download_speed: 500_000,
+                save_path: "/downloads/sev-trial".into(),
+                ..Default::default()
+            },
+        );
+        let backend = MockPtBackend {
+            torrents: Mutex::new(tmap),
+            deleted: Mutex::new(Vec::new()),
+            landing_ok: true,
+        };
+
+        let rep = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(rep.trial_promoted, 1);
+
+        // Claim MUST still exist immediately after promotion (zero lock vacuum) and belong to trial_att
+        let active_claims = store
+            .list_active_episode_claims(Some(sub_id), 20)
+            .await
+            .unwrap();
+        assert_eq!(active_claims.len(), 1);
+        assert_eq!(active_claims[0].episode, 1);
+        assert_eq!(active_claims[0].task_id, "trial_pt_hash");
+
+        // Concurrent acquisition for S02E01 MUST still be blocked while trial_att is active
+        assert!(
+            !store
+                .try_claim_episode(
+                    "tmdb:95396:s2",
+                    1,
+                    sub_id,
+                    "fp-other-dup",
+                    "cloud_offline",
+                    "subscription_engine",
+                    Some(&expires_at),
+                )
+                .await
+                .unwrap()
+        );
+
+        // Releasing old_att_id does NOT touch the rebound claim
+        assert_eq!(
+            store
+                .release_episode_claims_by_attempt(old_att_id)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_active_episode_claims(Some(sub_id), 20)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // When trial_att finishes/fails, release by trial_att_id cleanly releases the claim
+        assert_eq!(
+            store
+                .release_episode_claims_by_attempt(trial_att_id)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .list_active_episode_claims(Some(sub_id), 20)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

@@ -3722,129 +3722,17 @@ fn keepalive_health_sort_priority(health: &str) -> u8 {
     }
 }
 
-const PT_KEEPALIVE_STATE_KEY: &str = "pt_keepalive_status";
-const PT_RSS_STATE_KEY: &str = "pt_rss_autofill_state";
 const PT_RSS_CONFIG_KEY: &str = "pt_rss_autofill_config";
 
-fn default_pt_state_version() -> u32 {
-    1
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PtKeepaliveSitePersisted {
-    #[serde(default)]
-    instance_id: String,
-    #[serde(default)]
-    site_id: String,
-    #[serde(default)]
-    first_seen_at: String,
-    #[serde(default)]
-    last_keepalive_at: String,
-    #[serde(default)]
-    last_keepalive_status: String,
-    #[serde(default)]
-    last_keepalive_message: String,
-    #[serde(default)]
-    next_keepalive_at: String,
-    #[serde(default)]
-    last_checkin_at: String,
-    #[serde(default)]
-    last_checkin_date: String,
-    #[serde(default)]
-    last_checkin_status: String,
-    #[serde(default)]
-    last_checkin_message: String,
-    #[serde(default)]
-    checkin_streak: i64,
-    #[serde(default)]
-    last_points_delta: i64,
-    #[serde(default)]
-    next_checkin_at: String,
-    #[serde(default)]
-    last_manual_login_at: String,
-    #[serde(default)]
-    last_cookie_updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PtKeepalivePersistedState {
-    #[serde(default = "default_pt_state_version")]
-    version: u32,
-    #[serde(default)]
-    updated_at: String,
-    #[serde(default)]
-    last_run_at: String,
-    #[serde(default)]
-    last_summary: Option<Value>,
-    #[serde(default)]
-    sites: BTreeMap<String, PtKeepaliveSitePersisted>,
-}
-
-impl Default for PtKeepalivePersistedState {
-    fn default() -> Self {
-        Self {
-            version: default_pt_state_version(),
-            updated_at: String::new(),
-            last_run_at: String::new(),
-            last_summary: None,
-            sites: BTreeMap::new(),
-        }
-    }
-}
-
-async fn load_pt_keepalive_persisted_state(state: &AppState) -> PtKeepalivePersistedState {
-    match state
-        .store
-        .get_internal_state_json(PT_KEEPALIVE_STATE_KEY)
-        .await
-    {
-        Ok(Some(raw)) if !raw.trim().is_empty() => {
-            serde_json::from_str::<PtKeepalivePersistedState>(&raw).unwrap_or_default()
-        }
-        _ => PtKeepalivePersistedState::default(),
-    }
-}
-
-async fn save_pt_keepalive_persisted_state(
-    state: &AppState,
-    persisted: &mut PtKeepalivePersistedState,
-) {
-    persisted.version = default_pt_state_version();
-    persisted.updated_at = Utc::now().to_rfc3339();
-    if let Ok(raw) = serde_json::to_string(persisted) {
-        let _ = state
-            .store
-            .set_internal_state_json(PT_KEEPALIVE_STATE_KEY, &raw)
-            .await;
-    }
-}
-
-fn ensure_persisted_site_entry<'a>(
-    persisted: &'a mut PtKeepalivePersistedState,
-    instance_id: &str,
-    site_id: &str,
-    now_iso: &str,
-) -> &'a mut PtKeepaliveSitePersisted {
-    let entry = persisted
-        .sites
-        .entry(instance_id.to_owned())
-        .or_insert_with(|| PtKeepaliveSitePersisted {
-            instance_id: instance_id.to_owned(),
-            site_id: site_id.to_owned(),
-            first_seen_at: now_iso.to_owned(),
-            ..Default::default()
-        });
-    if entry.instance_id.is_empty() {
-        entry.instance_id = instance_id.to_owned();
-    }
-    if !site_id.trim().is_empty() {
-        entry.site_id = site_id.to_owned();
-    }
-    if entry.first_seen_at.is_empty() {
-        entry.first_seen_at = now_iso.to_owned();
-    }
-    entry
-}
+// Authoritative persisted state types & helpers shared with `crate::scheduler` (Wave 22 D4-P1-1 / D4-P1-2).
+#[allow(unused_imports)]
+pub(crate) use crate::scheduler::{
+    ensure_pt_keepalive_site_entry as ensure_persisted_site_entry,
+    load_pt_keepalive_persisted_state, load_pt_rss_persisted_state, mask_pt_rss_url_credentials,
+    pt_rss_item_dedupe_key, pt_rss_item_is_seen, save_pt_keepalive_persisted_state,
+    save_pt_rss_persisted_state, PtKeepalivePersistedState, PtKeepaliveSitePersisted,
+    PtRssAutofillPersistedState, PtRssPersistedState, PtRssSiteStatus,
+};
 
 fn apply_keepalive_result_to_persisted(
     rec: &mut PtKeepaliveSitePersisted,
@@ -3860,13 +3748,19 @@ fn apply_keepalive_result_to_persisted(
     rec.last_keepalive_at = ts;
     rec.last_keepalive_status = ka.status.clone();
     rec.last_keepalive_message = ka.message.clone();
+    rec.status = ka.status.clone();
     if ka.status == "ok" {
         rec.next_keepalive_at =
             (now + chrono::Duration::days(policy.keepalive_interval_days.max(1))).to_rfc3339();
+        rec.total_keepalives = rec.total_keepalives.saturating_add(1);
+        rec.consecutive_failures = 0;
+        rec.last_error.clear();
     } else if ka.status == "manual_only" {
         rec.next_keepalive_at.clear();
     } else {
         rec.next_keepalive_at = (now + chrono::Duration::hours(12)).to_rfc3339();
+        rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+        rec.last_error = ka.message.clone();
     }
 }
 
@@ -3889,9 +3783,13 @@ fn apply_checkin_result_to_persisted(
     if ck.points_delta > 0 {
         rec.last_points_delta = i64::from(ck.points_delta);
     }
+    let shanghai = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
     if matches!(ck.status.as_str(), "ok" | "already_signed") {
-        rec.last_checkin_date = now.format("%Y-%m-%d").to_string();
+        rec.last_checkin_date = now.with_timezone(&shanghai).format("%Y-%m-%d").to_string();
         rec.next_checkin_at = (now + chrono::Duration::days(1)).to_rfc3339();
+        rec.total_checkins = rec.total_checkins.saturating_add(1);
+        rec.consecutive_failures = 0;
+        rec.last_error.clear();
         if matches!(
             rec.last_keepalive_status.as_str(),
             "cookie_expired" | "challenge"
@@ -3899,9 +3797,12 @@ fn apply_checkin_result_to_persisted(
             rec.last_keepalive_status = "ok".to_owned();
             rec.last_keepalive_at = now.to_rfc3339();
             rec.last_keepalive_message = "签到成功，登录态有效".to_owned();
+            rec.status = "ok".to_owned();
         }
     } else {
         rec.next_checkin_at = (now + chrono::Duration::hours(6)).to_rfc3339();
+        rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+        rec.last_error = ck.message.clone();
     }
 }
 
@@ -4213,6 +4114,11 @@ async fn build_pt_keepalive_site_view(
         "next_checkin_at": next_ck_at,
         "last_manual_login_at": manual_login_at,
         "last_cookie_updated_at": cookie_updated_at,
+        "status": persisted.map(|p| p.status.as_str()).unwrap_or(""),
+        "last_error": persisted.map(|p| p.last_error.as_str()).unwrap_or(""),
+        "consecutive_failures": persisted.map(|p| p.consecutive_failures).unwrap_or(0),
+        "total_keepalives": persisted.map(|p| p.total_keepalives).unwrap_or(0),
+        "total_checkins": persisted.map(|p| p.total_checkins).unwrap_or(0),
         "last_keepalive": last_ka,
         "last_checkin": last_ck,
     });
@@ -4860,98 +4766,6 @@ impl Default for PtRssAutofillConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PtRssSiteStatus {
-    instance_id: String,
-    instance_name: String,
-    site_id: String,
-    driver: String,
-    enabled: bool,
-    supported: bool,
-    discovered: bool,
-    has_passkey: bool,
-    feed_channel: String,
-    effective_rss_url_masked: String,
-    #[serde(default)]
-    last_discover_at: String,
-    #[serde(default)]
-    last_fetch_at: String,
-    #[serde(default)]
-    last_item_count: usize,
-    #[serde(default)]
-    last_new_count: usize,
-    #[serde(default)]
-    last_status: String,
-    #[serde(default)]
-    last_error: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PtRssAutofillPersistedState {
-    #[serde(default)]
-    updated_at: String,
-    #[serde(default)]
-    last_run_at: String,
-    #[serde(default)]
-    last_discover_at: String,
-    #[serde(default)]
-    seen_keys: Vec<String>,
-    #[serde(default)]
-    sites: BTreeMap<String, PtRssSiteStatus>,
-    #[serde(default)]
-    items: Vec<PtRssFeedItem>,
-}
-
-fn mask_pt_rss_url_credentials(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
-        return trimmed.to_owned();
-    };
-    let pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(k, v)| {
-            let lower = k.to_ascii_lowercase();
-            let masked_val = if matches!(
-                lower.as_str(),
-                "passkey" | "sign" | "token" | "authkey" | "apikey" | "key" | "rsskey"
-            ) {
-                "***".to_owned()
-            } else {
-                v.into_owned()
-            };
-            (k.into_owned(), masked_val)
-        })
-        .collect();
-    if !pairs.is_empty() {
-        parsed.set_query(None);
-        let mut qp = parsed.query_pairs_mut();
-        for (k, v) in pairs {
-            qp.append_pair(&k, &v);
-        }
-    }
-    parsed.to_string()
-}
-
-fn pt_rss_item_dedupe_key(item: &PtRssFeedItem) -> String {
-    if !item.info_hash.trim().is_empty() {
-        return format!("ih:{}", item.info_hash.trim().to_ascii_lowercase());
-    }
-    if !item.guid.trim().is_empty() {
-        return format!("guid:{}:{}", item.site_id.trim(), item.guid.trim());
-    }
-    if !item.torrent_url.trim().is_empty() {
-        return format!("url:{}", item.torrent_url.trim());
-    }
-    format!(
-        "title:{}:{}",
-        item.site_id.trim().to_ascii_lowercase(),
-        item.title.trim().to_ascii_lowercase()
-    )
-}
-
 async fn load_pt_rss_config(state: &AppState) -> PtRssAutofillConfig {
     let mut cfg = match state
         .store
@@ -4974,28 +4788,6 @@ async fn load_pt_rss_config(state: &AppState) -> PtRssAutofillConfig {
     cfg.max_items_per_site = cfg.max_items_per_site.clamp(1, 200);
     cfg.max_cached_items = cfg.max_cached_items.clamp(10, 1000);
     cfg
-}
-
-async fn load_pt_rss_persisted_state(state: &AppState) -> PtRssAutofillPersistedState {
-    match state.store.get_internal_state_json(PT_RSS_STATE_KEY).await {
-        Ok(Some(raw)) if !raw.trim().is_empty() => {
-            serde_json::from_str::<PtRssAutofillPersistedState>(&raw).unwrap_or_default()
-        }
-        _ => PtRssAutofillPersistedState::default(),
-    }
-}
-
-async fn save_pt_rss_persisted_state(
-    state: &AppState,
-    persisted: &mut PtRssAutofillPersistedState,
-) {
-    persisted.updated_at = Utc::now().to_rfc3339();
-    if let Ok(raw) = serde_json::to_string(persisted) {
-        let _ = state
-            .store
-            .set_internal_state_json(PT_RSS_STATE_KEY, &raw)
-            .await;
-    }
 }
 
 fn effective_rss_url_for_instance(inst: &PluginInstanceConfig) -> (String, String) {
@@ -5078,6 +4870,10 @@ fn build_pt_rss_sites_snapshot(
         } else {
             inst.name.trim().to_owned()
         };
+        let auto_rss_url = mask_pt_rss_url_credentials(&pt_extra_str(inst, "auto_rss_url"));
+        let prev_item_count = prev
+            .map(|p| p.last_item_count.max(p.last_items_count))
+            .unwrap_or(0);
         sites.push(PtRssSiteStatus {
             instance_id: inst.id.clone(),
             instance_name,
@@ -5089,9 +4885,23 @@ fn build_pt_rss_sites_snapshot(
             has_passkey,
             feed_channel: channel,
             effective_rss_url_masked: mask_pt_rss_url_credentials(&eff_url),
+            auto_rss_url: prev
+                .map(|p| p.auto_rss_url.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(auto_rss_url),
             last_discover_at: prev.map(|p| p.last_discover_at.clone()).unwrap_or_default(),
             last_fetch_at: prev.map(|p| p.last_fetch_at.clone()).unwrap_or_default(),
-            last_item_count: prev.map(|p| p.last_item_count).unwrap_or(0),
+            last_poll_at: prev
+                .map(|p| {
+                    if !p.last_poll_at.is_empty() {
+                        p.last_poll_at.clone()
+                    } else {
+                        p.last_fetch_at.clone()
+                    }
+                })
+                .unwrap_or_default(),
+            last_item_count: prev_item_count,
+            last_items_count: prev_item_count,
             last_new_count: prev.map(|p| p.last_new_count).unwrap_or(0),
             last_status: prev
                 .map(|p| p.last_status.clone())
@@ -5106,6 +4916,9 @@ fn build_pt_rss_sites_snapshot(
                     }
                 }),
             last_error: prev.map(|p| p.last_error.clone()).unwrap_or_default(),
+            last_etag: prev.map(|p| p.last_etag.clone()).unwrap_or_default(),
+            last_modified: prev.map(|p| p.last_modified.clone()).unwrap_or_default(),
+            seen_keys: prev.map(|p| p.seen_keys.clone()).unwrap_or_default(),
         });
     }
     sites
@@ -5378,6 +5191,11 @@ async fn pt_rss_run(
     let instances = state.config.read().plugins.instances.clone();
     let mut persisted = load_pt_rss_persisted_state(&state).await;
     let mut seen_set: HashSet<String> = persisted.seen_keys.iter().cloned().collect();
+    for s in persisted.sites.values() {
+        for k in &s.seen_keys {
+            seen_set.insert(k.clone());
+        }
+    }
     let now_iso = Utc::now().to_rfc3339();
 
     let mut discovered_updates: HashMap<String, hexgate_sources::pt::PtRssDiscoverResult> =
@@ -5465,17 +5283,28 @@ async fn pt_rss_run(
                 total_fetched += site_count;
                 let mut site_new = 0usize;
                 for it in feed_items {
+                    if pt_rss_item_is_seen(&it, &seen_set) {
+                        duplicates_skipped += 1;
+                        continue;
+                    }
                     let key = pt_rss_item_dedupe_key(&it);
                     if seen_set.insert(key.clone()) {
-                        persisted.seen_keys.push(key);
+                        persisted.seen_keys.push(key.clone());
+                        entry.seen_keys.push(key);
                         newly_added_items.push(it);
                         site_new += 1;
                     } else {
                         duplicates_skipped += 1;
                     }
                 }
+                if entry.seen_keys.len() > 200 {
+                    let drop_n = entry.seen_keys.len() - 200;
+                    entry.seen_keys.drain(0..drop_n);
+                }
                 entry.last_fetch_at = now_iso.clone();
+                entry.last_poll_at = now_iso.clone();
                 entry.last_item_count = site_count;
+                entry.last_items_count = site_count;
                 entry.last_new_count = site_new;
                 entry.last_status = "ok".into();
                 entry.last_error.clear();
@@ -5483,6 +5312,7 @@ async fn pt_rss_run(
             Err(e) => {
                 failed_sites += 1;
                 entry.last_fetch_at = now_iso.clone();
+                entry.last_poll_at = now_iso.clone();
                 entry.last_status = "error".into();
                 entry.last_error = e.to_string();
             }
@@ -19459,5 +19289,302 @@ function download(ctx) {
             }
             DownloaderFetchedPayload::Torrent { .. } => panic!("expected magnet payload"),
         }
+    }
+
+    #[tokio::test]
+    async fn wave22_b4_pt_keepalive_status_bidirectional_interop() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let ka_hits = Arc::new(AtomicUsize::new(0));
+        let ck_hits = Arc::new(AtomicUsize::new(0));
+        let ka_hits_srv = ka_hits.clone();
+        let ck_hits_srv = ck_hits.clone();
+
+        let mock_pt = Router::new()
+            .route(
+                "/index.php",
+                get(move || {
+                    let hits = ka_hits_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html><body>Welcome back, <a href=\"userdetails.php?id=42\">Tester</a> | <a href=\"logout.php\">Logout</a></body></html>"
+                    }
+                }),
+            )
+            .route(
+                "/attendance.php",
+                get(move || {
+                    let hits = ck_hits_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html><body>这是您的第 5 次签到，已连续签到 5 天，本次签到获得 20 魔力值</body></html>"
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_pt).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        // 0. Verify legacy `"items": [...]` payload migrates seamlessly into `"sites"` map.
+        let legacy_future = (Utc::now() + chrono::Duration::days(5)).to_rfc3339();
+        let legacy_payload = json!({
+            "summary": { "total": 1, "ok": 1 },
+            "last_run_at": "2026-01-01T00:00:00Z",
+            "items": [{
+                "instance_id": "pt-legacy",
+                "site_id": "hdsky",
+                "last_keepalive_at": "2026-01-01T00:00:00Z",
+                "last_keepalive_status": "ok",
+                "next_keepalive_at": legacy_future,
+                "last_checkin_date": "2026-01-01",
+                "checkin_streak": 9
+            }]
+        });
+        state
+            .store
+            .set_internal_state_json("pt_keepalive_status", &legacy_payload.to_string())
+            .await
+            .unwrap();
+        let migrated = load_pt_keepalive_persisted_state(&state).await;
+        assert!(migrated.sites.contains_key("pt-legacy"));
+        assert_eq!(migrated.sites["pt-legacy"].checkin_streak, 9);
+        assert_eq!(migrated.sites["pt-legacy"].next_keepalive_at, legacy_future);
+
+        // Configure primary live PT site with keepalive + auto_checkin enabled
+        // (use `ourbits`, which supports standard NexusPHP `/index.php` keepalive and `/attendance.php` checkin).
+        {
+            let mut next = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert("site_id".into(), serde_yaml_ng::Value::String("ourbits".into()));
+            extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("nexusphp".into()),
+            );
+            extra.insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+            extra.insert(
+                "keepalive_interval_days".into(),
+                serde_yaml_ng::Value::Number(3.into()),
+            );
+            extra.insert("auto_checkin".into(), serde_yaml_ng::Value::Bool(true));
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-interop".into(),
+                name: "InteropPT".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: base_url.clone(),
+                token: "c_secure_uid=42; c_secure_pass=xyz".into(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        // 1. Scheduler due sweep runs keepalive + checkin and persists unified `sites` schema.
+        let (ka1, ck1) = crate::scheduler::run_pt_keepalive_sweep_due(&state).await;
+        assert_eq!(ka1, 1);
+        assert_eq!(ck1, 1);
+        assert_eq!(ka_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ck_hits.load(Ordering::SeqCst), 1);
+
+        // Add a second uninitialized PT instance so GET /api/pt/keepalive/status triggers `dirty=true`
+        // and re-saves `pt_keepalive_status` — previously this overwrote scheduler's `"items"`!
+        {
+            let mut next = state.config.read().clone();
+            let mut extra2 = BTreeMap::new();
+            extra2.insert("site_id".into(), serde_yaml_ng::Value::String("mteam".into()));
+            extra2.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("mteam_api".into()),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-mteam-panel".into(),
+                name: "M-Team Panel".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: "https://api.m-team.cc".into(),
+                token: "key".into(),
+                extra: extra2,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        // 2. GET /api/pt/keepalive/status reads full scheduler state AND saves without wiping it.
+        let (st, panel) =
+            call_json(&app, "GET", "/api/pt/keepalive/status", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "panel={panel}");
+        let interop_item = panel["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["instance_id"] == "pt-interop")
+            .expect("pt-interop item in panel status");
+        assert_eq!(interop_item["last_keepalive_status"], "ok");
+        assert!(!interop_item["last_keepalive_at"].as_str().unwrap_or("").is_empty());
+        assert!(!interop_item["next_keepalive_at"].as_str().unwrap_or("").is_empty());
+        assert!(!interop_item["last_checkin_date"].as_str().unwrap_or("").is_empty());
+        assert_eq!(interop_item["total_keepalives"], 1);
+        assert_eq!(interop_item["total_checkins"], 1);
+
+        // 3. Next scheduler due sweep MUST respect `next_keepalive_at` and `last_checkin_date`!
+        let (ka2, ck2) = crate::scheduler::run_pt_keepalive_sweep_due(&state).await;
+        assert_eq!(ka2, 0, "must not re-trigger keepalive before next_keepalive_at");
+        assert_eq!(ck2, 0, "must not re-trigger checkin on same last_checkin_date");
+        assert_eq!(ka_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(ck_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn wave22_b4_pt_rss_autofill_state_bidirectional_interop() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        let feed_stage = Arc::new(AtomicUsize::new(1));
+        let feed_stage_srv = feed_stage.clone();
+        let mock_rss = Router::new().route(
+            "/feed.xml",
+            get(move || {
+                let stage = feed_stage_srv.load(Ordering::SeqCst);
+                async move {
+                    let extra_item = if stage >= 2 {
+                        r#"<item>
+                          <title>Interstellar.2014.2160p.UHD.BluRay</title>
+                          <guid>https://interop-pt.local/details.php?id=303</guid>
+                          <link>https://interop-pt.local/details.php?id=303</link>
+                          <enclosure url="https://interop-pt.local/download.php?id=303&amp;passkey=secret999" length="30000000000" type="application/x-bittorrent"/>
+                        </item>"#
+                    } else {
+                        ""
+                    };
+                    format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+                        <rss version="2.0">
+                          <channel>
+                            <title>InteropPT</title>
+                            <item>
+                              <title>Arrival.2016.2160p.WEB-DL</title>
+                              <guid>https://interop-pt.local/details.php?id=101</guid>
+                              <link>https://interop-pt.local/details.php?id=101</link>
+                              <enclosure url="https://interop-pt.local/download.php?id=101&amp;passkey=secret999" length="12000000000" type="application/x-bittorrent"/>
+                            </item>
+                            <item>
+                              <title>Blade.Runner.2049.2160p.WEB-DL</title>
+                              <guid>https://interop-pt.local/details.php?id=202</guid>
+                              <link>https://interop-pt.local/details.php?id=202</link>
+                              <enclosure url="https://interop-pt.local/download.php?id=202&amp;passkey=secret999" length="18000000000" type="application/x-bittorrent"/>
+                            </item>
+                            {extra_item}
+                          </channel>
+                        </rss>"#
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_rss).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        {
+            let mut next = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert("site_id".into(), serde_yaml_ng::Value::String("interop_pt".into()));
+            extra.insert(
+                "driver".into(),
+                serde_yaml_ng::Value::String("nexusphp".into()),
+            );
+            extra.insert(
+                "rss_url".into(),
+                serde_yaml_ng::Value::String(format!("{base_url}/feed.xml?passkey=secret999")),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "pt-rss-interop".into(),
+                name: "InteropPT".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: base_url.clone(),
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        // 1. Scheduler pass writes unified `PtRssPersistedState` (`sites`, `items`, `seen_keys`, `last_run_at`).
+        let sched_1 = crate::scheduler::run_pt_rss_autofill_pass(&state)
+            .await
+            .unwrap();
+        assert_eq!(sched_1["fetched_items"], 2);
+        assert_eq!(sched_1["new_items"], 2);
+
+        // 2. GET /api/pt/rss/status reads scheduler state with ZERO `.unwrap_or_default()` loss!
+        let (st, status_1) =
+            call_json(&app, "GET", "/api/pt/rss/status", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "status_1={status_1}");
+        assert_eq!(status_1["items"].as_array().unwrap().len(), 2);
+        assert_eq!(status_1["summary"]["seen_keys_count"], 2);
+        assert!(!status_1["summary"]["last_run_at"].as_str().unwrap_or("").is_empty());
+        let site_st = &status_1["sites"][0];
+        assert_eq!(site_st["instance_id"], "pt-rss-interop");
+        assert_eq!(site_st["last_item_count"], 2);
+        assert_eq!(site_st["last_new_count"], 2);
+        assert_eq!(site_st["last_status"], "ok");
+        assert!(
+            !status_1["items"][0]["torrent_url"]
+                .as_str()
+                .unwrap_or("")
+                .contains("secret999"),
+            "cached RSS item URLs must redact passkey"
+        );
+
+        // 3. POST /api/pt/rss/run sees scheduler's `seen_keys` and skips duplicates!
+        let (st, run_1) = call_json(
+            &app,
+            "POST",
+            "/api/pt/rss/run",
+            Some(&tok),
+            Some(json!({ "discover_missing": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "run_1={run_1}");
+        assert_eq!(run_1["summary"]["new_items"], 0);
+        assert_eq!(run_1["summary"]["duplicates_skipped"], 2);
+        assert_eq!(run_1["items"].as_array().unwrap().len(), 2);
+
+        // 4. New item arrives: POST /api/pt/rss/run ingests item #3, then scheduler pass MUST deduplicate it
+        //    and preserve all 3 cached items in `pt_rss_autofill_state`.
+        feed_stage.store(2, Ordering::SeqCst);
+        let (st, run_2) = call_json(
+            &app,
+            "POST",
+            "/api/pt/rss/run",
+            Some(&tok),
+            Some(json!({ "discover_missing": false })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "run_2={run_2}");
+        assert_eq!(run_2["summary"]["new_items"], 1);
+        assert_eq!(run_2["items"].as_array().unwrap().len(), 3);
+
+        let sched_2 = crate::scheduler::run_pt_rss_autofill_pass(&state)
+            .await
+            .unwrap();
+        assert_eq!(sched_2["fetched_items"], 3);
+        assert_eq!(
+            sched_2["new_items"], 0,
+            "scheduler must read API-written seen_keys and not re-dispatch item #3"
+        );
+
+        let (st, status_2) =
+            call_json(&app, "GET", "/api/pt/rss/status", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(status_2["items"].as_array().unwrap().len(), 3);
+        assert_eq!(status_2["summary"]["seen_keys_count"], 3);
     }
 }

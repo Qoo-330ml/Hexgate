@@ -2084,6 +2084,45 @@ impl Store {
         Ok(res.rows_affected())
     }
 
+    /// Atomically transfer all `download_episode_claims` owned by `old_attempt_id` to
+    /// `new_attempt_id` (and update `task_id` when non-empty) without deleting rows or
+    /// creating a lock vacuum during PT trial promotion.
+    pub async fn rebind_episode_claims_attempt(
+        &self,
+        old_attempt_id: i64,
+        new_attempt_id: i64,
+        new_task_id: &str,
+    ) -> Result<u64> {
+        if old_attempt_id <= 0 || new_attempt_id <= 0 {
+            return Ok(0);
+        }
+        let now = now_iso();
+        let task_id = new_task_id.trim();
+        let res = if !task_id.is_empty() {
+            sqlx::query(
+                "UPDATE download_episode_claims SET attempt_id = ?, task_id = ?, updated_at = ? WHERE attempt_id = ?",
+            )
+            .bind(new_attempt_id)
+            .bind(task_id)
+            .bind(&now)
+            .bind(old_attempt_id)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?
+        } else {
+            sqlx::query(
+                "UPDATE download_episode_claims SET attempt_id = ?, updated_at = ? WHERE attempt_id = ?",
+            )
+            .bind(new_attempt_id)
+            .bind(&now)
+            .bind(old_attempt_id)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?
+        };
+        Ok(res.rows_affected())
+    }
+
     pub async fn release_episode_claims_by_attempt(&self, attempt_id: i64) -> Result<u64> {
         if attempt_id <= 0 {
             return Ok(0);
@@ -3145,5 +3184,83 @@ mod tests {
                 .iter()
                 .all(|r| r.driver_name == "drv-big" && r.enabled && !r.user_disabled)
         );
+    }
+
+    #[tokio::test]
+    async fn wave22_a3_rebind_episode_claims_attempt_transfers_ownership_atomically() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let expires_at = (Utc::now() + ChronoDuration::hours(2)).to_rfc3339();
+
+        let (acquired, conflicts) = store
+            .acquire_episode_claims_batch(
+                &[
+                    DownloadEpisodeClaimInput {
+                        scope_key: "tmdb:438631:s1".into(),
+                        episode: 1,
+                        subscription_id: 10,
+                        wanted_item_id: Some(101),
+                        attempt_id: Some(501),
+                        task_id: "old_hash_aaa".into(),
+                        source_type: "pt".into(),
+                        owner: "orchestrator".into(),
+                        expires_at: Some(expires_at.clone()),
+                    },
+                    DownloadEpisodeClaimInput {
+                        scope_key: "tmdb:438631:s1".into(),
+                        episode: 2,
+                        subscription_id: 10,
+                        wanted_item_id: Some(102),
+                        attempt_id: Some(501),
+                        task_id: "old_hash_aaa".into(),
+                        source_type: "pt".into(),
+                        owner: "orchestrator".into(),
+                        expires_at: Some(expires_at.clone()),
+                    },
+                    DownloadEpisodeClaimInput {
+                        scope_key: "tmdb:438631:s1".into(),
+                        episode: 3,
+                        subscription_id: 10,
+                        wanted_item_id: Some(103),
+                        attempt_id: Some(999),
+                        task_id: "other_hash_zzz".into(),
+                        source_type: "pt".into(),
+                        owner: "orchestrator".into(),
+                        expires_at: Some(expires_at.clone()),
+                    },
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(acquired.len(), 3);
+        assert!(conflicts.is_empty());
+
+        // Atomic rebind from attempt 501 -> 502 with new_task_id
+        let rebound = store
+            .rebind_episode_claims_attempt(501, 502, "trial_hash_bbb")
+            .await
+            .unwrap();
+        assert_eq!(rebound, 2);
+
+        // No lock vacuum: all 3 claims still active and ep1/ep2 now have task_id = trial_hash_bbb
+        let active = store.list_active_episode_claims(Some(10), 20).await.unwrap();
+        assert_eq!(active.len(), 3);
+        for c in &active {
+            if c.episode == 1 || c.episode == 2 {
+                assert_eq!(c.task_id, "trial_hash_bbb");
+            } else {
+                assert_eq!(c.task_id, "other_hash_zzz");
+            }
+        }
+
+        // Old attempt no longer owns any claims
+        assert_eq!(store.release_episode_claims_by_attempt(501).await.unwrap(), 0);
+        // New attempt owns both rebound claims and releases them cleanly
+        assert_eq!(store.release_episode_claims_by_attempt(502).await.unwrap(), 2);
+        // Unrelated attempt 999 remains untouched
+        let remaining = store.list_active_episode_claims(Some(10), 20).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].episode, 3);
     }
 }

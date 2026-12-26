@@ -1684,20 +1684,47 @@ impl TgChannelSource {
     }
 
     /// Gracefully stop all background workers (supervisor, periodic sync, active backfill)
-    /// and disconnect MTProto.
+    /// and disconnect MTProto within a single shared 3-second shutdown budget.
     pub async fn shutdown(&self) {
+        self.shutdown_with_timeout(Duration::from_secs(3)).await;
+    }
+
+    /// Gracefully stop all background workers (supervisor, periodic sync, active backfill)
+    /// and disconnect MTProto within a single shared `budget`.
+    /// Any worker `JoinHandle` still running at the deadline is explicitly aborted and briefly
+    /// awaited so cancellation completes promptly.
+    pub async fn shutdown_with_timeout(&self, budget: Duration) {
+        let deadline = tokio::time::Instant::now() + budget;
         self.shutdown_token.cancel();
-        self.backfill.stop_and_wait(Duration::from_secs(3)).await;
-        if let Some(ref mgr) = self.mtproto {
-            mgr.disconnect().await;
-        }
+
         let handles: Vec<JoinHandle<()>> = {
             let mut g = self.worker_handles.write();
             std::mem::take(&mut *g)
         };
-        for h in handles {
-            let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
-        }
+
+        let backfill_fut = async {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            self.backfill.stop_and_wait(remaining).await;
+        };
+
+        let mtproto_fut = async {
+            if let Some(ref mgr) = self.mtproto {
+                let _ = tokio::time::timeout_at(deadline, mgr.disconnect()).await;
+            }
+        };
+
+        let workers_fut = async {
+            let futs = handles.into_iter().map(|mut h| async move {
+                if tokio::time::timeout_at(deadline, &mut h).await.is_err() {
+                    h.abort();
+                    let _ = tokio::time::timeout(Duration::from_millis(50), h).await;
+                }
+            });
+            futures_util::future::join_all(futs).await;
+        };
+
+        tokio::join!(backfill_fut, mtproto_fut, workers_fut);
+
         if self.enable_realtime_monitor {
             self.realtime.set_state("stopped", "");
         }
@@ -4452,5 +4479,67 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave22_a2_shutdown_with_timeout_shares_single_budget_and_aborts_hanging_workers() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct AbortDropGuard(Arc<AtomicUsize>);
+        impl Drop for AbortDropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut src = TgChannelSource::from_config(TgChannelConfig {
+            id: "tg-w22-shutdown".into(),
+            channels: vec!["demo".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        src.enable_realtime_monitor = true;
+
+        // Simulate an active backfill that ignores cancellation and never notifies done_notify
+        {
+            let mut g = src.backfill.inner.write();
+            g.progress.running = true;
+            g.cancel = Some(src.shutdown_token.child_token());
+            g.done_notify = Arc::new(Notify::new());
+        }
+
+        // Spawn 3 hanging workers that ignore shutdown_token
+        let dropped_count = Arc::new(AtomicUsize::new(0));
+        {
+            let mut handles = src.worker_handles.write();
+            for _ in 0..3 {
+                let counter = Arc::clone(&dropped_count);
+                handles.push(tokio::spawn(async move {
+                    let _guard = AbortDropGuard(counter);
+                    futures_util::future::pending::<()>().await;
+                }));
+            }
+        }
+        // Let spawned tasks start executing so their drop guards are live on the task stack
+        tokio::task::yield_now().await;
+
+        let budget = Duration::from_millis(150);
+        let started = Instant::now();
+        src.shutdown_with_timeout(budget).await;
+        let elapsed = started.elapsed();
+
+        assert!(src.shutdown_token.is_cancelled());
+        assert!(src.worker_handles.read().is_empty());
+        assert_eq!(src.realtime_snapshot().state, "stopped");
+        assert_eq!(
+            dropped_count.load(Ordering::SeqCst),
+            3,
+            "all 3 hanging workers must be explicitly aborted and dropped"
+        );
+        // Shared budget must complete near 150ms (well below 4 * 150ms = 600ms serial stacking)
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "shutdown_with_timeout should share a single 150ms budget instead of stacking serially, elapsed={elapsed:?}"
+        );
     }
 }
