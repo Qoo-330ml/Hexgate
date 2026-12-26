@@ -58,6 +58,7 @@ p224 = { version = "0.13", features = ["ecdh", "arithmetic"] }
 elliptic-curve = { version = "0.13", features = ["ecdh"] }
 num-bigint = "0.4"
 lz4_flex = "0.11"
+flate2 = "1"
 crc32fast = "1"
 sha1 = "0.10"
 sha2 = "0.10"

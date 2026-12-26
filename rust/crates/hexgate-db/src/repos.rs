@@ -29,6 +29,31 @@ impl Store {
         &self.pool
     }
 
+    /// Acquire a `BEGIN IMMEDIATE` SQLite write transaction with bounded retry on busy/locked errors.
+    /// This prevents two concurrent `DEFERRED` transactions from deadlocking on read->write upgrades.
+    pub async fn begin_immediate(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
+        const MAX_ATTEMPTS: u32 = 8;
+        let mut last_err = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self.pool.begin_with("BEGIN IMMEDIATE").await {
+                Ok(tx) => return Ok(tx),
+                Err(e) => {
+                    let msg = e.to_string().to_ascii_lowercase();
+                    let retryable = msg.contains("locked") || msg.contains("busy");
+                    last_err = Some(e);
+                    if !retryable || attempt == MAX_ATTEMPTS {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)))
+                        .await;
+                }
+            }
+        }
+        Err(db_err(last_err.unwrap_or_else(|| {
+            sqlx::Error::Protocol("failed to acquire immediate sqlite transaction".into())
+        })))
+    }
+
     // -------------------------------------------------------------------------
     // Path <-> PickCode Cache & Binding Generation
     // -------------------------------------------------------------------------
@@ -52,7 +77,7 @@ impl Store {
         reason: &str,
     ) -> Result<i64> {
         let now = now_iso();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_immediate().await?;
         let current: Option<(i64,)> = sqlx::query_as(
             "SELECT generation FROM binding_generation_states WHERE scope_key = ?",
         )
@@ -94,7 +119,7 @@ impl Store {
             return Ok(0);
         }
         let now = now_iso();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_immediate().await?;
         for (path, pick_code) in entries {
             sqlx::query(
                 r#"INSERT INTO path_pickcode (path, pick_code, binding_generation, updated_at)
@@ -147,7 +172,7 @@ impl Store {
             return Ok(0);
         }
         let now = now_iso();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_immediate().await?;
         for r in rows {
             sqlx::query(
                 r#"INSERT INTO remote_file_cache
@@ -438,7 +463,7 @@ impl Store {
     pub async fn list_due_pending_deletions(&self, limit: i64) -> Result<Vec<PendingDeletionRow>> {
         let now = now_iso();
         sqlx::query_as(
-            "SELECT * FROM pending_deletions WHERE status = 'pending' AND purge_after <= ? ORDER BY id ASC LIMIT ?",
+            "SELECT * FROM pending_deletions WHERE status = 'pending' AND datetime(purge_after) <= datetime(?) ORDER BY id ASC LIMIT ?",
         )
         .bind(&now)
         .bind(limit.clamp(1, 500))
@@ -526,7 +551,7 @@ impl Store {
 
     pub async fn upsert_media_item(&self, item: &MediaItemRow) -> Result<i64> {
         let now = now_iso();
-        sqlx::query(
+        let (id,): (i64,) = sqlx::query_as(
             r#"INSERT INTO media_items
                (kind, tmdb_id, imdb_id, douban_id, title, original_title, year, status,
                 release_date, poster_path, backdrop_path, created_at, updated_at)
@@ -541,7 +566,8 @@ impl Store {
                  release_date = excluded.release_date,
                  poster_path = excluded.poster_path,
                  backdrop_path = excluded.backdrop_path,
-                 updated_at = excluded.updated_at"#,
+                 updated_at = excluded.updated_at
+               RETURNING id"#,
         )
         .bind(&item.kind)
         .bind(item.tmdb_id)
@@ -556,16 +582,9 @@ impl Store {
         .bind(&item.backdrop_path)
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-
-        let (id,): (i64,) = sqlx::query_as("SELECT id FROM media_items WHERE kind = ? AND tmdb_id = ?")
-            .bind(&item.kind)
-            .bind(item.tmdb_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db_err)?;
         Ok(id)
     }
 
@@ -712,7 +731,7 @@ impl Store {
         let now = now_iso();
         // Clean up expired active claims for this (scope_key, episode) first.
         sqlx::query(
-            "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?",
+            "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND datetime(expires_at) <= datetime(?)",
         )
         .bind(scope_key)
         .bind(episode)
@@ -808,8 +827,8 @@ impl Store {
 
     pub async fn record_playback_daily_stat(&self, date: &str, dedupe_key: &str, ttl_iso: &str) -> Result<bool> {
         let now = now_iso();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query("DELETE FROM playback_stat_dedupes WHERE expires_at <= ?")
+        let mut tx = self.begin_immediate().await?;
+        sqlx::query("DELETE FROM playback_stat_dedupes WHERE datetime(expires_at) <= datetime(?)")
             .bind(&now)
             .execute(&mut *tx)
             .await
@@ -852,7 +871,7 @@ impl Store {
             return Ok(0);
         }
         let now = now_iso();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_immediate().await?;
         for item in items {
             let sha1 = item.sha1.trim().to_ascii_uppercase();
             sqlx::query(
@@ -928,7 +947,7 @@ impl Store {
         idempotency_key: &str,
     ) -> Result<i64> {
         let now = now_iso();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_immediate().await?;
         if !idempotency_key.is_empty() {
             let existing: Option<(i64,)> = sqlx::query_as(
                 "SELECT balance_after FROM wallet_transactions WHERE idempotency_key = ? LIMIT 1",
@@ -995,7 +1014,7 @@ impl Store {
             return Ok(());
         }
         let now = now_iso();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_immediate().await?;
         for e in entries {
             sqlx::query(
                 "INSERT INTO system_logs (level, category, message, metadata, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -1018,7 +1037,7 @@ impl Store {
             return Ok(());
         }
         let now = now_iso();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self.begin_immediate().await?;
         for e in entries {
             sqlx::query(
                 r#"INSERT INTO api_request_logs
@@ -1350,7 +1369,7 @@ impl Store {
 
     pub async fn upsert_episode_plan(&self, plan: &DownloadEpisodePlanRow) -> Result<i64> {
         let now = now_iso();
-        let res = sqlx::query(
+        let (id,): (i64,) = sqlx::query_as(
             r#"INSERT INTO download_episode_plans
                (plan_key, subscription_id, attempt_id, pipeline_job_id, organizer_record_id,
                 tmdb_id, media_type, media_title, file_index, file_path, file_size,
@@ -1365,7 +1384,8 @@ impl Store {
                  organize_status = excluded.organize_status,
                  target_path = excluded.target_path,
                  note = excluded.note,
-                 updated_at = excluded.updated_at"#,
+                 updated_at = excluded.updated_at
+               RETURNING id"#,
         )
         .bind(&plan.plan_key)
         .bind(plan.subscription_id)
@@ -1392,10 +1412,10 @@ impl Store {
         .bind(&plan.note)
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(res.last_insert_rowid())
+        Ok(id)
     }
 
     pub async fn patch_episode_plan(
@@ -1460,16 +1480,30 @@ impl Store {
     }
 
     pub async fn delete_subscription(&self, id: i64) -> Result<u64> {
-        sqlx::query("DELETE FROM subscription_wanted_items WHERE subscription_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.begin_immediate().await?;
+        const CASCADE_DELETES: &[&str] = &[
+            "DELETE FROM subscription_wanted_items WHERE subscription_id = ?",
+            "DELETE FROM subscription_attempts WHERE subscription_id = ?",
+            "DELETE FROM subscription_activities WHERE subscription_id = ?",
+            "DELETE FROM subscription_schedule_obligations WHERE subscription_id = ?",
+            "DELETE FROM movie_search_schedules WHERE subscription_id = ?",
+            "DELETE FROM download_episode_claims WHERE subscription_id = ?",
+            "DELETE FROM subscription_share_skips WHERE subscription_id = ?",
+            "DELETE FROM download_episode_plans WHERE subscription_id = ?",
+        ];
+        for sql in CASCADE_DELETES {
+            sqlx::query(*sql)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
         let res = sqlx::query("DELETE FROM subscriptions WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected())
     }
 
@@ -1543,7 +1577,7 @@ impl Store {
             .map_err(db_err)?;
             return Ok(rule.id);
         }
-        let res = sqlx::query(
+        let (id,): (i64,) = sqlx::query_as(
             r#"INSERT INTO subscription_rule_sets
                (name, is_default, priority, match_rules_json, spec_json, upgrade_enabled,
                 upgrade_ladder_json, cutoff_json, created_at, updated_at)
@@ -1556,7 +1590,8 @@ impl Store {
                  upgrade_enabled = excluded.upgrade_enabled,
                  upgrade_ladder_json = excluded.upgrade_ladder_json,
                  cutoff_json = excluded.cutoff_json,
-                 updated_at = excluded.updated_at"#,
+                 updated_at = excluded.updated_at
+               RETURNING id"#,
         )
         .bind(&rule.name)
         .bind(rule.is_default)
@@ -1568,10 +1603,10 @@ impl Store {
         .bind(&rule.cutoff_json)
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(res.last_insert_rowid())
+        Ok(id)
     }
 
     pub async fn delete_subscription_rule_set(&self, id: i64) -> Result<u64> {

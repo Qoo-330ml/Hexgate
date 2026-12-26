@@ -377,21 +377,42 @@ impl EmbyMonitorService {
     }
 
     pub async fn batch_add_expiry(&self, user_ids: &[String], days: i64) -> Result<usize> {
-        let target = (Utc::now() + ChronoDuration::days(days.max(1))).to_rfc3339();
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let add_days = days.max(1);
+        let mut tx = self.store.begin_immediate().await?;
         let mut updated = 0usize;
         for uid in user_ids {
+            let current_exp: Option<String> = sqlx::query_scalar(
+                "SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = ?",
+            )
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?
+            .flatten();
+
+            let base = current_exp
+                .as_deref()
+                .and_then(hexgate_db::parse_compat_timestamp)
+                .filter(|dt| *dt > now)
+                .unwrap_or(now);
+            let target = (base + ChronoDuration::days(add_days)).to_rfc3339();
+
             let res = sqlx::query(
                 "UPDATE emby_user_accounts SET expires_at = ?, never_expires = 0, updated_at = ? WHERE emby_user_id = ?",
             )
             .bind(&target)
-            .bind(&now)
+            .bind(&now_iso)
             .bind(uid)
-            .execute(self.store.pool())
+            .execute(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
             updated += res.rows_affected() as usize;
         }
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
         Ok(updated)
     }
 
@@ -592,13 +613,17 @@ impl EmbyMonitorService {
     }
 
     pub async fn inspect_invite(&self, code: &str) -> Result<Option<EmbyInviteRow>> {
+        let trimmed = code.trim();
+        let token_hash = hex::encode(Sha256::digest(trimmed.as_bytes()));
         sqlx::query_as(
             r#"SELECT code, expires_at, max_uses, used_count, group_id, library_scope,
                       account_valid_days, inviter_emby_user_id, invitee_emby_user_id,
                       invitee_emby_user_name, cost_granules, note, is_active, created_by, created_at
-               FROM emby_invites WHERE code = ?"#,
+               FROM emby_invites
+               WHERE code = ? OR (token_hash <> '' AND token_hash = ?)"#,
         )
-        .bind(code.trim())
+        .bind(trimmed)
+        .bind(&token_hash)
         .fetch_optional(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))
@@ -613,21 +638,65 @@ impl EmbyMonitorService {
         if username.is_empty() {
             return Err(HexError::InvalidInput("username required".into()));
         }
-        let inv = self
-            .inspect_invite(code)
-            .await?
-            .ok_or_else(|| HexError::NotFound(format!("invite not found: {code}")))?;
-        let now_iso = Utc::now().to_rfc3339();
-        if !inv.is_active || inv.used_count >= inv.max_uses || inv.expires_at < now_iso {
+        let trimmed_code = code.trim();
+        let token_hash = hex::encode(Sha256::digest(trimmed_code.as_bytes()));
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+
+        let mut tx = self.store.begin_immediate().await?;
+        let inv: EmbyInviteRow = sqlx::query_as(
+            r#"SELECT code, expires_at, max_uses, used_count, group_id, library_scope,
+                      account_valid_days, inviter_emby_user_id, invitee_emby_user_id,
+                      invitee_emby_user_name, cost_granules, note, is_active, created_by, created_at
+               FROM emby_invites
+               WHERE code = ? OR (token_hash <> '' AND token_hash = ?)"#,
+        )
+        .bind(trimmed_code)
+        .bind(&token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?
+        .ok_or_else(|| HexError::NotFound(format!("invite not found: {code}")))?;
+
+        if !inv.is_active
+            || inv.used_count >= inv.max_uses
+            || (!inv.expires_at.trim().is_empty()
+                && hexgate_db::is_timestamp_due(&inv.expires_at, now))
+        {
             return Err(HexError::InvalidInput("invite expired or exhausted".into()));
         }
 
         let emby_user_id = format!("usr_{}", &Uuid::now_v7().simple().to_string()[..12]);
         let expires_at = if inv.account_valid_days > 0 {
-            Some((Utc::now() + ChronoDuration::days(inv.account_valid_days)).to_rfc3339())
+            Some((now + ChronoDuration::days(inv.account_valid_days)).to_rfc3339())
         } else {
             None
         };
+
+        // Atomically claim one invite slot before creating the account
+        let claimed = sqlx::query(
+            r#"UPDATE emby_invites
+               SET used_count = used_count + 1,
+                   is_active = CASE WHEN used_count + 1 < max_uses THEN 1 ELSE 0 END,
+                   invitee_emby_user_id = ?,
+                   invitee_emby_user_name = ?,
+                   used_at = ?,
+                   updated_at = ?
+               WHERE code = ? AND is_active = 1 AND used_count < max_uses"#,
+        )
+        .bind(&emby_user_id)
+        .bind(username)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .bind(&inv.code)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        if claimed.rows_affected() == 0 {
+            return Err(HexError::InvalidInput("invite expired or exhausted".into()));
+        }
+
         sqlx::query(
             r#"INSERT INTO emby_user_accounts
                (emby_user_id, emby_user_name, display_name, expires_at, inviter_emby_user_id, created_at, updated_at)
@@ -640,38 +709,32 @@ impl EmbyMonitorService {
         .bind(&inv.inviter_emby_user_id)
         .bind(&now_iso)
         .bind(&now_iso)
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
         if !inv.group_id.is_empty() {
-            let _ = self.add_group_member(&inv.group_id, &emby_user_id).await;
+            sqlx::query(
+                "INSERT OR IGNORE INTO emby_user_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(&inv.group_id)
+            .bind(&emby_user_id)
+            .bind(&now_iso)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
         }
 
-        let next_used = inv.used_count + 1;
-        let still_active = next_used < inv.max_uses;
-        sqlx::query(
-            r#"UPDATE emby_invites
-               SET used_count = ?, is_active = ?, invitee_emby_user_id = ?, invitee_emby_user_name = ?,
-                   used_at = ?, updated_at = ?
-               WHERE code = ?"#,
-        )
-        .bind(next_used)
-        .bind(still_active)
-        .bind(&emby_user_id)
-        .bind(username)
-        .bind(&now_iso)
-        .bind(&now_iso)
-        .bind(&inv.code)
-        .execute(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
-
-        sqlx::query_as("SELECT * FROM emby_user_accounts WHERE emby_user_id = ?")
+        let account = sqlx::query_as("SELECT * FROM emby_user_accounts WHERE emby_user_id = ?")
             .bind(&emby_user_id)
-            .fetch_one(self.store.pool())
+            .fetch_one(&mut *tx)
             .await
-            .map_err(|e| HexError::Other(e.to_string()))
+            .map_err(|e| HexError::Other(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(account)
     }
 
     pub async fn delete_invite(&self, code: &str) -> Result<u64> {

@@ -1,8 +1,13 @@
 use std::collections::HashMap;
+use std::io::{Read, Write};
 
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use hexgate_core::{HexError, Result};
 use hexgate_db::{Store, StrmIncrementalBaselineRow};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 /// Lightweight observed remote file entry emitted during STRM scans.
 /// Feeds both incremental baseline diffs AND HexPool publish allowlist without re-scanning 115!
@@ -61,7 +66,7 @@ pub fn diff_baselines(prev: &[ObservedFile], curr: &[ObservedFile]) -> BaselineD
     diff
 }
 
-/// Persist a baseline snapshot into SQLite `strm_incremental_baselines`.
+/// Persist a baseline snapshot as gzip-compressed JSON into SQLite `strm_incremental_baselines`.
 pub async fn save_baseline_snapshot(
     store: &Store,
     account_key: &str,
@@ -70,8 +75,15 @@ pub async fn save_baseline_snapshot(
     root_cid: &str,
     snapshot: &BaselineSnapshot,
 ) -> Result<()> {
-    let payload = serde_json::to_vec(snapshot)
+    let raw_json = serde_json::to_vec(snapshot)
         .map_err(|e| HexError::Serialization(format!("encode baseline snapshot: {e}")))?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&raw_json)
+        .map_err(|e| HexError::Serialization(format!("gzip baseline snapshot: {e}")))?;
+    let payload = encoder
+        .finish()
+        .map_err(|e| HexError::Serialization(format!("finish gzip baseline snapshot: {e}")))?;
     let now = chrono::Utc::now().to_rfc3339();
     store
         .save_strm_baseline(&StrmIncrementalBaselineRow {
@@ -90,6 +102,8 @@ pub async fn save_baseline_snapshot(
 }
 
 /// Load a previously saved baseline snapshot from SQLite.
+/// Supports both gzip-compressed blobs (`0x1f 0x8b`) and legacy raw JSON blobs, and degrades
+/// gracefully to `Ok(None)` if an incompatible legacy Go baseline format is encountered.
 pub async fn load_baseline_snapshot(
     store: &Store,
     task_key: &str,
@@ -103,9 +117,28 @@ pub async fn load_baseline_snapshot(
     if blob.is_empty() {
         return Ok(None);
     }
-    let snap = serde_json::from_slice::<BaselineSnapshot>(&blob)
-        .map_err(|e| HexError::Serialization(format!("decode baseline snapshot: {e}")))?;
-    Ok(Some(snap))
+    let raw_json = if blob.len() >= 2 && blob[0] == 0x1f && blob[1] == 0x8b {
+        let mut decoder = GzDecoder::new(&blob[..]);
+        let mut out = Vec::new();
+        if let Err(err) = decoder.read_to_end(&mut out) {
+            warn!(task_key, error = %err, "failed to gunzip baseline snapshot; rebuilding baseline");
+            return Ok(None);
+        }
+        out
+    } else {
+        blob
+    };
+    match serde_json::from_slice::<BaselineSnapshot>(&raw_json) {
+        Ok(snap) => Ok(Some(snap)),
+        Err(err) => {
+            warn!(
+                task_key,
+                error = %err,
+                "legacy or incompatible baseline snapshot schema; falling back to full rebuild"
+            );
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -177,5 +210,31 @@ mod tests {
         assert_eq!(diff.modified[0].name, "A.mkv");
         assert_eq!(diff.removed.len(), 1);
         assert_eq!(diff.removed[0].name, "Old.mkv");
+
+        // Verify stored blob has gzip magic header
+        let raw_row = store.get_strm_baseline("task-movies").await.unwrap().unwrap();
+        let bytes = raw_row.snapshot_gzip.unwrap();
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+
+        // Verify incompatible legacy Go gzip payload degrades gracefully to Ok(None)
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(br#"{"legacy_go_map":{"id1":{"path":"/a.mkv"}}}"#).unwrap();
+        let legacy_gz = enc.finish().unwrap();
+        store
+            .save_strm_baseline(&StrmIncrementalBaselineRow {
+                task_key: "legacy-go".into(),
+                account_key: "acc1".into(),
+                root_path: "/Movies".into(),
+                output_dir: "/strm".into(),
+                binding_generation: 1,
+                cursor: "1".into(),
+                root_cid: "0".into(),
+                last_full_sync_at: "2026-01-01T00:00:00Z".into(),
+                snapshot_gzip: Some(legacy_gz),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        assert!(load_baseline_snapshot(&store, "legacy-go").await.unwrap().is_none());
     }
 }

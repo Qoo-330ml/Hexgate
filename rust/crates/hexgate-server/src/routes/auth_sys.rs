@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,6 +15,7 @@ use hexgate_services::NotificationMessage;
 use hexgate_sources::SearchQuery;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::auth::{constant_time_eq, extract_bearer_header, issue_token, verify_password, AdminAuth};
@@ -195,8 +196,14 @@ async fn sse_events(
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    let payload = serde_json::to_string(&ev).unwrap_or_default();
-                    let event = Event::default().event(ev.topic).data(payload);
+                    let payload = json!({
+                        "topic": ev.topic,
+                        "topics": [ev.topic],
+                        "detail": ev.payload,
+                        "ts": ev.timestamp.to_rfc3339(),
+                    })
+                    .to_string();
+                    let event = Event::default().event("change").data(payload);
                     return Some((Ok(event), rx));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -233,17 +240,95 @@ async fn dashboard_overview(_auth: AdminAuth, State(state): State<AppState>) -> 
     .into_response()
 }
 
-async fn get_config(_auth: AdminAuth, State(state): State<AppState>) -> Json<HexgateConfig> {
-    Json(state.config.read().clone())
+fn config_revision(cfg: &HexgateConfig) -> String {
+    let bytes = serde_json::to_vec(cfg).unwrap_or_default();
+    let digest = hex::encode(Sha256::digest(&bytes));
+    digest[..16].to_owned()
+}
+
+fn attach_config_headers(resp: &mut Response, rev: &str) {
+    let etag = format!("\"{rev}\"");
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(header::ETAG, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(rev) {
+        resp.headers_mut()
+            .insert("x-hexgate-config-revision", val);
+    }
+}
+
+async fn get_config(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    let cfg = state.config.read().clone();
+    let rev = config_revision(&cfg);
+    let masked = cfg.masked_for_api();
+    let mut resp = Json(json!({
+        "data": masked,
+        "revision": rev,
+    }))
+    .into_response();
+    attach_config_headers(&mut resp, &rev);
+    resp
 }
 
 async fn update_config(
     _auth: AdminAuth,
     State(state): State<AppState>,
-    Json(next): Json<HexgateConfig>,
+    headers: HeaderMap,
+    Json(raw): Json<Value>,
 ) -> Response {
+    let existing = state.config.read().clone();
+    let current_rev = config_revision(&existing);
+
+    if let Some(if_match) = headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| !s.is_empty() && *s != "*")
+        && if_match != current_rev
+    {
+        return api_err(
+            StatusCode::PRECONDITION_FAILED,
+            format!("config revision mismatch (expected {current_rev}, got {if_match})"),
+        );
+    }
+
+    let payload = match raw.get("data") {
+        Some(inner) if inner.is_object() => inner.clone(),
+        None if raw.is_object() && !raw.as_object().is_none_or(|m| m.is_empty()) => raw,
+        _ => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                "config payload must be a non-empty object or {\"data\": {...}}",
+            );
+        }
+    };
+
+    let mut next: HexgateConfig = match serde_json::from_value(payload) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid config payload: {e}"),
+            );
+        }
+    };
+    next.normalize_legacy_fields();
+    next.merge_secrets_from(&existing);
+
+    let next_rev = config_revision(&next);
+    let masked = next.masked_for_api();
     match state.save_config(next) {
-        Ok(()) => Json(json!({ "saved": true, "pool": state.pool115.stats() })).into_response(),
+        Ok(()) => {
+            let mut resp = Json(json!({
+                "saved": true,
+                "revision": next_rev,
+                "data": masked,
+                "pool": state.pool115.stats()
+            }))
+            .into_response();
+            attach_config_headers(&mut resp, &next_rev);
+            resp
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

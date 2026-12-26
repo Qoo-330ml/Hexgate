@@ -92,15 +92,20 @@ impl MediaSegmentsService {
         } else {
             String::new()
         };
-        if !series_key.is_empty() && query.season_number > 0
+        if (!series_key.is_empty() || query.tmdb_id > 0) && query.season_number > 0
             && let Some(mark) = self
-                .find_season_intro_mark(&series_key, query.season_number, query.episode_number.max(1))
+                .find_season_intro_mark(
+                    &series_key,
+                    query.tmdb_id,
+                    query.season_number,
+                    query.episode_number.max(1),
+                )
                 .await?
             {
                 let row = MediaSegmentRow {
                     id: 0,
                     item_id: query.item_id.clone(),
-                    segment_type: "Intro".into(),
+                    segment_type: "intro".into(),
                     series_id: query.series_id.clone(),
                     series_key: format!("{series_key}:S{}", query.season_number),
                     series_name: query.series_name.clone(),
@@ -113,7 +118,7 @@ impl MediaSegmentsService {
                     end_ms: mark.1,
                     source: "manual_season".into(),
                     confidence: 1.0,
-                    status: "verified".into(),
+                    status: "ok".into(),
                     anomaly_reason: String::new(),
                     checked_at: Utc::now().to_rfc3339(),
                     created_at: Utc::now().to_rfc3339(),
@@ -138,7 +143,7 @@ impl MediaSegmentsService {
                     let row = MediaSegmentRow {
                         id: 0,
                         item_id: query.item_id.clone(),
-                        segment_type: "Intro".into(),
+                        segment_type: "intro".into(),
                         series_id: query.series_id.clone(),
                         series_key: format!("{series_key}:S{}", query.season_number),
                         series_name: query.series_name.clone(),
@@ -151,7 +156,7 @@ impl MediaSegmentsService {
                         end_ms,
                         source: "introdb".into(),
                         confidence: 0.9,
-                        status: "active".into(),
+                        status: "ok".into(),
                         anomaly_reason: String::new(),
                         checked_at: Utc::now().to_rfc3339(),
                         created_at: Utc::now().to_rfc3339(),
@@ -172,7 +177,11 @@ impl MediaSegmentsService {
         if row.end_ms <= row.start_ms {
             return Err(HexError::InvalidInput("segment end_ms must exceed start_ms".into()));
         }
-        self.store.upsert_media_segment(row).await
+        let mut normalized = row.clone();
+        if !normalized.segment_type.trim().is_empty() {
+            normalized.segment_type = normalized.segment_type.trim().to_ascii_lowercase();
+        }
+        self.store.upsert_media_segment(&normalized).await
     }
 
     pub async fn list_segments(&self, limit: i64) -> Result<Vec<MediaSegmentRow>> {
@@ -236,7 +245,7 @@ impl MediaSegmentsService {
             ));
         }
         let now = Utc::now().to_rfc3339();
-        let res = sqlx::query(
+        let (id,): (i64,) = sqlx::query_as(
             r#"INSERT INTO media_season_intro_marks
                (series_key, series_name, tmdb_id, season_number, from_episode, intro_start_ms, intro_end_ms, note, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -246,7 +255,8 @@ impl MediaSegmentsService {
                  intro_start_ms = excluded.intro_start_ms,
                  intro_end_ms = excluded.intro_end_ms,
                  note = excluded.note,
-                 updated_at = excluded.updated_at"#,
+                 updated_at = excluded.updated_at
+               RETURNING id"#,
         )
         .bind(&mark.series_key)
         .bind(&mark.series_name)
@@ -258,10 +268,10 @@ impl MediaSegmentsService {
         .bind(&mark.note)
         .bind(&now)
         .bind(&now)
-        .execute(self.store.pool())
+        .fetch_one(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
-        Ok(res.last_insert_rowid())
+        Ok(id)
     }
 
     pub async fn delete_season_intro_mark(&self, id: i64) -> Result<u64> {
@@ -276,16 +286,21 @@ impl MediaSegmentsService {
     async fn find_season_intro_mark(
         &self,
         series_key: &str,
+        tmdb_id: i64,
         season_number: i64,
         episode_number: i64,
     ) -> Result<Option<(i64, i64)>> {
         sqlx::query_as(
             r#"SELECT intro_start_ms, intro_end_ms
                FROM media_season_intro_marks
-               WHERE series_key = ? AND season_number = ? AND from_episode <= ? AND intro_end_ms > intro_start_ms
+               WHERE ((? <> '' AND series_key = ?) OR (? > 0 AND tmdb_id = ?))
+                 AND season_number = ? AND from_episode <= ? AND intro_end_ms > intro_start_ms
                ORDER BY from_episode DESC LIMIT 1"#,
         )
         .bind(series_key)
+        .bind(series_key)
+        .bind(tmdb_id)
+        .bind(tmdb_id)
         .bind(season_number)
         .bind(episode_number)
         .fetch_optional(self.store.pool())

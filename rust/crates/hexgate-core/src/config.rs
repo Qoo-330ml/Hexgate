@@ -1,11 +1,24 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HexError, Result};
 
+pub const MASKED_SECRET_SENTINEL: &str = "********";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminConfig {
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HexgateConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<AdminConfig>,
     #[serde(default)]
     pub cookies: CookiesConfig,
     #[serde(default)]
@@ -26,12 +39,18 @@ pub struct HexgateConfig {
     pub subscription: SubscriptionConfig,
     #[serde(default)]
     pub server: ServerConfig,
+    /// Preserve unknown YAML sections (e.g., legacy Go config sections) across saves.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
+    /// Optional secondary 302 playback listener (e.g. `0.0.0.0:2083` for legacy Go STRM compatibility).
+    #[serde(default)]
+    pub playback_listen_addr: String,
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
     #[serde(default = "default_strm_dir")]
@@ -50,6 +69,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen_addr: default_listen_addr(),
+            playback_listen_addr: String::new(),
             data_dir: default_data_dir(),
             strm_dir: default_strm_dir(),
             media_dir: default_media_dir(),
@@ -327,14 +347,121 @@ pub struct SubscriptionConfig {
 }
 
 impl HexgateConfig {
+    /// Normalize legacy Go top-level `admin: { user, password }` into `server.admin_*` fields.
+    pub fn normalize_legacy_fields(&mut self) {
+        if let Some(admin) = &self.admin {
+            if !admin.user.trim().is_empty()
+                && (self.server.admin_username.trim().is_empty()
+                    || self.server.admin_username == default_admin_username())
+            {
+                self.server.admin_username = admin.user.trim().to_owned();
+            }
+            if !admin.password.trim().is_empty()
+                && (self.server.admin_password.trim().is_empty()
+                    || self.server.admin_password == default_admin_password())
+            {
+                self.server.admin_password = admin.password.clone();
+            }
+        }
+    }
+
+    /// Return a sanitized copy safe for `GET /api/config` responses without leaking raw secrets.
+    pub fn masked_for_api(&self) -> Self {
+        let mut out = self.clone();
+        mask_if_nonempty(&mut out.server.admin_password);
+        mask_if_nonempty(&mut out.server.jwt_secret);
+        if let Some(admin) = &mut out.admin {
+            mask_if_nonempty(&mut admin.password);
+        }
+        mask_if_nonempty(&mut out.system.webhook_api_key);
+        mask_if_nonempty(&mut out.system.payment_secret);
+        mask_if_nonempty(&mut out.emby.api_key);
+        mask_if_nonempty(&mut out.lux.api_token);
+        mask_if_nonempty(&mut out.organizer.tmdb_api_key);
+        for acc in &mut out.cookies.main_cookies {
+            mask_if_nonempty(&mut acc.cookie);
+        }
+        for acc in &mut out.cookies.guest_cookies {
+            mask_if_nonempty(&mut acc.cookie);
+        }
+        for acc in &mut out.open_platform.accounts {
+            mask_if_nonempty(&mut acc.refresh_token);
+            mask_if_nonempty(&mut acc.access_token);
+        }
+        out
+    }
+
+    /// Restore any masked (`"********"`) or unchanged blank secret fields from `existing`
+    /// so saving via `PUT /api/config` never wipes credentials or legacy YAML sections.
+    pub fn merge_secrets_from(&mut self, existing: &Self) {
+        self.normalize_legacy_fields();
+        restore_secret(&mut self.server.admin_password, &existing.server.admin_password);
+        restore_secret(&mut self.server.jwt_secret, &existing.server.jwt_secret);
+        if let Some(admin) = &mut self.admin {
+            if let Some(old_admin) = &existing.admin {
+                restore_secret(&mut admin.password, &old_admin.password);
+            } else {
+                restore_secret(&mut admin.password, &existing.server.admin_password);
+            }
+            if !admin.password.trim().is_empty() && admin.password != MASKED_SECRET_SENTINEL {
+                self.server.admin_password = admin.password.clone();
+            }
+        }
+        restore_secret(&mut self.system.webhook_api_key, &existing.system.webhook_api_key);
+        restore_secret(&mut self.system.payment_secret, &existing.system.payment_secret);
+        restore_secret(&mut self.emby.api_key, &existing.emby.api_key);
+        restore_secret(&mut self.lux.api_token, &existing.lux.api_token);
+        restore_secret(&mut self.organizer.tmdb_api_key, &existing.organizer.tmdb_api_key);
+
+        for acc in &mut self.cookies.main_cookies {
+            if is_masked_or_empty(&acc.cookie)
+                && let Some(old) = existing
+                    .cookies
+                    .main_cookies
+                    .iter()
+                    .find(|o| o.name == acc.name)
+            {
+                acc.cookie = old.cookie.clone();
+            }
+        }
+        for acc in &mut self.cookies.guest_cookies {
+            if is_masked_or_empty(&acc.cookie)
+                && let Some(old) = existing
+                    .cookies
+                    .guest_cookies
+                    .iter()
+                    .find(|o| o.name == acc.name)
+            {
+                acc.cookie = old.cookie.clone();
+            }
+        }
+        for acc in &mut self.open_platform.accounts {
+            if let Some(old) = existing
+                .open_platform
+                .accounts
+                .iter()
+                .find(|o| o.name == acc.name)
+            {
+                restore_secret(&mut acc.refresh_token, &old.refresh_token);
+                restore_secret(&mut acc.access_token, &old.access_token);
+            }
+        }
+        // Preserve unknown legacy YAML sections not sent back by the frontend.
+        for (k, v) in &existing.extra {
+            self.extra.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let raw = std::fs::read_to_string(path).map_err(|e| {
             HexError::Config(format!("failed to read config {}: {e}", path.display()))
         })?;
-        serde_yaml_ng::from_str(&raw).map_err(|e| {
+        let mut cfg: Self = serde_yaml_ng::from_str(&raw).map_err(|e| {
             HexError::Config(format!("failed to parse YAML {}: {e}", path.display()))
-        })
+        })?;
+        cfg.normalize_legacy_fields();
+        Ok(cfg)
     }
 
     pub fn load_or_default(path: impl AsRef<Path>) -> Result<Self> {
@@ -347,15 +474,46 @@ impl HexgateConfig {
 
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let yaml = serde_yaml_ng::to_string(self)
             .map_err(|e| HexError::Config(format!("failed to serialize config: {e}")))?;
-        let tmp = path.with_extension("yaml.tmp");
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.yaml");
+        let tmp = parent.join(format!(
+            ".{file_name}.tmp.{}",
+            uuid::Uuid::now_v7().simple()
+        ));
         std::fs::write(&tmp, yaml)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
         std::fs::rename(&tmp, path)?;
         Ok(())
+    }
+}
+
+fn mask_if_nonempty(slot: &mut String) {
+    if !slot.trim().is_empty() {
+        *slot = MASKED_SECRET_SENTINEL.to_owned();
+    }
+}
+
+fn is_masked_or_empty(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t == MASKED_SECRET_SENTINEL
+}
+
+fn restore_secret(next: &mut String, old: &str) {
+    if is_masked_or_empty(next) && !old.trim().is_empty() {
+        *next = old.to_owned();
     }
 }
 
@@ -506,5 +664,37 @@ mod tests {
             daily_budget: 0,
         };
         assert_eq!(acc.quota_key(), "uid:123456");
+    }
+
+    #[test]
+    fn loads_legacy_go_admin_preserves_extra_and_masks_secrets() {
+        let raw = r#"
+admin:
+  user: superadmin
+  password: secret-go-password
+emby:
+  url: http://127.0.0.1:8096
+  api_key: emby-secret-key
+legacy_section:
+  keep_me: true
+"#;
+        let mut cfg: HexgateConfig = serde_yaml_ng::from_str(raw).unwrap();
+        cfg.normalize_legacy_fields();
+        assert_eq!(cfg.server.admin_username, "superadmin");
+        assert_eq!(cfg.server.admin_password, "secret-go-password");
+        assert!(cfg.extra.contains_key("legacy_section"));
+
+        let masked = cfg.masked_for_api();
+        assert_eq!(masked.server.admin_password, MASKED_SECRET_SENTINEL);
+        assert_eq!(masked.emby.api_key, MASKED_SECRET_SENTINEL);
+
+        let mut edited = masked.clone();
+        edited.emby.url = "http://10.0.0.2:8096".into();
+        edited.extra.clear();
+        edited.merge_secrets_from(&cfg);
+        assert_eq!(edited.server.admin_password, "secret-go-password");
+        assert_eq!(edited.emby.api_key, "emby-secret-key");
+        assert_eq!(edited.emby.url, "http://10.0.0.2:8096");
+        assert!(edited.extra.contains_key("legacy_section"));
     }
 }

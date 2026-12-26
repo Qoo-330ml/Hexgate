@@ -2,13 +2,16 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use hexgate_core::Result;
-use hexgate_db::Store;
+use hexgate_db::{parse_compat_timestamp, Store};
 use serde::{Deserialize, Serialize};
+
+const MAX_MEM_CACHE_ENTRIES: usize = 4096;
+const MEM_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpLocation {
@@ -21,9 +24,15 @@ pub struct IpLocation {
 }
 
 #[derive(Clone)]
+struct CachedIpLocation {
+    loc: IpLocation,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
 pub struct IpLocationService {
     store: Store,
-    cache: Arc<DashMap<String, IpLocation>>,
+    cache: Arc<DashMap<String, CachedIpLocation>>,
     http: reqwest::Client,
 }
 
@@ -40,10 +49,38 @@ impl IpLocationService {
         }
     }
 
+    fn insert_mem_cache(&self, ip: String, loc: IpLocation) {
+        let now = Instant::now();
+        if self.cache.len() >= MAX_MEM_CACHE_ENTRIES {
+            self.cache.retain(|_, v| v.expires_at > now);
+            if self.cache.len() >= MAX_MEM_CACHE_ENTRIES {
+                let to_drop: Vec<String> = self
+                    .cache
+                    .iter()
+                    .take(MAX_MEM_CACHE_ENTRIES / 4)
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in to_drop {
+                    self.cache.remove(&k);
+                }
+            }
+        }
+        self.cache.insert(
+            ip,
+            CachedIpLocation {
+                loc,
+                expires_at: now + MEM_CACHE_TTL,
+            },
+        );
+    }
+
     pub async fn lookup(&self, raw_ip: &str) -> Result<IpLocation> {
         let ip = raw_ip.trim();
-        if let Some(hit) = self.cache.get(ip) {
-            return Ok(hit.value().clone());
+        let now_instant = Instant::now();
+        if let Some(hit) = self.cache.get(ip)
+            && hit.expires_at > now_instant
+        {
+            return Ok(hit.loc.clone());
         }
 
         if is_private_or_loopback(ip) {
@@ -55,19 +92,34 @@ impl IpLocationService {
                 isp: "Private".into(),
                 label: "内网/本地".into(),
             };
-            self.cache.insert(ip.to_owned(), loc.clone());
+            self.insert_mem_cache(ip.to_owned(), loc.clone());
             return Ok(loc);
         }
 
-        // Check SQLite cache next.
-        if let Ok(Some((country, region, city, isp))) = sqlx::query_as::<_, (String, String, String, String)>(
-            "SELECT country, region, city, isp FROM ip_location_cache WHERE ip = ?",
-        )
-        .bind(ip)
-        .fetch_optional(self.store.pool())
-        .await
+        // Check SQLite cache using real schema columns (`location`, `district`, `street`, `isp`, `formatted`, `expires_at`).
+        let now_utc = Utc::now();
+        if let Ok(Some((location, district, isp, formatted, expires_at))) =
+            sqlx::query_as::<_, (String, String, String, String, String)>(
+                "SELECT location, district, isp, formatted, expires_at FROM ip_location_cache WHERE ip = ?",
+            )
+            .bind(ip)
+            .fetch_optional(self.store.pool())
+            .await
+            && parse_compat_timestamp(&expires_at).is_some_and(|exp| exp > now_utc)
         {
-            let label = format_location_label(&country, &region, &city, &isp);
+            let parts: Vec<&str> = location.split(" · ").collect();
+            let country = parts.first().copied().unwrap_or("").to_owned();
+            let region = parts.get(1).copied().unwrap_or("").to_owned();
+            let city = if !district.is_empty() {
+                district
+            } else {
+                parts.get(2).copied().unwrap_or("").to_owned()
+            };
+            let label = if !formatted.trim().is_empty() {
+                formatted
+            } else {
+                format_location_label(&country, &region, &city, &isp)
+            };
             let loc = IpLocation {
                 ip: ip.to_owned(),
                 country,
@@ -76,45 +128,55 @@ impl IpLocationService {
                 isp,
                 label,
             };
-            self.cache.insert(ip.to_owned(), loc.clone());
+            self.insert_mem_cache(ip.to_owned(), loc.clone());
             return Ok(loc);
         }
 
-        // Fallback external lookup (best-effort; never fails caller).
-        let loc = match self.fetch_remote(ip).await {
+        // Fallback external lookup; NEVER cache lookup failures in SQLite or memory.
+        match self.fetch_remote(ip).await {
             Ok(loc) => {
-                let now = Utc::now().to_rfc3339();
+                let now_iso = now_utc.to_rfc3339();
+                let exp_iso = (now_utc + ChronoDuration::days(7)).to_rfc3339();
+                let location = [loc.country.as_str(), loc.region.as_str(), loc.city.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
                 let _ = sqlx::query(
-                    r#"INSERT INTO ip_location_cache (ip, country, region, city, isp, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?)
+                    r#"INSERT INTO ip_location_cache
+                       (ip, provider, location, district, street, isp, formatted, expires_at, created_at, updated_at)
+                       VALUES (?, 'ip-api', ?, ?, '', ?, ?, ?, ?, ?)
                        ON CONFLICT(ip) DO UPDATE SET
-                         country = excluded.country,
-                         region = excluded.region,
-                         city = excluded.city,
+                         provider = excluded.provider,
+                         location = excluded.location,
+                         district = excluded.district,
                          isp = excluded.isp,
+                         formatted = excluded.formatted,
+                         expires_at = excluded.expires_at,
                          updated_at = excluded.updated_at"#,
                 )
                 .bind(ip)
-                .bind(&loc.country)
-                .bind(&loc.region)
+                .bind(&location)
                 .bind(&loc.city)
                 .bind(&loc.isp)
-                .bind(&now)
+                .bind(&loc.label)
+                .bind(&exp_iso)
+                .bind(&now_iso)
+                .bind(&now_iso)
                 .execute(self.store.pool())
                 .await;
-                loc
+                self.insert_mem_cache(ip.to_owned(), loc.clone());
+                Ok(loc)
             }
-            Err(_) => IpLocation {
+            Err(_) => Ok(IpLocation {
                 ip: ip.to_owned(),
                 country: String::new(),
                 region: String::new(),
                 city: String::new(),
                 isp: String::new(),
                 label: ip.to_owned(),
-            },
-        };
-        self.cache.insert(ip.to_owned(), loc.clone());
-        Ok(loc)
+            }),
+        }
     }
 
     async fn fetch_remote(&self, ip: &str) -> Result<IpLocation> {
@@ -128,6 +190,16 @@ impl IpLocationService {
             .json()
             .await
             .map_err(|e| hexgate_core::HexError::Parse(e.to_string()))?;
+        if resp.get("status").and_then(|v| v.as_str()) != Some("success") {
+            return Err(hexgate_core::HexError::Upstream {
+                code: 0,
+                message: resp
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ip-api lookup failed")
+                    .to_owned(),
+            });
+        }
         let country = resp.get("country").and_then(|v| v.as_str()).unwrap_or("").to_owned();
         let region = resp.get("regionName").and_then(|v| v.as_str()).unwrap_or("").to_owned();
         let city = resp.get("city").and_then(|v| v.as_str()).unwrap_or("").to_owned();

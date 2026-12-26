@@ -113,6 +113,9 @@ fn detect_web_dist_dir() -> Option<PathBuf> {
         }
     }
     let candidates = [
+        PathBuf::from("frontend/dist"),
+        PathBuf::from("../frontend/dist"),
+        PathBuf::from("/app/frontend/dist"),
         PathBuf::from("web/dist"),
         PathBuf::from("../web/dist"),
         PathBuf::from("data/web/dist"),
@@ -122,19 +125,27 @@ fn detect_web_dist_dir() -> Option<PathBuf> {
         .find(|c| c.join("index.html").is_file())
 }
 
-/// Detect the user avatar upload directory (`HEXGATE_AVATARS_DIR` or `./data/uploads/avatars`).
-fn detect_avatars_dir() -> Option<PathBuf> {
-    if let Ok(env_dir) = std::env::var("HEXGATE_AVATARS_DIR") {
-        let p = PathBuf::from(env_dir);
-        if p.is_dir() {
-            return Some(p);
-        }
+/// Resolve and ensure the user avatar directory (`HEXGATE_AVATARS_DIR` or `<config_dir>/avatars`).
+fn ensure_avatars_dir(state: &AppState) -> PathBuf {
+    if let Ok(env_dir) = std::env::var("HEXGATE_AVATARS_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        let p = PathBuf::from(env_dir.trim());
+        let _ = std::fs::create_dir_all(&p);
+        return p;
     }
-    let default = PathBuf::from("data/uploads/avatars");
-    if default.is_dir() {
-        return Some(default);
+    let legacy = PathBuf::from("data/uploads/avatars");
+    if legacy.is_dir() {
+        return legacy;
     }
-    None
+    let dir = state
+        .config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("avatars"))
+        .unwrap_or_else(|| PathBuf::from("data/avatars"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 /// Build the full Hexgate Axum router with automatic frontend SPA discovery.
@@ -156,9 +167,8 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
         .merge(economy_pay::routes())
         .merge(hexpool_pt_mcp::routes());
 
-    if let Some(avatars_dir) = detect_avatars_dir() {
-        router = router.nest_service("/uploads/avatars", ServeDir::new(avatars_dir));
-    }
+    let avatars_dir = ensure_avatars_dir(&state);
+    router = router.nest_service("/uploads/avatars", ServeDir::new(avatars_dir));
 
     if let Some(dir) = spa_dir {
         let index_html = dir.join("index.html");
@@ -171,6 +181,7 @@ pub fn build_router_with_spa_dir(state: AppState, spa_dir: Option<PathBuf>) -> R
     }
 
     router
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)

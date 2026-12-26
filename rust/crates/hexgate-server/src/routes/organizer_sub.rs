@@ -474,12 +474,58 @@ async fn list_subscriptions(_auth: AdminAuth, State(state): State<AppState>) -> 
 async fn subscription_health(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let subs = state.store.list_subscriptions().await.unwrap_or_default();
     let claims = state.store.list_episode_claims(100).await.unwrap_or_default();
+    let source_count = state.sources.len();
+    let downloader_count = state.downloaders.len();
+    let has_115 = state.drivers.default_115().is_some();
+
+    let sources_ok = source_count > 0;
+    let delivery_ok = downloader_count > 0 || has_115;
+    let status = if sources_ok && delivery_ok {
+        "healthy"
+    } else if sources_ok || delivery_ok {
+        "degraded"
+    } else {
+        "attention"
+    };
+    let narrative = if status == "healthy" {
+        format!(
+            "订阅系统就绪：已接入 {source_count} 个资源源、{downloader_count} 个下载器，当前追踪 {} 项订阅。",
+            subs.len()
+        )
+    } else {
+        "尚未完整配置资源源或下载/115投递通道，请在设置中补充。".to_owned()
+    };
+
+    let checks = vec![
+        json!({
+            "key": "sources",
+            "label": "资源搜索源",
+            "status": if sources_ok { "ok" } else { "warn" },
+            "detail": format!("{source_count} 个已启用"),
+        }),
+        json!({
+            "key": "downloaders",
+            "label": "下载与投递通道",
+            "status": if delivery_ok { "ok" } else { "warn" },
+            "detail": format!("{downloader_count} 个下载器 / 115 {}", if has_115 { "在线" } else { "未接入" }),
+        }),
+        json!({
+            "key": "claims",
+            "label": "剧集防重锁",
+            "status": "ok",
+            "detail": format!("{} 条活跃锁定", claims.len()),
+        }),
+    ];
+
     Json(json!({
         "ok": true,
+        "status": status,
+        "narrative": narrative,
+        "checks": checks,
         "subscription_count": subs.len(),
         "active_claims": claims.len(),
-        "source_count": state.sources.len(),
-        "downloader_count": state.downloaders.len(),
+        "source_count": source_count,
+        "downloader_count": downloader_count,
     }))
     .into_response()
 }

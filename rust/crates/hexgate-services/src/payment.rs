@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{Duration as ChronoDuration, Utc};
 use hexgate_core::{HexError, Result};
 use hexgate_db::Store;
 use md5::{Digest as _, Md5};
@@ -319,12 +319,7 @@ impl PaymentService {
         let now_iso = now.to_rfc3339();
         let expires_at = (now + ChronoDuration::minutes(30)).to_rfc3339();
 
-        let mut tx = self
-            .store
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        let mut tx = self.store.begin_immediate().await?;
 
         let product: PaymentProductRow = sqlx::query_as(
             "SELECT id, name, description, product_type, price_cents, currency, duration_days, group_id, library_scope, badge, features_json, enabled, sort_order, stock, reserved, sold, per_user_limit FROM payment_products WHERE id = ? AND deleted_at IS NULL AND enabled = 1",
@@ -591,12 +586,7 @@ impl PaymentService {
     /// Idempotently mark an order paid (returns `true` if transitioned from unpaid -> paid).
     pub async fn mark_order_paid(&self, order_id: &str, provider_order_id: &str) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
-        let mut tx = self
-            .store
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        let mut tx = self.store.begin_immediate().await?;
 
         let meta: Option<(String, i64)> = sqlx::query_as(
             "SELECT product_id, stock_reserved FROM payment_orders WHERE order_id = ? AND pay_status = 'unpaid'",
@@ -658,17 +648,12 @@ impl PaymentService {
     pub async fn grant_order(&self, order_id: &str) -> Result<bool> {
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
-        let mut tx = self
-            .store
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        let mut tx = self.store.begin_immediate().await?;
 
         let claimed = sqlx::query(
             r#"UPDATE payment_orders
-               SET grant_status = 'granted', grant_attempts = grant_attempts + 1, granted_at = ?, updated_at = ?
-               WHERE order_id = ? AND pay_status = 'paid' AND grant_status <> 'granted'"#,
+               SET grant_status = 'done', grant_attempts = grant_attempts + 1, granted_at = ?, updated_at = ?
+               WHERE order_id = ? AND pay_status = 'paid' AND grant_status NOT IN ('granted', 'done')"#,
         )
         .bind(&now_iso)
         .bind(&now_iso)
@@ -734,9 +719,8 @@ impl PaymentService {
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
 
-            if product_type.eq_ignore_ascii_case("points")
-                || product_type.eq_ignore_ascii_case("granules")
-            {
+            let kind_lc = product_type.trim().to_ascii_lowercase();
+            if kind_lc == "points" || kind_lc == "granules" {
                 let credit = duration_days.max(1);
                 sqlx::query(
                     "UPDATE emby_user_accounts SET granules = granules + ?, updated_at = ? WHERE emby_user_id = ?",
@@ -778,6 +762,16 @@ impl PaymentService {
                 .map_err(|e| HexError::Other(e.to_string()))?;
                 grant_result["credited_granules"] = json!(credit);
                 grant_result["balance_after"] = json!(bal);
+            } else if kind_lc == "permanent" || kind_lc == "whitelist" {
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET enabled = 1, never_expires = 1, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(&now_iso)
+                .bind(&emby_user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                grant_result["never_expires"] = json!(true);
             } else if duration_days > 0 {
                 let current_exp: Option<String> = sqlx::query_scalar(
                     "SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = ?",
@@ -790,8 +784,7 @@ impl PaymentService {
 
                 let base = current_exp
                     .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
+                    .and_then(hexgate_db::parse_compat_timestamp)
                     .filter(|dt| *dt > now)
                     .unwrap_or(now);
                 let new_exp = (base + ChronoDuration::days(duration_days)).to_rfc3339();
@@ -839,12 +832,7 @@ impl PaymentService {
 
     pub async fn close_order(&self, order_id: &str) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
-        let mut tx = self
-            .store
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        let mut tx = self.store.begin_immediate().await?;
 
         let meta: Option<(String, String, String, i64, i64, i64)> = sqlx::query_as(
             "SELECT product_id, emby_user_id, emby_user_name, stock_reserved, points_held, points_used FROM payment_orders WHERE order_id = ? AND pay_status = 'unpaid'",
@@ -935,42 +923,56 @@ impl PaymentService {
         reason: &str,
         operator: &str,
     ) -> Result<String> {
-        let order = self
-            .get_order(order_id)
-            .await?
-            .ok_or_else(|| HexError::NotFound(format!("order not found: {order_id}")))?;
-        if order.pay_status != "paid" {
-            return Err(HexError::InvalidInput("only paid orders can be refunded".into()));
-        }
-        let refund_id = format!("ref_{}", Uuid::now_v7().simple());
         let now = Utc::now().to_rfc3339();
+        let mut tx = self.store.begin_immediate().await?;
+
+        let order: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT provider, provider_order_id, amount_cents FROM payment_orders WHERE order_id = ? AND pay_status = 'paid'",
+        )
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+
+        let Some((provider, provider_order_id, amount_cents)) = order else {
+            return Err(HexError::InvalidInput("only paid orders can be refunded".into()));
+        };
+
+        // Atomic CAS prevents concurrent duplicate refunds
+        let cas = sqlx::query(
+            "UPDATE payment_orders SET pay_status = 'refunded', refunded_cents = amount_cents, updated_at = ? WHERE order_id = ? AND pay_status = 'paid'",
+        )
+        .bind(&now)
+        .bind(order_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if cas.rows_affected() == 0 {
+            return Err(HexError::InvalidInput("order already refunded or not paid".into()));
+        }
+
+        let refund_id = format!("ref_{}", Uuid::now_v7().simple());
         sqlx::query(
             r#"INSERT INTO payment_refunds
                (id, order_id, provider, provider_order_id, amount_cents, status, reason, operator, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?)"#,
+               VALUES (?, ?, ?, ?, ?, 'success', ?, ?, ?, ?)"#,
         )
         .bind(&refund_id)
-        .bind(&order.order_id)
-        .bind(&order.provider)
-        .bind(&order.provider_order_id)
-        .bind(order.amount_cents)
+        .bind(order_id)
+        .bind(&provider)
+        .bind(&provider_order_id)
+        .bind(amount_cents)
         .bind(reason)
         .bind(operator)
         .bind(&now)
         .bind(&now)
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        sqlx::query(
-            "UPDATE payment_orders SET pay_status = 'refunded', refunded_cents = amount_cents, updated_at = ? WHERE order_id = ?",
-        )
-        .bind(&now)
-        .bind(&order.order_id)
-        .execute(self.store.pool())
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
-
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
         Ok(refund_id)
     }
 
@@ -991,7 +993,7 @@ impl PaymentService {
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
         let (pending_grant_orders,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM payment_orders WHERE pay_status = 'paid' AND grant_status <> 'granted'",
+            "SELECT COUNT(*) FROM payment_orders WHERE pay_status = 'paid' AND grant_status NOT IN ('granted', 'done')",
         )
         .fetch_one(self.store.pool())
         .await

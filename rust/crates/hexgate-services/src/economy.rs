@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{Duration as ChronoDuration, Utc};
 use hexgate_core::{HexError, Result};
 use hexgate_db::{EmbyUserAccountRow, Store};
 use serde::{Deserialize, Serialize};
@@ -308,10 +308,10 @@ impl EconomyService {
 
     pub async fn seed_default_shop_items(&self) -> Result<usize> {
         let defaults = [
-            ("shop_renew_7d", "7天续期卡", "延长观影有效期 7 天", "renew", 100, 7, 0),
-            ("shop_renew_30d", "30天月卡", "延长观影有效期 30 天", "renew", 350, 30, 0),
-            ("shop_ip_boost", "并发IP+1卡", "临时提升 1 个并发播放 IP 额度", "ip_boost", 150, 30, 1),
-            ("shop_invite_1", "好友邀请码", "兑换 1 枚好友注册邀请码", "invite", 500, 0, 0),
+            ("shop_renew_7d", "7天续期卡", "延长观影有效期 7 天", "renew_days", 100, 7, 0),
+            ("shop_renew_30d", "30天月卡", "延长观影有效期 30 天", "renew_days", 350, 30, 0),
+            ("shop_ip_boost", "并发IP+1卡", "临时提升 1 个并发播放 IP 额度", "ip_boost_temp", 150, 30, 1),
+            ("shop_invite_1", "好友邀请码", "兑换 1 枚好友注册邀请码", "invite_code", 500, 0, 0),
         ];
         let mut count = 0usize;
         for (idx, (id, name, desc, kind, cost, days, ip_delta)) in defaults.iter().enumerate() {
@@ -360,12 +360,7 @@ impl EconomyService {
     ) -> Result<(PointsRedeemOrderRow, i64)> {
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
-        let mut tx = self
-            .store
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        let mut tx = self.store.begin_immediate().await?;
 
         let item: PointsShopItemRow = sqlx::query_as(
             "SELECT id, name, description, item_type, cost_granules, duration_days, ip_delta, group_id, valid_days, stock, sold, per_user_limit, badge, features_json, enabled, sort_order, created_at, updated_at FROM points_shop_items WHERE id = ? AND deleted_at IS NULL AND enabled = 1",
@@ -459,14 +454,13 @@ impl EconomyService {
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
-        // Real entitlement fulfillment by item_type
+        // Real entitlement fulfillment by item_type (compatible with both Go and Rust enum names)
         let (result_summary, result_json) = match item.item_type.as_str() {
-            "renew" => {
+            "renew" | "renew_days" => {
                 let days = item.duration_days.max(1);
                 let base = current_expires_at
                     .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
+                    .and_then(hexgate_db::parse_compat_timestamp)
                     .filter(|dt| *dt > now)
                     .unwrap_or(now);
                 let new_exp = (base + ChronoDuration::days(days)).to_rfc3339();
@@ -495,7 +489,7 @@ impl EconomyService {
                     json!({ "days": days, "expires_at": new_exp }).to_string(),
                 )
             }
-            "ip_boost" => {
+            "ip_boost" | "ip_boost_temp" | "ip_boost_perm" => {
                 let delta = item.ip_delta.max(1);
                 let new_threshold = current_ip_threshold + delta;
                 sqlx::query(
@@ -512,7 +506,52 @@ impl EconomyService {
                     json!({ "ip_delta": delta, "ip_threshold": new_threshold }).to_string(),
                 )
             }
-            "invite" => {
+            "group_trial" => {
+                if !item.group_id.trim().is_empty() {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO emby_user_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)",
+                    )
+                    .bind(&item.group_id)
+                    .bind(emby_user_id)
+                    .bind(&now_iso)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
+                }
+                (
+                    format!("已加入体验分组 {}", item.group_id),
+                    json!({ "group_id": item.group_id, "duration_days": item.duration_days }).to_string(),
+                )
+            }
+            "unban_pack" => {
+                let cleared = sqlx::query(
+                    "UPDATE emby_user_ban_states SET active = 0, cleared_at = ?, updated_at = ? WHERE emby_user_id = ? AND active = 1 AND reason = 'expired_grace_exhausted'",
+                )
+                .bind(&now_iso)
+                .bind(&now_iso)
+                .bind(emby_user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                if cleared.rows_affected() == 0 {
+                    return Err(HexError::InvalidInput(
+                        "unban pack only applies to expired_grace_exhausted accounts".into(),
+                    ));
+                }
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET enabled = 1, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(&now_iso)
+                .bind(emby_user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                (
+                    "已解除到期宽限封禁".into(),
+                    json!({ "unbanned": true }).to_string(),
+                )
+            }
+            "invite" | "invite_code" => {
                 let invite_code = format!(
                     "INV{}",
                     Uuid::now_v7().simple().to_string()[..10].to_ascii_uppercase()
@@ -790,12 +829,7 @@ impl EconomyService {
         let now = Utc::now().to_rfc3339();
 
         // Atomic single transaction: debit creator + insert coupon so duplicate codes never burn points.
-        let mut tx = self
-            .store
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        let mut tx = self.store.begin_immediate().await?;
 
         if creator_type == "user" && !creator_user_id.is_empty() {
             let deducted = sqlx::query(
@@ -825,17 +859,18 @@ impl EconomyService {
             sqlx::query(
                 r#"INSERT INTO wallet_transactions
                    (id, emby_user_id, emby_user_name, amount_granules, balance_after, type,
-                    description, ref_id, idempotency_key, created_at)
-                   VALUES (?, ?, ?, ?, ?, 'redpacket_create', ?, ?, ?, ?)"#,
+                    related_type, related_id, idempotency_key, note, operator, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'redpacket_create', 'points_coupon', ?, ?, ?, ?, ?)"#,
             )
             .bind(&tx_id)
             .bind(creator_user_id)
             .bind(creator_user_id)
             .bind(-total)
             .bind(balance_after)
-            .bind(format!("发红包 {code}"))
             .bind(&id)
             .bind(format!("rp-create:{creator_user_id}:{id}"))
+            .bind(format!("发红包 {code}"))
+            .bind(creator_user_id)
             .bind(&now)
             .execute(&mut *tx)
             .await
@@ -918,12 +953,7 @@ impl EconomyService {
         let code = code.trim();
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
-        let mut tx = self
-            .store
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        let mut tx = self.store.begin_immediate().await?;
 
         type CouponClaimRow = (String, i64, i64, i64, i64, Option<String>, bool);
         let row: Option<CouponClaimRow> = sqlx::query_as(
@@ -938,8 +968,7 @@ impl EconomyService {
             row.ok_or_else(|| HexError::NotFound(format!("coupon not found: {code}")))?;
 
         if let Some(exp) = expires_at.as_deref().filter(|s| !s.trim().is_empty())
-            && let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp)
-            && exp_dt.with_timezone(&Utc) <= now
+            && hexgate_db::is_timestamp_due(exp, now)
         {
             return Err(HexError::InvalidInput("coupon has expired".into()));
         }
@@ -1178,14 +1207,19 @@ impl EconomyService {
 
     /// Grace pass: check expired accounts and deduct daily grace granules if available.
     pub async fn run_grace_pass(&self, daily_grace_cost: i64) -> Result<usize> {
-        let now_iso = Utc::now().to_rfc3339();
-        let expired: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT emby_user_id, granules FROM emby_user_accounts WHERE enabled = 1 AND never_expires = 0 AND expires_at IS NOT NULL AND expires_at < ?",
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+        let candidates: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT emby_user_id, granules, expires_at FROM emby_user_accounts WHERE enabled = 1 AND never_expires = 0 AND expires_at IS NOT NULL AND expires_at <> ''",
         )
-        .bind(&now_iso)
         .fetch_all(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
+        let expired: Vec<(String, i64)> = candidates
+            .into_iter()
+            .filter(|(_, _, exp)| hexgate_db::is_timestamp_due(exp, now))
+            .map(|(uid, bal, _)| (uid, bal))
+            .collect();
 
         let cost = daily_grace_cost.max(1);
         let today = Utc::now().format("%Y-%m-%d").to_string();

@@ -17,21 +17,92 @@ pub use routes::{build_router, build_router_with_spa_dir};
 pub use scheduler::spawn_background_scheduler;
 pub use state::AppState;
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("hexgate-rs shutdown signal received; draining connections and flushing logs");
+}
+
 /// Boot a standalone Hexgate Rust HTTP server (302 engine + full REST API + scheduler).
 pub async fn run_server(config_path: PathBuf, db_path: PathBuf) -> Result<()> {
     let db = Database::open(&db_path).await?;
     let state = AppState::initialize(config_path, db).await?;
-    let listen_addr = state.config.read().server.listen_addr.clone();
-    let _scheduler = spawn_background_scheduler(state.clone());
+    let (listen_addr, cfg_playback_addr) = {
+        let cfg = state.config.read();
+        (
+            cfg.server.listen_addr.clone(),
+            cfg.server.playback_listen_addr.clone(),
+        )
+    };
+    let playback_addr = std::env::var("HEXGATE_PLAYBACK_ADDR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = cfg_playback_addr.trim();
+            (!trimmed.is_empty() && trimmed != listen_addr).then(|| trimmed.to_owned())
+        });
 
-    let app = build_router(state);
+    let scheduler_handle = spawn_background_scheduler(state.clone());
+    let app = build_router(state.clone());
     let listener = TcpListener::bind(&listen_addr).await?;
     info!(%listen_addr, "hexgate-rs listening (native Axum 302 engine + REST API)");
+
+    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+    let playback_task = if let Some(addr) = playback_addr {
+        let playback_listener = TcpListener::bind(&addr).await?;
+        info!(playback_addr = %addr, "hexgate-rs secondary 302 playback listener started");
+        let mut rx = shutdown_tx.subscribe();
+        let playback_app = app.clone();
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(
+                playback_listener,
+                playback_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = rx.recv().await;
+            })
+            .await;
+        }))
+    } else {
+        None
+    };
+
+    let tx_clone = shutdown_tx.clone();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = tx_clone.send(());
+    })
     .await?;
+
+    if let Some(task) = playback_task {
+        let _ = task.await;
+    }
+    scheduler_handle.abort();
+    state.logs.flush().await;
+    state.db.pool().close().await;
     Ok(())
 }
 
@@ -887,6 +958,103 @@ mod tests {
         let (st, spa) = send_json(&app, "GET", "/settings/subscriptions", None, None).await;
         assert_eq!(st, StatusCode::OK);
         assert!(spa["_raw"].as_str().unwrap().contains("hexgate-spa"));
+
+        // 9. Wave 2 parity checks: masked config GET/PUT + If-Match + subscription health checks + red packet
+        state.config.write().system.payment_secret = "super-secret-pay".into();
+        let cfg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+        let etag = cfg_resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let cfg_bytes = axum::body::to_bytes(cfg_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        assert_eq!(
+            cfg_json["data"]["system"]["payment_secret"],
+            hexgate_core::config::MASKED_SECRET_SENTINEL
+        );
+
+        // Wrong If-Match must fail with 412 Precondition Failed
+        let mismatch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/config")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::IF_MATCH, "\"stale-rev\"")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "data": cfg_json["data"] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch.status(), StatusCode::PRECONDITION_FAILED);
+
+        // Saving masked payload with matching ETag preserves the real secret in memory/disk
+        let save_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/config")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::IF_MATCH, &etag)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "data": cfg_json["data"] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_ok.status(), StatusCode::OK);
+        assert_eq!(state.config.read().system.payment_secret, "super-secret-pay");
+
+        // Subscription health must expose checks array for frontend compatibility
+        let (st, sub_health) = send_json(
+            &app,
+            "GET",
+            "/api/subscriptions/health",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(sub_health["checks"].as_array().is_some_and(|a| a.len() >= 3));
+
+        // User-created red packet must debit wallet_transactions using valid schema columns
+        let (st, rp) = send_json(
+            &app,
+            "POST",
+            "/api/my/coupons/create",
+            Some(&user_tok),
+            Some(serde_json::json!({
+                "title": "Team Bonus",
+                "per_claim_granules": 10,
+                "max_claims": 2
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(rp["code"].as_str().is_some_and(|s| !s.is_empty()));
     }
 
     #[tokio::test]
