@@ -1606,43 +1606,20 @@ fn rejection_to_response(rej: PlaybackAuthRejection) -> Response {
     }
 }
 
-/// Shared expired/banned stream responder: attempts fast cloud 115 expired-notice URL resolution
-/// (returning 302 redirect when available) and falls back cleanly to local Range-capable MP4.
+/// Shared expired/banned stream responder: always serves the local Range-capable
+/// `expired_notice.mp4` video directly (never redirects to cloud 115 storage).
 pub(crate) async fn expired_notice_stream_response(
     state: AppState,
     method: Method,
     headers: HeaderMap,
-    client_ip: &str,
-    peer_ip: Option<IpAddr>,
+    _client_ip: &str,
+    _peer_ip: Option<IpAddr>,
 ) -> Response {
-    let (notice_url, notice_file_name) =
-        crate::emby_proxy::resolve_expired_notice_url_for_request(&state, &headers, client_ip, peer_ip)
-            .await;
-    if (notice_url.starts_with("http://") || notice_url.starts_with("https://"))
-        && !notice_url
-            .trim_end_matches('/')
-            .ends_with("/hexgate/expired-notice.mp4")
-    {
-        let mut resp = StatusCode::FOUND.into_response();
-        if let Ok(loc) = HeaderValue::from_str(&notice_url) {
-            resp.headers_mut().insert(LOCATION, loc);
-        }
-        resp.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        resp.headers_mut()
-            .insert(VARY, HeaderValue::from_static("User-Agent"));
-        if !notice_file_name.trim().is_empty()
-            && let Ok(cd) = HeaderValue::from_str(&build_content_disposition(&notice_file_name))
-        {
-            resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-        }
-        return resp;
-    }
     serve_expired_notice(State(state), method, headers).await
 }
 
 /// Convert a playback auth rejection on streaming endpoints (`/strm/api/302`, `/d/*`) into either
-/// the cloud 115 / local Range-capable `expired_notice.mp4` video (for expired/banned users when enabled) or 401/403 JSON.
+/// the local Range-capable `expired_notice.mp4` video (for expired/banned users when enabled) or 401/403 JSON.
 async fn stream_rejection_to_response(
     state: AppState,
     method: Method,
@@ -1654,9 +1631,7 @@ async fn stream_rejection_to_response(
         PlaybackAuthRejection::Expired { .. } | PlaybackAuthRejection::Banned { .. }
             if is_expired_notice_enabled(&state) =>
         {
-            let trusted = state.config.read().system.trusted_proxies.clone();
-            let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
-            expired_notice_stream_response(state, method, headers, &client_ip, peer_ip).await
+            expired_notice_stream_response(state, method, headers, "", peer_ip).await
         }
         other => rejection_to_response(other),
     }
@@ -3590,10 +3565,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_notice_stream_response_redirects_to_cloud_115_when_resolved() {
+    async fn expired_notice_stream_response_always_serves_local_notice_video() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        let cloud_hits = Arc::new(AtomicUsize::new(0));
+        let cloud_hits_srv = cloud_hits.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -3601,18 +3579,12 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
+                let hits = cloud_hits_srv.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first_line = req.lines().next().unwrap_or("");
-                    let body = if first_line.contains("/open/ufile/downurl") {
-                        r#"{"state":true,"code":0,"data":{"f1":{"file_name":"账号过期提示.mp4","file_size":1024,"pick_code":"pc_notice","url":{"url":"https://cdn.115.test/expired_notice.mp4"}}}}"#
-                    } else if first_line.contains("cid=0") {
-                        r#"{"state":true,"code":0,"data":[{"fid":"dir_hg","fn":"Hexgate","fc":"0","pc":"pc_hg"}]}"#
-                    } else {
-                        r#"{"state":true,"code":0,"data":[{"fid":"f_notice","fn":"账号过期提示.mp4","fc":"1","fs":1024,"pc":"pc_notice"}]}"#
-                    };
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"state":true,"code":0,"data":[]}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -3629,25 +3601,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. Without 115 accounts -> falls back cleanly to local embedded MP4 (200 OK)
-        let local_resp = expired_notice_stream_response(
-            state.clone(),
-            Method::GET,
-            HeaderMap::new(),
-            "127.0.0.1",
-            None,
-        )
-        .await;
-        assert_eq!(local_resp.status(), StatusCode::OK);
-        assert_eq!(
-            local_resp
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("video/mp4")
-        );
-
-        // 2. With Open115 resolving Hexgate/账号过期提示.mp4 -> 302 redirects to cloud URL
+        // Even when an active Open115 client is configured, notice playback must stay 100% local.
         let base = format!("http://{addr}");
         let open = Arc::new(
             hexgate_p115::Open115Client::new("tok", "ref")
@@ -3657,7 +3611,7 @@ mod tests {
         );
         state.pool115.set_open_clients(vec![open]);
 
-        let cloud_resp = expired_notice_stream_response(
+        let resp = expired_notice_stream_response(
             state,
             Method::GET,
             HeaderMap::new(),
@@ -3665,13 +3619,23 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(cloud_resp.status(), StatusCode::FOUND);
+        assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            cloud_resp
-                .headers()
-                .get(LOCATION)
+            resp.headers()
+                .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
-            Some("https://cdn.115.test/expired_notice.mp4")
+            Some("video/mp4")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(EMBEDDED_EXPIRED_NOTICE_MP4.len().to_string()).as_deref()
+        );
+        assert_eq!(
+            cloud_hits.load(Ordering::SeqCst),
+            0,
+            "local notice stream must never query cloud 115"
         );
 
         srv.abort();

@@ -2291,10 +2291,8 @@ fn rewrite_remaining_strm_urls_and_sign(
     changed
 }
 
-const EXPIRED_NOTICE_CLOUD_PATH: &str = "/Hexgate/账号过期提示.mp4";
 const EXPIRED_NOTICE_LOCAL_PATH: &str = "/hexgate/expired-notice.mp4";
 const EXPIRED_NOTICE_FILE_NAME: &str = "账号过期提示.mp4";
-const EXPIRED_NOTICE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn build_expired_notice_url_for_request(
     state: &AppState,
@@ -2314,46 +2312,14 @@ fn build_expired_notice_url_for_request(
     }
 }
 
-/// D1-P2-4: Attempt fast/cached 115 cloud resolution of `Hexgate/账号过期提示.mp4`
-/// before falling back cleanly to local `/hexgate/expired-notice.mp4`
-/// (Go `resolveExpiredNoticeURL` parity). Never blocks long or errors.
+/// Always serve the local embedded/disk `/hexgate/expired-notice.mp4` notice video without
+/// querying cloud 115 storage (zero latency, zero 115 API quota, deterministic playback).
 pub(crate) async fn resolve_expired_notice_url_for_request(
     state: &AppState,
     client_headers: &HeaderMap,
-    client_ip: &str,
+    _client_ip: &str,
     peer_ip: Option<IpAddr>,
 ) -> (String, String) {
-    let has_115 = state.pool115.has_any_driver() || state.drivers.get("115").is_some();
-    if has_115 {
-        let route_ctx = PlaybackRouteContext {
-            emby_user_id: String::new(),
-            emby_user_name: String::new(),
-            emby_group_id: String::new(),
-            client_ip: client_ip.to_owned(),
-            user_agent: extract_user_agent(client_headers),
-        };
-        if let Ok(Ok(resolved)) = tokio::time::timeout(
-            EXPIRED_NOTICE_RESOLVE_TIMEOUT,
-            resolve_source_with_context(
-                state,
-                "115",
-                EXPIRED_NOTICE_CLOUD_PATH,
-                None,
-                &route_ctx,
-                false,
-            ),
-        )
-        .await
-            && !resolved.url.trim().is_empty()
-        {
-            let file_name = if resolved.file_name.trim().is_empty() {
-                EXPIRED_NOTICE_FILE_NAME.to_owned()
-            } else {
-                resolved.file_name
-            };
-            return (resolved.url, file_name);
-        }
-    }
     (
         build_expired_notice_url_for_request(state, client_headers, peer_ip),
         EXPIRED_NOTICE_FILE_NAME.to_owned(),
@@ -6972,13 +6938,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d1_p1_2_and_d1_p2_4_expired_notice_resolves_115_cloud_video_with_relative_direct_stream_url()
+    async fn d1_p1_2_and_d1_p2_4_expired_notice_uses_local_video_with_relative_direct_stream_url()
     {
         use async_trait::async_trait;
         use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
         use std::collections::HashMap;
 
-        struct Notice115Driver;
+        struct Notice115Driver {
+            calls: Arc<AtomicUsize>,
+        }
         #[async_trait]
         impl StorageDriver for Notice115Driver {
             fn kind(&self) -> VfsKind {
@@ -6987,30 +6955,12 @@ mod tests {
             fn account_name(&self) -> &str {
                 "115"
             }
-            async fn list_dir(&self, dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
-                if dir_id == "dir_hexgate" {
-                    return Ok(vec![VfsFile {
-                        id: "fid_notice".into(),
-                        name: "账号过期提示.mp4".into(),
-                        path: "/Hexgate/账号过期提示.mp4".into(),
-                        size: 2048,
-                        is_dir: false,
-                        pick_code: "pc_notice_1".into(),
-                        ..Default::default()
-                    }]);
-                }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(vec![])
             }
             async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
-                if path == "/Hexgate" {
-                    return Ok(VfsFile {
-                        id: "dir_hexgate".into(),
-                        name: "Hexgate".into(),
-                        path: "/Hexgate".into(),
-                        is_dir: true,
-                        ..Default::default()
-                    });
-                }
+                self.calls.fetch_add(1, Ordering::SeqCst);
                 Err(HexError::NotFound(path.to_owned()))
             }
             async fn resolve_download(
@@ -7018,6 +6968,7 @@ mod tests {
                 _file_id: &str,
                 _ua: &str,
             ) -> hexgate_core::Result<DownloadInfo> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(DownloadInfo {
                     url: "https://cdn115.example.test/Hexgate/expired-notice-cloud.mp4".into(),
                     file_name: "账号过期提示.mp4".into(),
@@ -7098,7 +7049,13 @@ mod tests {
             cfg.emby.url = format!("http://{addr}");
             cfg.emby.api_key = "k-exp-cloud".into();
         }
-        state.drivers.register("115", Arc::new(Notice115Driver));
+        let cloud_calls = Arc::new(AtomicUsize::new(0));
+        state.drivers.register(
+            "115",
+            Arc::new(Notice115Driver {
+                calls: cloud_calls.clone(),
+            }),
+        );
         state
             .services
             .economy
@@ -7130,8 +7087,8 @@ mod tests {
         let ms = &doc["MediaSources"][0];
         assert_eq!(
             ms["Path"].as_str(),
-            Some("https://cdn115.example.test/Hexgate/expired-notice-cloud.mp4"),
-            "Path must use resolved 115 cloud expired-notice video URL when available"
+            Some("http://media.example.com:2083/hexgate/expired-notice.mp4"),
+            "Path must always use local expired-notice video URL instead of cloud 115"
         );
         assert_eq!(
             ms["DirectStreamUrl"].as_str(),
@@ -7143,19 +7100,22 @@ mod tests {
             Some(EXPIRED_NOTICE_LOCAL_PATH),
             "non-empty TranscodingUrl must stay server-relative"
         );
+        assert_eq!(
+            cloud_calls.load(Ordering::SeqCst),
+            0,
+            "notice video resolution must never call cloud 115 driver"
+        );
 
-        // When 115 driver is unregistered, cleanly fall back to local expired-notice URL
-        state.drivers.unregister("115");
-        state.clear_non115_url_cache();
         let mut hdrs = HeaderMap::new();
         hdrs.insert(HOST, HeaderValue::from_static("media.example.com:2083"));
-        let (fallback_url, fallback_name) =
+        let (local_url, local_name) =
             resolve_expired_notice_url_for_request(&state, &hdrs, "127.0.0.1", None).await;
         assert_eq!(
-            fallback_url,
+            local_url,
             "http://media.example.com:2083/hexgate/expired-notice.mp4"
         );
-        assert_eq!(fallback_name, "账号过期提示.mp4");
+        assert_eq!(local_name, "账号过期提示.mp4");
+        assert_eq!(cloud_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
