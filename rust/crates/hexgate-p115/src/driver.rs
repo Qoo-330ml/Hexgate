@@ -1643,19 +1643,47 @@ impl StorageDriver for Driver115 {
         remote_dir_id: &str,
         remote_name: &str,
     ) -> Result<UploadOutcome> {
-        let path_for_hash = local_path.to_path_buf();
-        let dig = tokio::task::spawn_blocking(move || {
-            let mut file = std::fs::File::open(&path_for_hash)?;
-            digest::compute_digest(&mut file)
-        })
-        .await
-        .map_err(|e| HexError::Other(format!("digest task join error: {e}")))??;
+        self.upload_file_with_sha1(local_path, remote_dir_id, remote_name, None)
+            .await
+    }
+
+    async fn upload_file_with_sha1(
+        &self,
+        local_path: &Path,
+        remote_dir_id: &str,
+        remote_name: &str,
+        precomputed_sha1: Option<&str>,
+    ) -> Result<UploadOutcome> {
+        let valid_sha1 = precomputed_sha1
+            .map(str::trim)
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|s| s.to_ascii_uppercase());
+
+        let (file_size, quick_id) = if let Some(sha1) = valid_sha1 {
+            let meta = tokio::fs::metadata(local_path).await?;
+            (meta.len(), sha1)
+        } else {
+            let path_for_hash = local_path.to_path_buf();
+            let dig = tokio::task::spawn_blocking(move || {
+                let mut file = std::fs::File::open(&path_for_hash)?;
+                digest::compute_digest(&mut file)
+            })
+            .await
+            .map_err(|e| HexError::Other(format!("digest task join error: {e}")))??;
+            (dig.size, dig.quick_id)
+        };
 
         let mut file = std::fs::File::open(local_path)?;
         self.pace_and_charge(RequestPriority::Background).await?;
         let init = self.handle_upstream_error(
             self.client
-                .rapid_upload_init(dig.size, remote_name, remote_dir_id, &dig.quick_id, Some(&mut file))
+                .rapid_upload_init(
+                    file_size,
+                    remote_name,
+                    remote_dir_id,
+                    &quick_id,
+                    Some(&mut file),
+                )
                 .await,
         )?;
 
@@ -1663,8 +1691,8 @@ impl StorageDriver for Driver115 {
             return Ok(UploadOutcome {
                 rapid: true,
                 file_name: remote_name.to_owned(),
-                file_size: dig.size as i64,
-                sha1: dig.quick_id,
+                file_size: file_size as i64,
+                sha1: quick_id,
                 remote_dir_id: remote_dir_id.to_owned(),
                 pick_code: if init.pick_code.is_empty() {
                     None
@@ -1690,7 +1718,7 @@ impl StorageDriver for Driver115 {
         let verify_driver = self.clone();
         let verify_dir_id = remote_dir_id.to_owned();
         let simple_put_limit = OSS_MULTIPART_THRESHOLD.min(128 * 1024 * 1024);
-        let oss_res = if dig.size <= simple_put_limit {
+        let oss_res = if file_size <= simple_put_limit {
             let path_for_read = local_path.to_path_buf();
             let body = tokio::task::spawn_blocking(move || std::fs::read(&path_for_read))
                 .await
@@ -1700,9 +1728,9 @@ impl StorageDriver for Driver115 {
                     &creds,
                     &oss_params,
                     body,
-                    &dig.quick_id,
+                    &quick_id,
                     remote_name,
-                    dig.size as i64,
+                    file_size as i64,
                     CALLBACK_203_RETRY_DELAYS,
                     move || {
                         let d = verify_driver.clone();
@@ -1726,8 +1754,8 @@ impl StorageDriver for Driver115 {
                     creds,
                     &oss_params,
                     &mut file,
-                    dig.size,
-                    &dig.quick_id,
+                    file_size,
+                    &quick_id,
                     remote_name,
                     CALLBACK_203_RETRY_DELAYS,
                     move || {
@@ -1757,8 +1785,8 @@ impl StorageDriver for Driver115 {
         Ok(UploadOutcome {
             rapid: false,
             file_name: remote_name.to_owned(),
-            file_size: dig.size as i64,
-            sha1: dig.quick_id,
+            file_size: file_size as i64,
+            sha1: quick_id,
             remote_dir_id: remote_dir_id.to_owned(),
             pick_code: (!oss_res.pick_code.is_empty()).then_some(oss_res.pick_code),
         })

@@ -55,10 +55,19 @@ pub const DEFAULT_DELIVERY_ORDER: &[&str] = &[
     "cloud_offline",
     "pt_upload",
 ];
+
+/// Canonical episode-claim scope key aligned with Go `EpisodeClaimScopeKey`:
+/// `"sub:{subscription_id}:s{season_number}"`.
+/// Scoping by `subscription_id` prevents cross-subscription collisions when `tmdb_id == 0`
+/// and guarantees season-pack expansion (`claim_season_pack_files`) and dispatch planning
+/// (`execute_subscription_dispatch_with_options` / `plan_dispatch`) share the same mutex key.
+pub fn episode_claim_scope_key(subscription_id: i64, season_number: i64) -> String {
+    format!("sub:{subscription_id}:s{season_number}")
+}
 pub const DEFAULT_CLOUD_OFFLINE_TIMEOUT_MINS: i64 = 45;
 pub const DEFAULT_STUCK_DELIVERY_MINS: i64 = 10;
 pub const DEFAULT_TRIAL_MIN_BYTES_GROWTH: i64 = 5 * 1024 * 1024;
-pub const DEFAULT_MAX_PT_UPLOAD_RETRIES: i64 = 5;
+pub const DEFAULT_MAX_PT_UPLOAD_RETRIES: i64 = 12;
 pub const DEFAULT_PT_CLAIM_TTL_HOURS: i64 = 12;
 pub const DEFAULT_WASH_PURGE_DELAY_HOURS: i64 = 24;
 
@@ -386,6 +395,11 @@ pub struct DeliveryCapabilities {
     pub supports_hexpool_rapid: bool,
     pub has_downloader: bool,
     pub allow_paid_lazy_unlock: bool,
+    /// Optional per-`source_instance_id` (lowercased) allowlist for paid lazy unlock.
+    /// When `Some`, only candidates whose `source_instance_id` is in this set may use paid
+    /// lazy unlock; when `None`, falls back to `allow_paid_lazy_unlock`.
+    #[serde(default)]
+    pub paid_unlock_allowed_instances: Option<HashSet<String>>,
 }
 
 impl Default for DeliveryCapabilities {
@@ -398,6 +412,7 @@ impl Default for DeliveryCapabilities {
             supports_hexpool_rapid: true,
             has_downloader: true,
             allow_paid_lazy_unlock: true,
+            paid_unlock_allowed_instances: None,
         }
     }
 }
@@ -474,6 +489,28 @@ impl DeliveryCapabilities {
     pub fn with_paid_lazy_unlock(mut self, enabled: bool) -> Self {
         self.allow_paid_lazy_unlock = enabled;
         self
+    }
+
+    pub fn with_paid_unlock_allowed_instances(
+        mut self,
+        allowed: Option<HashSet<String>>,
+    ) -> Self {
+        self.paid_unlock_allowed_instances = allowed.map(|set| {
+            set.into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        self
+    }
+
+    pub fn allows_paid_unlock_for(&self, source_instance_id: &str) -> bool {
+        if let Some(ref allowed) = self.paid_unlock_allowed_instances {
+            let sid = source_instance_id.trim().to_ascii_lowercase();
+            !sid.is_empty() && allowed.contains(&sid)
+        } else {
+            self.allow_paid_lazy_unlock
+        }
     }
 }
 
@@ -833,7 +870,10 @@ pub fn route_candidate_delivery(
     caps: &DeliveryCapabilities,
     source_plugin_type: &str,
 ) -> (DeliveryRoute, usize) {
-    if cand.requires_unlock && cand.unlock_cost > 0 && !caps.allow_paid_lazy_unlock {
+    if cand.requires_unlock
+        && cand.unlock_cost > 0
+        && !caps.allows_paid_unlock_for(&cand.source_instance_id)
+    {
         return (
             DeliveryRoute::Blocked {
                 reason: "paid_unlock_disallowed".to_owned(),
@@ -1187,9 +1227,17 @@ pub struct PtTorrentStatus {
 
 impl PtTorrentStatus {
     pub fn is_completed(&self) -> bool {
-        self.progress >= 0.9999
-            || self.state.eq_ignore_ascii_case("seeding")
-            || self.state.eq_ignore_ascii_case("completed")
+        let st = self.state.trim().to_ascii_lowercase();
+        // Exclude transient or broken states (`moving`/`checkingUP` -> "checking",
+        // `missingFiles`/`error` -> "error", active/queued/stalled downloads) where
+        // downloaders may still report `progress == 1.0`.
+        if matches!(
+            st.as_str(),
+            "checking" | "error" | "downloading" | "queued" | "stalled"
+        ) {
+            return false;
+        }
+        st == "seeding" || st == "completed" || self.progress >= 0.9999
     }
 }
 
@@ -1591,7 +1639,7 @@ impl PostDeliveryOrchestrator {
             season_number: ctx.season_number.map(i64::from),
             start_episode_number: i64::from(ctx.start_episode_number),
             total_episode_count: i64::from(ctx.total_episode_count),
-            organizer_task_index: sub.organizer_task_index.unwrap_or(0),
+            organizer_task_index: sub.organizer_task_index.unwrap_or(-1),
             strm_task_indexes_json: if sub.strm_task_indexes_json.trim().is_empty() {
                 "[]".into()
             } else {
@@ -1756,12 +1804,25 @@ impl PostDeliveryOrchestrator {
             String::new()
         };
 
+        let fp_trimmed = input.candidate_fingerprint.trim().to_owned();
+        let resolved_candidate_id = match input.candidate_id {
+            Some(id) if id > 0 => Some(id),
+            _ if !fp_trimmed.is_empty() => self
+                .store
+                .get_resource_candidate_by_fingerprint(&fp_trimmed)
+                .await
+                .ok()
+                .flatten()
+                .map(|c| c.id),
+            _ => None,
+        };
+
         let attempt_id = self
             .store
             .create_subscription_attempt(&SubscriptionAttemptRow {
                 subscription_id: sub.id,
-                candidate_id: input.candidate_id,
-                candidate_fingerprint: input.candidate_fingerprint.trim().to_owned(),
+                candidate_id: resolved_candidate_id,
+                candidate_fingerprint: fp_trimmed,
                 units_json,
                 delivery_method: delivery_method.clone(),
                 owned_by_hexgate: input.owned_by_hexgate.unwrap_or(true),
@@ -2073,7 +2134,7 @@ impl PostDeliveryOrchestrator {
                     .push(row.file_index);
                 if seen_wanted.insert(u.id) {
                     claim_inputs.push(DownloadEpisodeClaimInput {
-                        scope_key: format!("sub:{}:s{}", sub.id, u.season_number),
+                        scope_key: episode_claim_scope_key(sub.id, u.season_number),
                         episode: u.episode_number,
                         subscription_id: sub.id,
                         wanted_item_id: Some(u.id),
@@ -2105,7 +2166,7 @@ impl PostDeliveryOrchestrator {
         for c in &acquired {
             acquired_ids.push(c.id);
             if let Some(u) = pending_units.iter().find(|u| {
-                format!("sub:{}:s{}", sub.id, u.season_number) == c.scope_key
+                episode_claim_scope_key(sub.id, u.season_number) == c.scope_key
                     && u.episode_number == c.episode
             }) {
                 claimed_wanted.push(u.id);
@@ -2188,7 +2249,22 @@ impl PostDeliveryOrchestrator {
                         continue;
                     };
                     let units = self.load_wanted_by_ids(&unit_ids).await?;
-                    let locked_ctx = self.build_locked_media_context(&sub, &media, &units);
+                    // Filter out units already fulfilled (e.g. via concurrent share/reconcile)
+                    // so we never regress a fulfilled unit back to `organizing`.
+                    let pending_units: Vec<SubscriptionWantedItemRow> = units
+                        .into_iter()
+                        .filter(|u| u.status != "fulfilled")
+                        .collect();
+                    if pending_units.is_empty() {
+                        att.status = "superseded".into();
+                        att.failure_reason.clear();
+                        self.store.save_subscription_attempt(&att).await?;
+                        let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+                        report.completed += 1;
+                        continue;
+                    }
+                    let pending_unit_ids: Vec<i64> = pending_units.iter().map(|u| u.id).collect();
+                    let locked_ctx = self.build_locked_media_context(&sub, &media, &pending_units);
                     let snap_id = match poller
                         .prepare_offline_snapshot(
                             &att.target_storage_id,
@@ -2202,8 +2278,14 @@ impl PostDeliveryOrchestrator {
                         Err(e) => {
                             let reason =
                                 format!("云端离线完成后创建资源快照失败，已拉黑并释放单元重试: {e}");
-                            self.fail_and_release_attempt(&mut att, &unit_ids, &reason, true, now)
-                                .await?;
+                            self.fail_and_release_attempt(
+                                &mut att,
+                                &pending_unit_ids,
+                                &reason,
+                                true,
+                                now,
+                            )
+                            .await?;
                             report.timed_out_or_failed += 1;
                             report.warnings.push(reason.clone());
                             let _ = self
@@ -2222,7 +2304,7 @@ impl PostDeliveryOrchestrator {
                             continue;
                         }
                     };
-                    let has_upgrade = self.any_unit_has_upgrade(&unit_ids).await?;
+                    let has_upgrade = self.any_unit_has_upgrade(&pending_unit_ids).await?;
                     let job_id = self
                         .create_locked_pipeline_job(&sub, att.id, &locked_ctx, snap_id, has_upgrade)
                         .await?;
@@ -2232,7 +2314,7 @@ impl PostDeliveryOrchestrator {
                     att.failure_reason.clear();
                     self.store.save_subscription_attempt(&att).await?;
 
-                    for mut u in units {
+                    for mut u in pending_units {
                         u.status = "organizing".into();
                         u.current_storage_id = att.target_storage_id.clone();
                         self.store.upsert_wanted_item(&u).await?;
@@ -2323,6 +2405,32 @@ impl PostDeliveryOrchestrator {
     // Poll 2: PT Attempts (Landing Brake, Trial Swap, Seed Guard, Hardlink Stage)
     // -------------------------------------------------------------------------
 
+    /// Run ONLY seed-guard `cleanup_pending` cleanup (safe to run even when the subscription
+    /// sweep scheduler is paused so already-uploaded torrents do not linger forever).
+    pub async fn poll_pt_cleanup_pending_only(
+        &self,
+        backend: &dyn PtDeliveryBackend,
+    ) -> Result<PtPollReport> {
+        let mut report = PtPollReport::default();
+        let attempts = self
+            .store
+            .list_attempts_by_statuses(Some("pt_upload"), &["cleanup_pending"])
+            .await?;
+        for mut att in attempts {
+            report.checked_attempts += 1;
+            match self.try_cleanup_seed_guarded_attempt(&mut att, backend).await {
+                Ok(true) => report.seed_cleaned += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    report
+                        .warnings
+                        .push(format!("保种清理尝试 #{} 失败: {e}", att.id));
+                }
+            }
+        }
+        Ok(report)
+    }
+
     pub async fn poll_pt_attempts(
         &self,
         backend: &dyn PtDeliveryBackend,
@@ -2361,8 +2469,14 @@ impl PostDeliveryOrchestrator {
 
             // A. Seed guard cleanup for completed & uploaded torrents.
             if att.status == "cleanup_pending" {
-                if self.try_cleanup_seed_guarded_attempt(&mut att, backend).await? {
-                    report.seed_cleaned += 1;
+                match self.try_cleanup_seed_guarded_attempt(&mut att, backend).await {
+                    Ok(true) => report.seed_cleaned += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        report
+                            .warnings
+                            .push(format!("保种清理尝试 #{} 失败: {e}", att.id));
+                    }
                 }
                 continue;
             }
@@ -2380,11 +2494,33 @@ impl PostDeliveryOrchestrator {
             if !unit_ids.is_empty() && self.all_units_fulfilled(&unit_ids).await? {
                 let (can_del, retain_reason) = self.can_safely_delete_torrent(&att, None).await?;
                 if can_del && !att.info_hash.is_empty() && !att.downloader_id.is_empty() {
-                    let _ = backend
+                    match backend
                         .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
-                        .await;
-                    att.status = "superseded".into();
-                    att.failure_reason = "云源已先到达满足全部单元，触发落地刹车取消 PT 任务".into();
+                        .await
+                    {
+                        Ok(()) => {
+                            att.status = "superseded".into();
+                            att.failure_reason =
+                                "云源已先到达满足全部单元，触发落地刹车取消 PT 任务".into();
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                attempt_id = att.id,
+                                downloader_id = %att.downloader_id,
+                                info_hash = %att.info_hash,
+                                error = %e,
+                                "cloud landing brake failed to delete PT torrent; retaining attempt"
+                            );
+                            att.status = "retained".into();
+                            att.failure_reason = format!(
+                                "云源已先到达触发落地刹车，但删除 PT 任务失败（已保留待手动处理）: {e}"
+                            );
+                            report.warnings.push(format!(
+                                "云源落地刹车删除 PT 任务({})失败: {e}",
+                                att.info_hash
+                            ));
+                        }
+                    }
                 } else {
                     att.status = "retained".into();
                     att.failure_reason = format!("云源已先到达触发落地刹车（{retain_reason}）");
@@ -2409,22 +2545,43 @@ impl PostDeliveryOrchestrator {
             if att.status == "submitting" {
                 let created = parse_compat_timestamp(&att.created_at).unwrap_or(now);
                 if now - created > ChronoDuration::minutes(DEFAULT_STUCK_DELIVERY_MINS) {
-                    if att.owned_by_hexgate
+                    let (can_del, retain_reason) =
+                        self.can_safely_delete_torrent(&att, None).await?;
+                    let fail_msg = if can_del
                         && !att.info_hash.is_empty()
                         && !att.downloader_id.is_empty()
                     {
-                        let _ = backend
-                            .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
-                            .await;
-                    }
-                    self.fail_and_release_attempt(
-                        &mut att,
-                        &unit_ids,
-                        "PT 提交下载任务超时，已取消等待重试",
-                        false,
-                        now,
-                    )
-                    .await?;
+                        match backend
+                            .delete_tasks(
+                                &att.downloader_id,
+                                std::slice::from_ref(&att.info_hash),
+                                true,
+                            )
+                            .await
+                        {
+                            Ok(()) => "PT 提交下载任务超时，已取消等待重试".to_owned(),
+                            Err(e) => {
+                                tracing::warn!(
+                                    attempt_id = att.id,
+                                    downloader_id = %att.downloader_id,
+                                    info_hash = %att.info_hash,
+                                    error = %e,
+                                    "submitting timeout failed to delete PT torrent"
+                                );
+                                report.warnings.push(format!(
+                                    "PT 提交超时清理种子({})失败: {e}",
+                                    att.info_hash
+                                ));
+                                format!("PT 提交下载任务超时，尝试清理种子失败（{e}），已释放等待重试")
+                            }
+                        }
+                    } else if !att.info_hash.is_empty() && !att.downloader_id.is_empty() {
+                        format!("PT 提交下载任务超时，已释放等待重试（{retain_reason}）")
+                    } else {
+                        "PT 提交下载任务超时，已取消等待重试".to_owned()
+                    };
+                    self.fail_and_release_attempt(&mut att, &unit_ids, &fail_msg, false, now)
+                        .await?;
                     continue;
                 }
             }
@@ -2507,6 +2664,16 @@ impl PostDeliveryOrchestrator {
             if !task.save_path.is_empty() && att.save_path.is_empty() {
                 att.save_path = task.save_path.clone();
             }
+            // Promote `submitting` -> `active` immediately once the downloader confirms the torrent
+            // exists, preventing the 10-minute submitting-timeout cleanup from deleting a live download.
+            if att.status == "submitting" {
+                att.status = "active".into();
+                if let Err(e) = self.store.save_subscription_attempt(&att).await {
+                    report
+                        .warnings
+                        .push(format!("推进提交中尝试 #{} 至 active 失败: {e}", att.id));
+                }
+            }
 
             // D. Trial attempt promotion or failure.
             if att.status == "trial" {
@@ -2571,14 +2738,25 @@ impl PostDeliveryOrchestrator {
                         && can_del
                         && !att.info_hash.is_empty()
                         && !att.downloader_id.is_empty()
-                    {
-                        let _ = backend
+                        && let Err(e) = backend
                             .delete_tasks(
                                 &att.downloader_id,
                                 std::slice::from_ref(&att.info_hash),
                                 true,
                             )
-                            .await;
+                            .await
+                    {
+                        tracing::warn!(
+                            attempt_id = att.id,
+                            downloader_id = %att.downloader_id,
+                            info_hash = %att.info_hash,
+                            error = %e,
+                            "failed to delete stalled trial torrent"
+                        );
+                        report.warnings.push(format!(
+                            "清理停滞试用种({})失败: {e}",
+                            att.info_hash
+                        ));
                     }
                     report.trial_failed += 1;
                 }
@@ -2613,18 +2791,32 @@ impl PostDeliveryOrchestrator {
                     att.status = "active".into();
                     self.store.save_subscription_attempt(&att).await?;
                 }
-                if let Some(job_id) = self
+                match self
                     .handle_completed_pt_attempt(&mut att, &sub, &task, backend, now, &mut report)
-                    .await?
+                    .await
                 {
-                    report.pipeline_jobs_created.push(job_id);
+                    Ok(Some(job_id)) => report.pipeline_jobs_created.push(job_id),
+                    Ok(None) => {}
+                    Err(e) => {
+                        report
+                            .warnings
+                            .push(format!("处理已完成 PT 尝试 #{} 失败: {e}", att.id));
+                    }
                 }
                 continue;
             }
 
             // F. Active stall tracking -> directory landing brake -> parallel trial swap -> fallback.
             if att.status == "active" {
-                let stalled = self.update_stall_tracker(&mut att, &task, now).await?;
+                let stalled = match self.update_stall_tracker(&mut att, &task, now).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        report
+                            .warnings
+                            .push(format!("更新 PT 停滞计数 #{} 失败: {e}", att.id));
+                        continue;
+                    }
+                };
                 if stalled >= ChronoDuration::minutes(stalled_mins) {
                     let save_path = if !task.save_path.is_empty() {
                         task.save_path.as_str()
@@ -2632,22 +2824,40 @@ impl PostDeliveryOrchestrator {
                         att.save_path.as_str()
                     };
                     if !save_path.is_empty() {
-                        let landing = backend
+                        match backend
                             .check_local_landing_dir(&att.downloader_id, save_path)
-                            .await?;
-                        if !landing.readable {
-                            self.record_landing_brake_notice(&att, &landing).await?;
-                            report.dir_landing_braked += 1;
-                            continue;
+                            .await
+                        {
+                            Ok(landing) if !landing.readable => {
+                                let _ = self.record_landing_brake_notice(&att, &landing).await;
+                                report.dir_landing_braked += 1;
+                                continue;
+                            }
+                            Ok(landing) => {
+                                let _ = self.resolve_landing_brake_notice(&att, &landing).await;
+                            }
+                            Err(e) => {
+                                report
+                                    .warnings
+                                    .push(format!("检查落地目录({})失败: {e}", save_path));
+                            }
                         }
                     }
 
-                    if self
+                    match self
                         .start_parallel_trial_replacement(&mut att, &sub, backend, now)
-                        .await?
+                        .await
                     {
-                        report.trial_started += 1;
-                        continue;
+                        Ok(true) => {
+                            report.trial_started += 1;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            report
+                                .warnings
+                                .push(format!("并行试用换源尝试 #{} 失败: {e}", att.id));
+                        }
                     }
 
                     let eff_fallback = if task.downloaded_bytes > 0
@@ -2659,9 +2869,16 @@ impl PostDeliveryOrchestrator {
                         ChronoDuration::minutes(fallback_mins)
                     };
                     if stalled >= eff_fallback {
-                        self.fallback_stalled_pt_attempt(&mut att, &unit_ids, stalled, backend, now)
-                            .await?;
-                        report.stalled_fallback += 1;
+                        if let Err(e) = self
+                            .fallback_stalled_pt_attempt(&mut att, &unit_ids, stalled, backend, now)
+                            .await
+                        {
+                            report
+                                .warnings
+                                .push(format!("停滞回退尝试 #{} 失败: {e}", att.id));
+                        } else {
+                            report.stalled_fallback += 1;
+                        }
                     }
                 }
             }
@@ -2699,6 +2916,19 @@ impl PostDeliveryOrchestrator {
                 Ok(ChronoDuration::zero())
             }
         }
+    }
+
+    async fn resolve_landing_brake_notice(
+        &self,
+        att: &SubscriptionAttemptRow,
+        landing: &LandingCheckResult,
+    ) -> Result<()> {
+        if landing.local_dir.trim().is_empty() {
+            return Ok(());
+        }
+        let key = format!("landing_brake:{}:{}", att.downloader_id, landing.local_dir);
+        let _ = self.store.resolve_subscription_notice(&key).await?;
+        Ok(())
     }
 
     async fn record_landing_brake_notice(
@@ -2815,15 +3045,6 @@ impl PostDeliveryOrchestrator {
             None
         };
 
-        let smart_policy = {
-            let mem = load_smart_memory(&self.store).await.unwrap_or_default();
-            let mut pol = mem.defaults;
-            if !mem.watchable_languages.is_empty() {
-                pol.watchable_languages = mem.watchable_languages;
-            }
-            pol
-        };
-
         // D3-P1-3: Load upgrade baselines for target units so a stalled wash/upgrade PT download
         // NEVER gets replaced by a lower- or same-quality candidate.
         let mut upgrade_baselines: Vec<QualitySnapshot> = Vec::new();
@@ -2834,6 +3055,27 @@ impl PostDeliveryOrchestrator {
             {
                 upgrade_baselines.push(from_q);
             }
+        }
+
+        let mut smart_policy = if let Some(sub_pol) = self
+            .store
+            .get_user_preference("sub_smart_memory", &sub.id.to_string())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| serde_json::from_str::<crate::smart::SmartPolicy>(&r.value_json).ok())
+        {
+            sub_pol
+        } else {
+            let mem = load_smart_memory(&self.store).await.unwrap_or_default();
+            let mut pol = mem.defaults;
+            if !mem.watchable_languages.is_empty() {
+                pol.watchable_languages = mem.watchable_languages;
+            }
+            pol
+        };
+        if sub.upgrade_enabled || !upgrade_baselines.is_empty() {
+            smart_policy.allow_upgrade = true;
         }
 
         let mut ranked_cands: Vec<(f64, ResourceCandidateRow, QualitySnapshot)> = Vec::new();
@@ -3045,14 +3287,22 @@ impl PostDeliveryOrchestrator {
                             ..Default::default()
                         })
                         .await;
-                    if !submit_res.already_exists {
-                        let _ = backend
+                    if !submit_res.already_exists
+                        && let Err(e) = backend
                             .delete_tasks(
                                 &old_att.downloader_id,
                                 std::slice::from_ref(&new_hash),
                                 true,
                             )
-                            .await;
+                            .await
+                    {
+                        tracing::warn!(
+                            subscription_id = sub.id,
+                            downloader_id = %old_att.downloader_id,
+                            info_hash = %new_hash,
+                            error = %e,
+                            "failed to clean up mismatched parallel trial torrent"
+                        );
                     }
                     continue;
                 }
@@ -3107,13 +3357,22 @@ impl PostDeliveryOrchestrator {
                             error = %err,
                             "parallel trial post-submit file selection failed; cleaning up owned torrent and trying next candidate"
                         );
-                        let _ = backend
+                        if let Err(e) = backend
                             .delete_tasks(
                                 &old_att.downloader_id,
                                 std::slice::from_ref(&new_hash),
                                 true,
                             )
-                            .await;
+                            .await
+                        {
+                            tracing::warn!(
+                                subscription_id = sub.id,
+                                downloader_id = %old_att.downloader_id,
+                                info_hash = %new_hash,
+                                error = %e,
+                                "failed to clean up parallel trial torrent after file selection error"
+                            );
+                        }
                         continue;
                     }
                     selected_files = live_selected;
@@ -3178,14 +3437,21 @@ impl PostDeliveryOrchestrator {
             && can_del
             && !trial_att.info_hash.is_empty()
             && !trial_att.downloader_id.is_empty()
-        {
-            let _ = backend
+            && let Err(e) = backend
                 .delete_tasks(
                     &trial_att.downloader_id,
                     std::slice::from_ref(&trial_att.info_hash),
                     true,
                 )
-                .await;
+                .await
+        {
+            tracing::warn!(
+                attempt_id = trial_att.id,
+                downloader_id = %trial_att.downloader_id,
+                info_hash = %trial_att.info_hash,
+                error = %e,
+                "failed to delete cancelled trial torrent"
+            );
         }
         trial_att.status = "cancelled".into();
         trial_att.blacklisted = false;
@@ -3357,11 +3623,31 @@ impl PostDeliveryOrchestrator {
                 .can_safely_delete_torrent(&old_att, Some(trial_att))
                 .await?;
             if can_del && !old_att.info_hash.is_empty() && !old_att.downloader_id.is_empty() {
-                let _ = backend
-                    .delete_tasks(&old_att.downloader_id, std::slice::from_ref(&old_att.info_hash), true)
-                    .await;
-                old_att.status = "superseded".into();
-                old_att.failure_reason = "已由试用源晋升替换并安全清理旧种".into();
+                match backend
+                    .delete_tasks(
+                        &old_att.downloader_id,
+                        std::slice::from_ref(&old_att.info_hash),
+                        true,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        old_att.status = "superseded".into();
+                        old_att.failure_reason = "已由试用源晋升替换并安全清理旧种".into();
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            attempt_id = old_att.id,
+                            downloader_id = %old_att.downloader_id,
+                            info_hash = %old_att.info_hash,
+                            error = %e,
+                            "trial promotion failed to delete superseded torrent; marking retained"
+                        );
+                        old_att.status = "retained".into();
+                        old_att.failure_reason =
+                            format!("已由试用源晋升替换，但清理旧种失败（已保留）: {e}");
+                    }
+                }
             } else {
                 old_att.status = "retained".into();
                 old_att.failure_reason = retain_reason;
@@ -3448,10 +3734,17 @@ impl PostDeliveryOrchestrator {
                 && can_del
                 && !tr.info_hash.is_empty()
                 && !tr.downloader_id.is_empty()
-            {
-                let _ = backend
+                && let Err(e) = backend
                     .delete_tasks(&tr.downloader_id, std::slice::from_ref(&tr.info_hash), true)
-                    .await;
+                    .await
+            {
+                tracing::warn!(
+                    attempt_id = tr.id,
+                    downloader_id = %tr.downloader_id,
+                    info_hash = %tr.info_hash,
+                    error = %e,
+                    "failed to delete sibling trial torrent after original completed"
+                );
             }
             tr.status = "cancelled".into();
             tr.blacklisted = false;
@@ -3474,11 +3767,28 @@ impl PostDeliveryOrchestrator {
         att.blacklisted = true;
         let (can_del, retain_reason) = self.can_safely_delete_torrent(att, None).await?;
         if can_del && !att.info_hash.is_empty() && !att.downloader_id.is_empty() {
-            let _ = backend
+            match backend
                 .delete_tasks(&att.downloader_id, std::slice::from_ref(&att.info_hash), true)
-                .await;
-            att.status = "failed".into();
-            att.failure_reason = format!("PT 任务持续停滞 {mins} 分钟且无备用种，已清理并拉黑回退");
+                .await
+            {
+                Ok(()) => {
+                    att.status = "failed".into();
+                    att.failure_reason =
+                        format!("PT 任务持续停滞 {mins} 分钟且无备用种，已清理并拉黑回退");
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        attempt_id = att.id,
+                        downloader_id = %att.downloader_id,
+                        info_hash = %att.info_hash,
+                        error = %e,
+                        "stalled fallback failed to delete PT torrent; marking retained"
+                    );
+                    att.status = "retained".into();
+                    att.failure_reason =
+                        format!("PT 任务持续停滞 {mins} 分钟已拉黑回退，但清理种子失败: {e}");
+                }
+            }
         } else {
             att.status = "retained".into();
             att.failure_reason = format!("PT 任务停滞 {mins} 分钟已拉黑回退（{retain_reason}）");
@@ -3508,11 +3818,18 @@ impl PostDeliveryOrchestrator {
         if !old_att.owned_by_hexgate {
             return Ok((false, "非 Hexgate 创建的任务（保留不做删除）".into()));
         }
-        if self.config.seed_guard.respect_hr
-            && let Some(cand_id) = old_att.candidate_id
-        {
-            match self.store.get_resource_candidate(cand_id).await? {
-                None => {
+        if self.config.seed_guard.respect_hr {
+            let cand_row = if let Some(cand_id) = old_att.candidate_id {
+                self.store.get_resource_candidate(cand_id).await?
+            } else if !old_att.candidate_fingerprint.trim().is_empty() {
+                self.store
+                    .get_resource_candidate_by_fingerprint(&old_att.candidate_fingerprint)
+                    .await?
+            } else {
+                None
+            };
+            match cand_row {
+                None if old_att.delivery_method.eq_ignore_ascii_case("pt_upload") => {
                     return Ok((
                         false,
                         "无法核验 H&R 候选记录，保守保留旧种防止违规".into(),
@@ -3521,7 +3838,7 @@ impl PostDeliveryOrchestrator {
                 Some(c) if c.hit_and_run == Some(true) => {
                     return Ok((false, "命中 H&R 保种护栏，保留旧种防止违规".into()));
                 }
-                Some(_) => {}
+                _ => {}
             }
         }
         if let Some(na) = new_att
@@ -3529,6 +3846,22 @@ impl PostDeliveryOrchestrator {
             && old_att.info_hash.eq_ignore_ascii_case(&na.info_hash)
         {
             return Ok((false, "新旧任务共享同一 info_hash，禁止删除".into()));
+        }
+        if !old_att.downloader_id.trim().is_empty()
+            && !old_att.info_hash.trim().is_empty()
+            && self
+                .store
+                .has_other_live_pt_attempt_for_hash(
+                    &old_att.downloader_id,
+                    &old_att.info_hash,
+                    old_att.id,
+                )
+                .await?
+        {
+            return Ok((
+                false,
+                "存在其他活跃或保种中的订阅任务共享同一 info_hash，禁止删除".into(),
+            ));
         }
         Ok((true, String::new()))
     }
@@ -3633,6 +3966,7 @@ impl PostDeliveryOrchestrator {
                 report.dir_landing_braked += 1;
                 return Ok(None);
             }
+            let _ = self.resolve_landing_brake_notice(att, &landing).await;
         }
 
         let unit_ids: Vec<i64> = serde_json::from_str(&att.units_json).unwrap_or_default();
@@ -3645,14 +3979,20 @@ impl PostDeliveryOrchestrator {
         let active_unit_ids: Vec<i64> = active_units.iter().map(|u| u.id).collect();
         let locked_ctx = self.build_locked_media_context(sub, &media, &active_units);
 
-        let stage_root = if self.config.staging_dir.trim().is_empty() {
-            "staging".to_owned()
-        } else {
-            self.config.staging_dir.trim().to_owned()
-        };
-        let stage_dir = format!("{}/attempt-{}", stage_root.trim_end_matches('/'), att.id);
+        // Leave `stage_dir` empty when `config.staging_dir` is unset so the delivery backend
+        // places staging under `<local_save_root>/.hexgate-staging` on the same filesystem
+        // (enabling zero-copy hardlinks instead of copying multi-GB files onto container rootfs).
+        let stage_dir = self.config.staging_dir.trim().to_owned();
         let selected_indexes: Vec<i64> =
             serde_json::from_str(&att.selected_files_json).unwrap_or_default();
+        if !selected_indexes.is_empty() && full_task.files.is_empty() {
+            let msg = "下载器未返回种子文件列表，拒绝在挑集模式下退回全量上传，等待下次轮询重试";
+            att.next_upload_retry = Some((now + ChronoDuration::minutes(2)).to_rfc3339());
+            att.failure_reason = msg.into();
+            self.store.save_subscription_attempt(att).await?;
+            report.warnings.push(format!("尝试 #{}: {msg}", att.id));
+            return Ok(None);
+        }
         let target_storage = if !sub.target_storage_id.trim().is_empty() {
             sub.target_storage_id.trim().to_owned()
         } else {
@@ -3705,7 +4045,24 @@ impl PostDeliveryOrchestrator {
                     )
                     .await?;
                 } else {
-                    let backoff_mins = 5_i64 * (1_i64 << (att.upload_retry_count - 1).min(4));
+                    let err_lower = e.to_string().to_ascii_lowercase();
+                    let is_cloud_throttle = err_lower.contains("405")
+                        || err_lower.contains("429")
+                        || err_lower.contains("rate limit")
+                        || err_lower.contains("throttle")
+                        || err_lower.contains("风控")
+                        || err_lower.contains("限流")
+                        || err_lower.contains("频繁")
+                        || err_lower.contains("unauthorized")
+                        || err_lower.contains("forbidden")
+                        || err_lower.contains("auth");
+                    let exp_backoff = (5_i64 * (1_i64 << (att.upload_retry_count - 1).min(6)))
+                        .min(240);
+                    let backoff_mins = if is_cloud_throttle {
+                        exp_backoff.max(30)
+                    } else {
+                        exp_backoff
+                    };
                     att.status = "active".into();
                     att.next_upload_retry =
                         Some((now + ChronoDuration::minutes(backoff_mins)).to_rfc3339());
@@ -3821,9 +4178,18 @@ impl PostDeliveryOrchestrator {
             let insp = if let Some(cached) = inspected_cache.get(&job_id) {
                 cached.clone()
             } else {
-                let fetched = backend.inspect_pipeline_job(job_id).await?;
-                inspected_cache.insert(job_id, fetched.clone());
-                fetched
+                match backend.inspect_pipeline_job(job_id).await {
+                    Ok(fetched) => {
+                        inspected_cache.insert(job_id, fetched.clone());
+                        fetched
+                    }
+                    Err(e) => {
+                        report
+                            .warnings
+                            .push(format!("查询整理流水线 #{job_id} 状态失败: {e}"));
+                        continue;
+                    }
+                }
             };
 
             let status_norm = insp.status.trim().to_ascii_lowercase();
@@ -4006,6 +4372,7 @@ impl PostDeliveryOrchestrator {
 
                     w.status = "fulfilled".into();
                     w.current_file_path = new_path;
+                    w.active_info_hash.clear();
                     w.fulfilled_at = Some(now_str.clone());
                     self.store.upsert_wanted_item(&w).await?;
                     save_wanted_selection_state(&self.store, w.id, next_sel.as_ref()).await?;
@@ -4195,7 +4562,7 @@ impl PostDeliveryOrchestrator {
 
         if let Some(s) = sel
             && s.upgrade_pending
-            && s.upgrade_from_quality.is_some()
+            && (s.upgrade_from_quality.is_some() || !s.upgrade_from_file_path.trim().is_empty())
         {
             // Zero-loss wash rollback: restore previous fulfilled file & quality snapshot untouched.
             w.status = "fulfilled".into();
@@ -4272,11 +4639,15 @@ impl PostDeliveryOrchestrator {
         let share_cache = ShareCacheManager::new(self.store.clone());
 
         // 1. Recover stuck `submitting` attempts past threshold.
+        // Skip `pt_upload` here so `poll_pt_attempts` owns PT submitting timeout & torrent cleanup.
         let submitting = self
             .store
             .list_attempts_by_statuses(None, &["submitting"])
             .await?;
         for mut att in submitting {
+            if att.delivery_method == "pt_upload" {
+                continue;
+            }
             let created = parse_compat_timestamp(&att.created_at).unwrap_or(now);
             if now - created < threshold {
                 continue;
@@ -4326,6 +4697,39 @@ impl PostDeliveryOrchestrator {
                         "超时卡死投递 #{} 已回收并拉黑，释放 {} 个单元重新寻源",
                         att.id,
                         unit_ids.len()
+                    ),
+                    ..Default::default()
+                })
+                .await;
+        }
+
+        // 1b. Recover PT attempts stuck in `uploading` past a generous upload timeout (120m+)
+        //     so crash/restart or hung cloud uploads never permanently deadlock their episodes.
+        let upload_threshold = ChronoDuration::minutes(stuck_after_mins.max(120));
+        let uploading = self
+            .store
+            .list_attempts_by_statuses(Some("pt_upload"), &["uploading"])
+            .await?;
+        for mut att in uploading {
+            let last_ts = parse_compat_timestamp(&att.updated_at)
+                .or_else(|| parse_compat_timestamp(&att.created_at))
+                .unwrap_or(now);
+            if now - last_ts < upload_threshold {
+                continue;
+            }
+            att.status = "active".into();
+            att.next_upload_retry = None;
+            self.store.save_subscription_attempt(&att).await?;
+            report.stuck_attempts_recovered += 1;
+            let _ = self
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: att.subscription_id,
+                    event_type: "stuck_upload_recovered".into(),
+                    dedupe_key: format!("stuck_upload:{}:{}", att.subscription_id, att.id),
+                    summary: format!(
+                        "PT 上传任务 #{} 超时卡死在 uploading 状态，已重置为 active 重新接管",
+                        att.id
                     ),
                     ..Default::default()
                 })
@@ -4433,7 +4837,7 @@ impl PostDeliveryOrchestrator {
 
         for u in matched_units {
             let tmdb_scope = format!("tmdb:{}:s{}", media.tmdb_id, u.season_number);
-            let sub_scope = format!("sub:{subscription_id}:s{}", u.season_number);
+            let sub_scope = episode_claim_scope_key(subscription_id, u.season_number);
             let media_scope = format!("media:{}:s{}", media.id, u.season_number);
             let season_suffix = format!(":s{}", u.season_number);
             let is_movie_unit = is_movie && u.season_number == 0 && u.episode_number == 0;
@@ -4593,7 +4997,8 @@ impl PostDeliveryOrchestrator {
             }
             if let Some(ref s) = sel
                 && s.upgrade_pending
-                && s.upgrade_from_quality.is_some()
+                && (s.upgrade_from_quality.is_some()
+                    || !s.upgrade_from_file_path.trim().is_empty())
             {
                 w.status = "fulfilled".into();
                 w.current_storage_id = s.upgrade_from_storage_id.clone();
@@ -4625,45 +5030,10 @@ impl PostDeliveryOrchestrator {
     }
 
     async fn recompute_sub_status(&self, subscription_id: i64) -> Result<()> {
-        let Some(sub) = self.store.get_subscription(subscription_id).await? else {
-            return Ok(());
-        };
-        if sub.status == "paused" {
-            return Ok(());
-        }
-        let Some(media) = self.store.get_media_item(sub.media_item_id).await? else {
-            return Ok(());
-        };
-        let wanted = self.store.list_wanted_items(subscription_id).await?;
-        let mut in_scope = 0_usize;
-        let mut has_open = false;
-        for w in &wanted {
-            if !w.in_scope {
-                continue;
-            }
-            in_scope += 1;
-            if w.status != "fulfilled" {
-                has_open = true;
-                break;
-            }
-        }
-        let ongoing = media.kind.eq_ignore_ascii_case("tv")
-            && sub.follow_future
-            && matches!(
-                media.status.trim().to_ascii_lowercase().as_str(),
-                "returning series" | "in production" | "planned"
-            );
-        let next = if has_open || ongoing || in_scope == 0 {
-            "active"
-        } else {
-            "completed"
-        };
-        if sub.status != next {
-            self.store
-                .update_subscription_status(subscription_id, next)
-                .await?;
-        }
-        Ok(())
+        crate::engine::SubscriptionEngine::new(self.store.clone())
+            .recompute_subscription_status(subscription_id)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -5385,9 +5755,21 @@ mod tests {
         assert!(timed_att.blacklisted);
 
         // 3. PT completion -> hardlink stage upload -> cleanup_pending -> seed guard holds until satisfied
+        let seed_cand = store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-pt-seed".into(),
+                source_kind: "pt".into(),
+                title: "Inception.2010.2160p.mkv".into(),
+                info_hash: "seed_hash_abc".into(),
+                hit_and_run: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let pt_att_id = store
             .create_subscription_attempt(&SubscriptionAttemptRow {
                 subscription_id: sub_id,
+                candidate_id: Some(seed_cand.id),
                 candidate_fingerprint: "fp-pt-seed".into(),
                 units_json: serde_json::to_string(&vec![wanted[0].id]).unwrap(),
                 delivery_method: "pt_upload".into(),
@@ -6845,6 +7227,7 @@ mod tests {
             supports_hexpool_rapid: true,
             has_downloader: true,
             allow_paid_lazy_unlock: true,
+            paid_unlock_allowed_instances: None,
         };
         let caps_free_only = DeliveryCapabilities {
             allow_paid_lazy_unlock: false,
@@ -12369,5 +12752,146 @@ mod tests {
             mismatch_count >= 2,
             "both pre-submit and live partial packs must emit pt_file_mismatch activities"
         );
+    }
+
+    #[tokio::test]
+    async fn downloader_audit_pt_completion_cross_attempt_guard_and_landing_recovery() {
+        // 1. PtTorrentStatus::is_completed() must reject checking/error/downloading even at 1.0 progress
+        let checking_task = PtTorrentStatus {
+            info_hash: "h1".into(),
+            state: "checking".into(),
+            progress: 1.0,
+            ..Default::default()
+        };
+        assert!(!checking_task.is_completed());
+        let error_task = PtTorrentStatus {
+            info_hash: "h2".into(),
+            state: "error".into(),
+            progress: 1.0,
+            ..Default::default()
+        };
+        assert!(!error_task.is_completed());
+        let seeding_task = PtTorrentStatus {
+            info_hash: "h3".into(),
+            state: "seeding".into(),
+            progress: 1.0,
+            ..Default::default()
+        };
+        assert!(seeding_task.is_completed());
+
+        // 2. Cross-attempt live share guard prevents deleting a shared info_hash while another
+        //    attempt in the same downloader is still active/trial/uploading.
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 991001,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Shared Pack Show".into(),
+                original_title: "Shared Pack Show".into(),
+                year: 2024,
+                status: "Returning Series".into(),
+                release_date: "2024-01-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: true,
+                target_storage_id: "115".into(),
+                playback_storage_id: "115".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb-1".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let att1_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                downloader_id: "qb-1".into(),
+                info_hash: "shared_hash_001".into(),
+                status: "cleanup_pending".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _att2_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                downloader_id: "qb-1".into(),
+                info_hash: "SHARED_HASH_001".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let att1 = store
+            .get_subscription_attempt(att1_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let (can_del, reason) = orch.can_safely_delete_torrent(&att1, None).await.unwrap();
+        assert!(!can_del, "shared live info_hash must not be deleted");
+        assert!(
+            reason.contains("共享同一 info_hash"),
+            "unexpected retain reason: {reason}"
+        );
+
+        // 3. Landing brake notice auto-resolves once directory becomes readable again.
+        let landing = LandingCheckResult {
+            readable: false,
+            local_dir: "/downloads/tv".into(),
+            reason: "目录不可读".into(),
+        };
+        orch.record_landing_brake_notice(&att1, &landing)
+            .await
+            .unwrap();
+        let active_before = store
+            .list_active_subscription_notices(Some("landing_brake"))
+            .await
+            .unwrap();
+        assert_eq!(active_before.len(), 1);
+        orch.resolve_landing_brake_notice(
+            &att1,
+            &LandingCheckResult {
+                readable: true,
+                local_dir: "/downloads/tv".into(),
+                reason: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let active_after = store
+            .list_active_subscription_notices(Some("landing_brake"))
+            .await
+            .unwrap();
+        assert!(active_after.is_empty());
+
+        // 4. PT upload retry cap constant is 12 (aligned with Go).
+        assert_eq!(DEFAULT_MAX_PT_UPLOAD_RETRIES, 12);
     }
 }

@@ -326,7 +326,7 @@ pub struct PluginDownloaderTask {
     pub content_path: String,
     #[serde(default)]
     pub category: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<String>,
     #[serde(default)]
     pub tracker: String,
@@ -356,11 +356,11 @@ pub struct PluginDownloaderTask {
     pub completed_at: i64,
     #[serde(default)]
     pub error_message: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub files: Vec<DownloaderFile>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub trackers: Vec<DownloaderTracker>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub peers: Vec<DownloaderPeer>,
 }
 
@@ -413,7 +413,7 @@ impl From<PluginDownloaderTask> for DownloaderTask {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginDownloaderListResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tasks: Vec<PluginDownloaderTask>,
 }
 
@@ -1362,6 +1362,14 @@ fn is_zero_i32(v: &i32) -> bool {
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn deserialize_flexible_headers<'de, D>(

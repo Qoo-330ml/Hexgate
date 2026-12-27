@@ -692,14 +692,16 @@ pub struct TurnstileSolverClient {
 
 impl TurnstileSolverClient {
     pub fn new(endpoint: impl Into<String>, api_key: impl Into<String>) -> Self {
+        let ep = endpoint.into().trim().trim_end_matches('/').to_owned();
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(60));
+        if is_local_or_lan_endpoint(&ep) {
+            builder = builder.no_proxy();
+        }
         Self {
-            endpoint: endpoint.into().trim().trim_end_matches('/').to_owned(),
+            endpoint: ep,
             api_key: api_key.into().trim().to_owned(),
             poll_interval: Duration::from_secs(3),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
-                .build()
-                .unwrap_or_default(),
+            http: builder.build().unwrap_or_default(),
         }
     }
 
@@ -1292,11 +1294,53 @@ struct EntitlementsState {
 }
 
 /// Rejection metadata from `/api/portal/unlock` that did NOT charge points (safe to fail over).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct UnlockRejection {
     pub code: String,
     pub message: String,
     pub failover_safe: bool,
+    pub source_err: Option<HexError>,
+}
+
+impl UnlockRejection {
+    pub fn into_hex_error(self) -> HexError {
+        if let Some(err) = self.source_err {
+            return err;
+        }
+        match self.code.as_str() {
+            "local_rate_limit" | "unlock_cooldown" => HexError::RateLimited(self.message),
+            "bad_request" => HexError::InvalidInput(self.message),
+            "parse_error" | "empty_url" => HexError::upstream(self.message),
+            _ => HexError::RiskBlocked(self.message),
+        }
+    }
+}
+
+fn is_local_or_lan_endpoint(endpoint: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let low = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if low == "localhost"
+        || low == "::1"
+        || low == "host.docker.internal"
+        || low.ends_with(".local")
+        || low.ends_with(".localhost")
+    {
+        return true;
+    }
+    if let Ok(ip) = low.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        };
+    }
+    false
 }
 
 pub struct Dian115Client {
@@ -1963,11 +2007,19 @@ impl Dian115Client {
             if require_auth && (status == 401 || is_auth_token_error(&env_code)) {
                 if !retried_auth && !self.email.is_empty() && !self.password.is_empty() {
                     retried_auth = true;
-                    if let Ok(mut a) = self.auth.lock() {
-                        a.portal_token.clear();
+                    let _guard = self.login_lock.lock().await;
+                    let already_refreshed = self
+                        .auth
+                        .lock()
+                        .map(|a| !a.portal_token.is_empty() && a.portal_token != tok)
+                        .unwrap_or(false);
+                    if !already_refreshed {
+                        if let Ok(mut a) = self.auth.lock() {
+                            a.portal_token.clear();
+                        }
+                        self.store.clear_auth_token(&self.email);
+                        Box::pin(self.login_with_credentials()).await?;
                     }
-                    self.store.clear_auth_token(&self.email);
-                    Box::pin(self.login_with_credentials()).await?;
                     continue;
                 }
                 return Err(HexError::Auth(format!(
@@ -2240,6 +2292,7 @@ impl Dian115Client {
                 code: "bad_request".into(),
                 message: "无效的 share_id".into(),
                 failover_safe: false,
+                source_err: None,
             });
         }
         if let Err(e) = self.reserve_unlock_slot() {
@@ -2247,6 +2300,7 @@ impl Dian115Client {
                 code: "local_rate_limit".into(),
                 message: e.to_string(),
                 failover_safe: true,
+                source_err: Some(e),
             });
         }
         let mut status = 0u16;
@@ -2259,6 +2313,7 @@ impl Dian115Client {
                     code: "turnstile_failed".into(),
                     message: e.to_string(),
                     failover_safe: false,
+                    source_err: Some(e),
                 })?;
             let mut req_body = json!({ "share_id": share_id });
             if resource_id > 0 {
@@ -2281,6 +2336,7 @@ impl Dian115Client {
                     code: "request_error".into(),
                     message: e.to_string(),
                     failover_safe: false,
+                    source_err: Some(e),
                 })?;
             status = st;
             body = bd;
@@ -2304,6 +2360,7 @@ impl Dian115Client {
             code: "parse_error".into(),
             message: e.to_string(),
             failover_safe: false,
+            source_err: None,
         })?;
         let code = raw
             .get("code")
@@ -2339,6 +2396,7 @@ impl Dian115Client {
                     code,
                     message: if msg.is_empty() { "今日解锁已达上限".into() } else { msg },
                     failover_safe: true,
+                    source_err: None,
                 });
             }
             if code == "points_insufficient" || msg.contains("积分不足") {
@@ -2346,6 +2404,7 @@ impl Dian115Client {
                     code,
                     message: if msg.is_empty() { "积分不足".into() } else { msg },
                     failover_safe: true,
+                    source_err: None,
                 });
             }
             if code == "unlock_cooldown" || msg.contains("解锁冷却") {
@@ -2354,6 +2413,7 @@ impl Dian115Client {
                     code,
                     message: if msg.is_empty() { "解锁冷却中".into() } else { msg },
                     failover_safe: true,
+                    source_err: None,
                 });
             }
             return Err(UnlockRejection {
@@ -2364,6 +2424,7 @@ impl Dian115Client {
                     msg
                 },
                 failover_safe: false,
+                source_err: None,
             });
         }
 
@@ -2391,6 +2452,7 @@ impl Dian115Client {
                 code: "empty_url".into(),
                 message: "颠影解锁成功但未返回有效链接".into(),
                 failover_safe: false,
+                source_err: None,
             });
         }
 
@@ -3615,7 +3677,7 @@ impl Dian115Source {
                         last_err = rej.message;
                         continue;
                     }
-                    return Err(HexError::RiskBlocked(rej.message));
+                    return Err(rej.into_hex_error());
                 }
             }
         }

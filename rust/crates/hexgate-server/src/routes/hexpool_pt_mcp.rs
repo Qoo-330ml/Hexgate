@@ -56,14 +56,14 @@ use hexgate_strm::{
     resolve_account_key, resolve_effective_task_for_driver, scoped_baseline_task_key,
     StrmRunOptions,
 };
-use hexgate_subscription::{CandidateInput, MediaIdentityMeta, QualityPreference};
+use hexgate_subscription::MediaIdentityMeta;
 use hexgate_upload::TaskKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::{constant_time_eq, extract_bearer_header, AdminAuth};
-use crate::pluginhost::{normalize_plugin_id, RemoteSourceClient};
+use crate::pluginhost::{normalize_plugin_id, RemoteDownloaderClient, RemoteSourceClient};
 use crate::routes::{api_err, api_ok};
 use crate::state::{AppState, HexPoolReceiveTaskResult};
 
@@ -5023,11 +5023,33 @@ pub(crate) fn pt_rss_cookie_for_instance(inst: &PluginInstanceConfig) -> Option<
     if !extra_cookie.is_empty() {
         return Some(extra_cookie);
     }
-    let driver = pt_extra_str(inst, "driver").to_ascii_lowercase();
-    let is_token_api_driver = matches!(
-        driver.as_str(),
-        "mteam_api" | "torznab" | "unit3d_api" | "gazelle_api"
-    ) || inst.plugin_type.eq_ignore_ascii_case("torznab");
+    let auth_type = pt_extra_str(inst, "auth_type").to_ascii_lowercase();
+    if matches!(auth_type.as_str(), "api_key" | "apikey" | "token" | "bearer") {
+        return None;
+    }
+    let explicit_driver = pt_extra_str(inst, "driver").to_ascii_lowercase();
+    let site_id = pt_extra_str(inst, "site_id");
+    let preset_info = if !site_id.is_empty() {
+        hexgate_sources::ptcatalog::find_builtin_by_id(&site_id)
+    } else {
+        None
+    };
+    let preset_driver = preset_info
+        .as_ref()
+        .map(|p| p.driver.to_ascii_lowercase())
+        .unwrap_or_default();
+    let effective_driver = if !explicit_driver.is_empty() {
+        explicit_driver
+    } else {
+        preset_driver
+    };
+    let preset_forbids_cookie = preset_info.as_ref().is_some_and(|p| !p.supports_cookie());
+    let is_token_api_driver = preset_forbids_cookie
+        || matches!(
+            effective_driver.as_str(),
+            "mteam_api" | "torznab" | "unit3d_api" | "gazelle_api"
+        )
+        || inst.plugin_type.eq_ignore_ascii_case("torznab");
     if !is_token_api_driver {
         let tok = inst.token.trim();
         if !tok.is_empty() && tok.contains('=') {
@@ -8099,22 +8121,30 @@ async fn list_all_downloader_tasks(
     let mut tasks_out = Vec::new();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
+    let target_filter = q.downloader_id.trim();
     let downloaders: Vec<_> = state
         .downloaders
         .iter()
-        .map(|e| (e.key().clone(), e.value().clone()))
+        .filter_map(|e| {
+            let dl_id = e.key().clone();
+            let dl_name = resolve_downloader_name(&state, &dl_id);
+            if !target_filter.is_empty()
+                && !dl_id.eq_ignore_ascii_case(target_filter)
+                && !dl_name.eq_ignore_ascii_case(target_filter)
+            {
+                return None;
+            }
+            Some((dl_id, dl_name, e.value().clone()))
+        })
         .collect();
-    let target_filter = q.downloader_id.trim();
-    for (dl_id, dl) in downloaders {
-        let dl_name = resolve_downloader_name(&state, &dl_id);
-        if !target_filter.is_empty()
-            && !dl_id.eq_ignore_ascii_case(target_filter)
-            && !dl_name.eq_ignore_ascii_case(target_filter)
-        {
-            continue;
-        }
-        match dl.list_tasks().await {
-            Ok(list) => {
+    let fetched = join_all(downloaders.into_iter().map(|(dl_id, dl_name, dl)| async move {
+        let res = tokio::time::timeout(Duration::from_secs(30), dl.list_tasks()).await;
+        (dl_id, dl_name, dl.kind().to_owned(), res)
+    }))
+    .await;
+    for (dl_id, dl_name, dl_kind, res) in fetched {
+        match res {
+            Ok(Ok(list)) => {
                 for t in list {
                     if !matches_task_filter(&t, &q) {
                         continue;
@@ -8123,14 +8153,19 @@ async fn list_all_downloader_tasks(
                     tasks_out.push(json!({
                         "downloader_id": dl_id,
                         "downloader_name": dl_name,
-                        "downloader_kind": dl.kind(),
+                        "downloader_kind": dl_kind,
                         "task": task_val,
                     }));
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warnings.push(format!("{dl_name}: {e}"));
                 errors.push(json!({ "downloader_id": dl_id, "error": e.to_string() }));
+            }
+            Err(_) => {
+                let msg = "request timed out (30s)".to_owned();
+                warnings.push(format!("{dl_name}: {msg}"));
+                errors.push(json!({ "downloader_id": dl_id, "error": msg }));
             }
         }
     }
@@ -8149,7 +8184,7 @@ async fn list_single_downloader_tasks(
     Path(id): Path<String>,
     Query(q): Query<DownloaderTasksQuery>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     match dl.list_tasks().await {
@@ -8328,26 +8363,7 @@ async fn evaluate_downloader_landing_health(state: &AppState) -> Value {
     };
 
     // Build effective path mappings list matching Go `effectiveDownloaderPathMappings`
-    let mut mappings: Vec<DownloaderPathMapping> = cfg.subscription.downloader_path_mappings.clone();
-    for inst in &cfg.plugins.instances {
-        if !is_downloader_plugin_instance(state, inst) || !inst.enabled {
-            continue;
-        }
-        let remote_pref = pt_extra_str(inst, "default_save_path")
-            .trim_end_matches('/')
-            .to_owned();
-        let local_pref = pt_extra_str(inst, "local_save_path")
-            .trim_end_matches('/')
-            .to_owned();
-        if !remote_pref.is_empty() && !local_pref.is_empty() {
-            mappings.push(DownloaderPathMapping {
-                downloader_id: inst.id.trim().to_owned(),
-                remote_prefix: remote_pref,
-                local_prefix: local_pref,
-                extra: BTreeMap::new(),
-            });
-        }
-    }
+    let mappings = crate::scheduler::effective_downloader_path_mappings(&cfg);
 
     // Collect unique configured + dynamically registered downloaders
     struct DlTarget {
@@ -8707,56 +8723,21 @@ async fn downloader_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
-    let ver_res = dl.get_version_and_free_space().await;
-    let limits_opt = dl.get_limits().await.ok();
-    match dl.list_tasks().await {
-        Ok(tasks) => {
-            let mut dl_speed = 0i64;
-            let mut up_speed = 0i64;
-            let mut paused = 0usize;
-            let mut downloading = 0usize;
-            let mut seeding = 0usize;
-            for t in &tasks {
-                dl_speed += t.dlspeed;
-                up_speed += t.upspeed;
-                let s = t.state.to_ascii_lowercase();
-                if s.contains("pause") || s.contains("stop") {
-                    paused += 1;
-                } else if s.contains("up") || s.contains("seed") || t.progress >= 1.0 {
-                    seeding += 1;
-                } else {
-                    downloading += 1;
-                }
-            }
-            let (version, free_space_bytes, default_save_path) = match ver_res {
-                Ok(v) => (v.version, v.free_space_bytes, v.default_save_path),
-                Err(_) => (String::new(), 0, String::new()),
-            };
-            api_ok(json!({
-                "id": id,
-                "kind": dl.kind(),
-                "connected": true,
-                "version": version,
-                "free_space_bytes": free_space_bytes,
-                "default_save_path": default_save_path,
-                "task_count": tasks.len(),
-                "downloading": downloading,
-                "seeding": seeding,
-                "paused": paused,
-                "dl_speed": dl_speed,
-                "up_speed": up_speed,
-                "limits": limits_opt,
-            }))
-        }
-        Err(e) => api_ok(json!({
+    match dl.get_version_and_free_space().await {
+        Ok(st) => api_ok(json!({
             "id": id,
             "kind": dl.kind(),
-            "connected": false,
-            "error": e.to_string(),
+            "ok": st.ok,
+            "connected": st.ok,
+            "version": st.version,
+            "free_space_bytes": st.free_space_bytes,
+            "default_save_path": st.default_save_path,
+            "message": st.message,
         })),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -8765,7 +8746,7 @@ async fn downloader_free_space(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     match dl.get_version_and_free_space().await {
@@ -8783,29 +8764,57 @@ async fn downloader_free_space(
     }
 }
 
+/// Build a JSON payload for `/api/downloaders/{id}/limits` that omits unset optional fields
+/// (matching Go `omitempty` so frontend `GlobalLimitsDialog` does not render `"null"`).
+fn build_downloader_limits_payload(
+    id: &str,
+    kind: Option<&str>,
+    updated: bool,
+    limits: &DownloaderLimits,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    if updated {
+        obj.insert("updated".into(), json!(true));
+    }
+    obj.insert("id".into(), json!(id));
+    if let Some(k) = kind {
+        obj.insert("kind".into(), json!(k));
+    }
+    if let Some(v) = limits.download_bps {
+        obj.insert("download_bps".into(), json!(v));
+    }
+    if let Some(v) = limits.upload_bps {
+        obj.insert("upload_bps".into(), json!(v));
+    }
+    obj.insert("dl_limit".into(), json!(limits.download_bps.unwrap_or(0)));
+    obj.insert("up_limit".into(), json!(limits.upload_bps.unwrap_or(0)));
+    if let Some(v) = limits.alt_speed {
+        obj.insert("alt_speed".into(), json!(v));
+    }
+    if let Some(v) = limits.max_active_downloads {
+        obj.insert("max_active_downloads".into(), json!(v));
+    }
+    if let Some(v) = limits.max_active_uploads {
+        obj.insert("max_active_uploads".into(), json!(v));
+    }
+    if let Some(v) = limits.max_active_torrents {
+        obj.insert("max_active_torrents".into(), json!(v));
+    }
+    obj.insert("data".into(), json!(limits));
+    Value::Object(obj)
+}
+
 /// Real qB/TR `get_limits` (eliminates 405 on GET /api/downloaders/:id/limits).
 async fn downloader_get_limits(
     _auth: AdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     match dl.get_limits().await {
-        Ok(limits) => api_ok(json!({
-            "id": id,
-            "kind": dl.kind(),
-            "download_bps": limits.download_bps,
-            "upload_bps": limits.upload_bps,
-            "dl_limit": limits.download_bps.unwrap_or(0),
-            "up_limit": limits.upload_bps.unwrap_or(0),
-            "alt_speed": limits.alt_speed,
-            "max_active_downloads": limits.max_active_downloads,
-            "max_active_uploads": limits.max_active_uploads,
-            "max_active_torrents": limits.max_active_torrents,
-            "data": limits,
-        })),
+        Ok(limits) => api_ok(build_downloader_limits_payload(&id, Some(dl.kind()), false, &limits)),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -8833,7 +8842,7 @@ async fn downloader_set_limits(
     Path(id): Path<String>,
     Json(req): Json<DownloaderLimitsInput>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let limits = DownloaderLimits {
@@ -8845,19 +8854,7 @@ async fn downloader_set_limits(
         max_active_torrents: req.max_active_torrents,
     };
     match dl.set_limits(&limits).await {
-        Ok(applied) => api_ok(json!({
-            "updated": true,
-            "id": id,
-            "download_bps": applied.download_bps,
-            "upload_bps": applied.upload_bps,
-            "dl_limit": applied.download_bps.unwrap_or(0),
-            "up_limit": applied.upload_bps.unwrap_or(0),
-            "alt_speed": applied.alt_speed,
-            "max_active_downloads": applied.max_active_downloads,
-            "max_active_uploads": applied.max_active_uploads,
-            "max_active_torrents": applied.max_active_torrents,
-            "data": applied,
-        })),
+        Ok(applied) => api_ok(build_downloader_limits_payload(&id, None, true, &applied)),
         Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -9100,6 +9097,7 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
 
     // Build ephemeral client when caller passes an unsaved draft `base_url`,
     // otherwise resolve the registered or configured downloader instance.
+    let mut ephemeral_uds_cleanup: Option<(String, String)> = None;
     let dl: Arc<dyn DownloaderClient> = if !req.base_url.trim().is_empty() {
         let plugin_type = if !req.plugin_type.trim().is_empty() {
             req.plugin_type.trim().to_owned()
@@ -9136,11 +9134,19 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
         };
         let global_proxy_opt =
             (!cfg.system.proxy.trim().is_empty()).then_some(cfg.system.proxy.trim());
+        let extra_insecure = req
+            .extra
+            .get("insecure_tls")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let eff_insecure = req.insecure_tls || extra_insecure;
         let mut draft_inst = PluginInstanceConfig {
             id: ephemeral_id.to_owned(),
             plugin_type: plugin_type.clone(),
             base_url: req.base_url.trim().to_owned(),
-            insecure_tls: req.insecure_tls,
+            username: req.username.trim().to_owned(),
+            password: password.clone(),
+            insecure_tls: eff_insecure,
             use_proxy: req
                 .use_proxy
                 .unwrap_or_else(|| saved_inst.as_ref().is_some_and(|i| i.wants_system_proxy())),
@@ -9151,23 +9157,50 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
                 draft_inst.extra.insert(k.clone(), yv);
             }
         }
-        let eff_proxy = crate::state::resolve_plugin_effective_proxy(&draft_inst, global_proxy_opt);
-        match build_ephemeral_downloader_client(
-            ephemeral_id,
-            &plugin_type,
-            req.base_url.trim(),
-            req.username.trim(),
-            &password,
-            remote_save_path.clone(),
-            default_cat,
-            req.insecure_tls,
-            eff_proxy.as_deref(),
-        ) {
-            Ok(client) => client,
-            Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+        let norm_plugin_id = normalize_plugin_id(&plugin_type);
+        if state
+            .plugin_host
+            .resolve_external_category(&norm_plugin_id)
+            .as_deref()
+            == Some("downloader")
+        {
+            let probe_inst_id = format!("__detect_{}", Uuid::now_v7().simple());
+            let cfg_json = crate::state::build_remote_plugin_instance_json(
+                &draft_inst,
+                &probe_inst_id,
+                &norm_plugin_id,
+                cfg.system.proxy.trim(),
+                Some("downloader"),
+            );
+            ephemeral_uds_cleanup = Some((norm_plugin_id.clone(), probe_inst_id.clone()));
+            let host_policy = Some(Arc::new(state.services.filemanager.host_policies().clone()));
+            Arc::new(RemoteDownloaderClient::new(
+                state.plugin_host.clone(),
+                &norm_plugin_id,
+                probe_inst_id,
+                cfg_json,
+                host_policy,
+            ))
+        } else {
+            let eff_proxy =
+                crate::state::resolve_plugin_effective_proxy(&draft_inst, global_proxy_opt);
+            match build_ephemeral_downloader_client(
+                ephemeral_id,
+                &plugin_type,
+                req.base_url.trim(),
+                req.username.trim(),
+                &password,
+                remote_save_path.clone(),
+                default_cat,
+                eff_insecure,
+                eff_proxy.as_deref(),
+            ) {
+                Ok(client) => client,
+                Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+            }
         }
     } else if let Some(registered) = (!target_id.is_empty())
-        .then(|| state.downloaders.get(&target_id).map(|e| e.value().clone()))
+        .then(|| crate::scheduler::resolve_downloader(&state, &target_id))
         .flatten()
     {
         registered
@@ -9175,22 +9208,54 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
         if inst.base_url.trim().is_empty() {
             return api_err(StatusCode::BAD_REQUEST, "下载器连接地址未配置");
         }
-        let global_proxy_opt =
-            (!cfg.system.proxy.trim().is_empty()).then_some(cfg.system.proxy.trim());
-        let eff_proxy = crate::state::resolve_plugin_effective_proxy(inst, global_proxy_opt);
-        match build_ephemeral_downloader_client(
-            &inst.id,
-            &inst.plugin_type,
-            inst.base_url.trim(),
-            inst.username.trim(),
-            &inst.password,
-            remote_save_path.clone(),
-            pt_extra_str(inst, "default_category"),
-            inst.insecure_tls,
-            eff_proxy.as_deref(),
-        ) {
-            Ok(client) => client,
-            Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+        let norm_plugin_id = normalize_plugin_id(&inst.plugin_type);
+        if state
+            .plugin_host
+            .resolve_external_category(&norm_plugin_id)
+            .as_deref()
+            == Some("downloader")
+        {
+            let probe_inst_id = format!("__detect_{}", Uuid::now_v7().simple());
+            let cfg_json = crate::state::build_remote_plugin_instance_json(
+                inst,
+                &probe_inst_id,
+                &norm_plugin_id,
+                cfg.system.proxy.trim(),
+                Some("downloader"),
+            );
+            ephemeral_uds_cleanup = Some((norm_plugin_id.clone(), probe_inst_id.clone()));
+            let host_policy = Some(Arc::new(state.services.filemanager.host_policies().clone()));
+            Arc::new(RemoteDownloaderClient::new(
+                state.plugin_host.clone(),
+                &norm_plugin_id,
+                probe_inst_id,
+                cfg_json,
+                host_policy,
+            ))
+        } else {
+            let global_proxy_opt =
+                (!cfg.system.proxy.trim().is_empty()).then_some(cfg.system.proxy.trim());
+            let eff_proxy = crate::state::resolve_plugin_effective_proxy(inst, global_proxy_opt);
+            let eff_insecure = inst.insecure_tls
+                || inst
+                    .extra
+                    .get("insecure_tls")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            match build_ephemeral_downloader_client(
+                &inst.id,
+                &inst.plugin_type,
+                inst.base_url.trim(),
+                inst.username.trim(),
+                &inst.password,
+                remote_save_path.clone(),
+                pt_extra_str(inst, "default_category"),
+                eff_insecure,
+                eff_proxy.as_deref(),
+            ) {
+                Ok(client) => client,
+                Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+            }
         }
     } else if target_id.is_empty() {
         return api_err(
@@ -9219,7 +9284,14 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
         ..Default::default()
     };
 
-    match detect_path_mapping(dl.as_ref(), &opts).await {
+    let detect_res = detect_path_mapping(dl.as_ref(), &opts).await;
+    if let Some((plugin_id, probe_inst_id)) = ephemeral_uds_cleanup
+        && let Ok((client, _)) = state.plugin_host.ensure_client(&plugin_id).await
+    {
+        let _ = client.delete_instance(&probe_inst_id).await;
+    }
+
+    match detect_res {
         Ok(res) => {
             let mut saved = false;
             if req.auto_save
@@ -9898,17 +9970,8 @@ async fn downloader_submit_body(
     let id = match parsed_id {
         Some(id) => id,
         None => {
-            let def = state
-                .config
-                .read()
-                .subscription
-                .default_downloader_id
-                .trim()
-                .to_owned();
-            if !def.is_empty() && state.downloaders.contains_key(&def) {
-                def
-            } else if let Some(first) = state.downloaders.iter().next() {
-                first.key().clone()
+            if let Some(dl) = crate::scheduler::resolve_downloader(&state, "") {
+                dl.id().to_owned()
             } else {
                 return api_err(
                     StatusCode::BAD_REQUEST,
@@ -9939,7 +10002,7 @@ async fn downloader_add_torrent_inner(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
 
@@ -10191,7 +10254,7 @@ async fn downloader_task_detail(
     Path((id, hash)): Path<(String, String)>,
     Query(q): Query<TaskDetailQuery>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let inc_files = parse_query_bool(&q.include_files, true);
@@ -10253,7 +10316,7 @@ async fn downloader_pause_tasks(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10273,7 +10336,7 @@ async fn downloader_resume_tasks(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10293,7 +10356,7 @@ async fn downloader_delete_tasks(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10313,7 +10376,7 @@ async fn downloader_recheck_tasks(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10333,7 +10396,7 @@ async fn downloader_reannounce_tasks(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderHashesReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10365,7 +10428,7 @@ async fn downloader_move_tasks(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderMoveReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     if req.save_path.trim().is_empty() {
@@ -10422,7 +10485,7 @@ async fn set_files_impl(
     hash: String,
     selected_indices: Vec<usize>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     match dl.set_file_selection(&hash, &selected_indices).await {
@@ -10448,7 +10511,7 @@ async fn downloader_set_category(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderCategoryReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10469,11 +10532,25 @@ struct DownloaderTagsReq {
     hashes: Vec<String>,
     #[serde(default)]
     tags: Vec<String>,
-    #[serde(default = "default_tag_mode")]
+    #[serde(default = "default_tag_mode", deserialize_with = "deserialize_tag_update_mode")]
     mode: TagUpdateMode,
 }
 fn default_tag_mode() -> TagUpdateMode {
     TagUpdateMode::Add
+}
+fn deserialize_tag_update_mode<'de, D>(deserializer: D) -> std::result::Result<TagUpdateMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    match raw.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "" | "add" => Ok(TagUpdateMode::Add),
+        "remove" | "delete" => Ok(TagUpdateMode::Remove),
+        "set" | "replace" => Ok(TagUpdateMode::Set),
+        other => Err(serde::de::Error::custom(format!(
+            "unsupported tag update mode: {other}"
+        ))),
+    }
 }
 
 async fn downloader_update_tags(
@@ -10483,7 +10560,7 @@ async fn downloader_update_tags(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderTagsReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10515,7 +10592,7 @@ async fn downloader_set_task_limits(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderTaskLimitsReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10557,7 +10634,7 @@ async fn downloader_set_task_options(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderTaskOptionsReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10593,7 +10670,7 @@ async fn downloader_queue_action(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderQueueReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10625,7 +10702,7 @@ async fn downloader_set_share_limits(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderShareLimitsReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let hashes = normalize_request_hashes(&req.info_hash, &q.info_hash, &req.hashes);
@@ -10688,7 +10765,7 @@ async fn manage_trackers_impl(
     hash: String,
     req: DownloaderManageTrackersReq,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     let action = match req.action.trim().to_ascii_lowercase().as_str() {
@@ -10718,6 +10795,7 @@ struct DownloaderReplaceTrackersReq {
     #[serde(default)]
     hashes: Vec<String>,
     find: String,
+    #[serde(default)]
     replace: String,
 }
 
@@ -10728,7 +10806,7 @@ async fn downloader_replace_trackers(
     Query(q): Query<HashQuery>,
     Json(req): Json<DownloaderReplaceTrackersReq>,
 ) -> Response {
-    let Some(dl) = state.downloaders.get(&id).map(|e| e.value().clone()) else {
+    let Some(dl) = crate::scheduler::resolve_downloader(&state, &id) else {
         return api_err(StatusCode::NOT_FOUND, format!("downloader not found: {id}"));
     };
     if req.find.trim().is_empty() {
@@ -14023,6 +14101,49 @@ async fn dispatch_mcp_tool(
                     "smart".to_owned()
                 }
             };
+            let resolved_rule_set_id: Option<i64> = if selection_mode == "rule" {
+                let explicit_id = args
+                    .get("rule_set_id")
+                    .and_then(Value::as_i64)
+                    .filter(|&v| v > 0);
+                if explicit_id.is_some() {
+                    explicit_id
+                } else {
+                    let rules = hexgate_subscription::load_rule_sets(&state.store)
+                        .await
+                        .unwrap_or_default();
+                    let pick_identity = hexgate_subscription::MediaIdentity {
+                        kind: kind.clone(),
+                        tmdb_id: media_row.tmdb_id,
+                        title: media_row.title.clone(),
+                        original_title: media_row.original_title.clone(),
+                        year: media_row.year as i32,
+                        original_language: fetched_details
+                            .as_ref()
+                            .map(|d| d.original_language.clone())
+                            .unwrap_or_default(),
+                        origin_countries: fetched_details
+                            .as_ref()
+                            .map(|d| d.origin_countries.clone())
+                            .unwrap_or_default(),
+                        genre_ids: fetched_details
+                            .as_ref()
+                            .map(|d| d.genre_ids.iter().map(|&g| g as i32).collect())
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    match hexgate_subscription::pick_rule_set(&pick_identity, &rules) {
+                        Some((picked, _)) => Some(picked.id),
+                        None => {
+                            return Err(McpToolDispatchError::Execution(
+                                "规则模式需要绑定规则组，当前尚未配置可用规则组".into(),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                None
+            };
             let cfg_sub = state.config.read().subscription.clone();
             let target_storage_id = {
                 let t = mcp_arg_str(args, "target_storage_id");
@@ -14103,6 +14224,7 @@ async fn dispatch_mcp_tool(
             let _ = sqlx::query(
                 r#"UPDATE subscriptions
                    SET selection_mode = ?,
+                       rule_set_id = ?,
                        seasons_json = ?,
                        follow_future = ?,
                        upgrade_enabled = ?,
@@ -14111,6 +14233,7 @@ async fn dispatch_mcp_tool(
                    WHERE id = ?"#,
             )
             .bind(&selection_mode)
+            .bind(resolved_rule_set_id)
             .bind(&seasons_json)
             .bind(follow_future)
             .bind(upgrade_enabled)
@@ -14146,7 +14269,7 @@ async fn dispatch_mcp_tool(
             }))
         }
 
-        // 15. subscriptions_search_now
+        // 15. subscriptions_search_now (delegates directly to organizer_sub::run_targeted_subscription_grab)
         "subscriptions_search_now" => {
             let id = mcp_arg_i64(args, "id", 0);
             if id <= 0 {
@@ -14159,176 +14282,35 @@ async fn dispatch_mcp_tool(
             }
             let _search_guard = McpSubscriptionSearchGuard { state, id };
 
-            let sub = state
-                .store
-                .get_subscription(id)
-                .await
-                .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?
-                .ok_or_else(|| {
-                    McpToolDispatchError::Execution(format!("未找到订阅 #{id}"))
-                })?;
-            let media = state
-                .store
-                .get_media_item(sub.media_item_id)
-                .await
-                .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?
-                .ok_or_else(|| {
-                    McpToolDispatchError::Execution(format!("未找到订阅 #{id} 关联的影视条目"))
-                })?;
-
-            let allowed_sources: HashSet<String> =
-                serde_json::from_str::<Vec<String>>(&sub.source_ids_json)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-            let sq = SearchQuery {
-                keyword: media.title.clone(),
-                tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
-                imdb_id: (!media.imdb_id.trim().is_empty()).then(|| media.imdb_id.clone()),
-                media_type: media.kind.clone(),
-                season: None,
-                episode: None,
-            };
-            let sources: Vec<_> = state
-                .sources
-                .iter()
-                .filter(|e| {
-                    allowed_sources.is_empty()
-                        || allowed_sources.contains(&e.key().trim().to_ascii_lowercase())
-                })
-                .map(|e| (e.key().clone(), e.value().clone()))
-                .collect();
-            let queried_sources = sources.len();
-
-            let mut candidates: Vec<CandidateInput> = Vec::new();
-            let mut seen_fps: HashSet<String> = HashSet::new();
-            let mut warnings = Vec::new();
-
-            let search_futs = sources.into_iter().map(|(sid, src)| {
-                let q = sq.clone();
-                async move {
-                    match tokio::time::timeout(Duration::from_secs(25), src.search(&q)).await {
-                        Ok(Ok(items)) => (sid, Ok(items)),
-                        Ok(Err(e)) => (sid, Err(e.to_string())),
-                        Err(_) => (sid, Err("search timeout".to_owned())),
-                    }
-                }
-            });
-            for (sid, res) in join_all(search_futs).await {
-                match res {
-                    Ok(items) => {
-                        for item in items {
-                            let fp = item.fingerprint.trim().to_ascii_lowercase();
-                            if fp.is_empty() || seen_fps.insert(fp) {
-                                candidates.push(item);
-                            }
-                        }
-                    }
-                    Err(e) => warnings.push(format!("{sid}: {e}")),
-                }
-            }
-
-            // Include stored RSS/feed candidates matching this TMDB ID (never skipped even if live search hit)
-            if media.tmdb_id > 0
-                && let Ok(stored) = state
-                    .store
-                    .list_resource_candidates(None, None, Some(media.tmdb_id), 50)
-                    .await
-            {
-                for row in stored {
-                    if !allowed_sources.is_empty()
-                        && !allowed_sources
-                            .contains(&row.source_instance_id.trim().to_ascii_lowercase())
-                    {
-                        continue;
-                    }
-                    let cand = CandidateInput::from(&row);
-                    let fp = cand.fingerprint.trim().to_ascii_lowercase();
-                    if fp.is_empty() || seen_fps.insert(fp) {
-                        candidates.push(cand);
-                    }
-                }
-            }
-
-            // Include online HexPool P2P candidates when HexPool is enabled & connected
-            let hp_cfg = state.config.read().hexpool.clone();
-            let allow_hexpool =
-                allowed_sources.is_empty() || allowed_sources.contains("hexpool");
-            if allow_hexpool
-                && hp_cfg.enabled
-                && !hp_cfg.pool_url.trim().is_empty()
-                && !hp_cfg.node_token.trim().is_empty()
-                && media.tmdb_id > 0
-            {
-                let gw = HexPoolGatewayClient::from_config(&hp_cfg);
-                let hp_q = HpBrowseQuery {
-                    q: String::new(),
-                    tmdb_id: media.tmdb_id,
-                    media_type: media.kind.clone(),
-                    online_only: true,
-                    page: 1,
-                    page_size: 50,
-                };
-                if let Ok(Ok(resp)) =
-                    tokio::time::timeout(Duration::from_secs(8), gw.browse_remote(&hp_q)).await
-                {
-                    for item in resp.items {
-                        let sha_upper = item.sha1.trim().to_ascii_uppercase();
-                        if sha_upper.is_empty() {
-                            continue;
-                        }
-                        let fp = format!("hexpool:{sha_upper}");
-                        if seen_fps.insert(fp.to_ascii_lowercase()) {
-                            candidates.push(CandidateInput {
-                                fingerprint: fp,
-                                source_instance_id: "hexpool".into(),
-                                source_kind: "hexpool".into(),
-                                external_id: sha_upper.clone(),
-                                title: item.file_name,
-                                download_url: format!("hexpool://{}/{}", sha_upper, item.file_size),
-                                receive_code: String::new(),
-                                size_bytes: item.file_size,
-                                seeders: Some(item.online_holders_count.max(1) as i32),
-                                hit_and_run: Some(false),
-                                download_factor: Some(0.0),
-                                ..Default::default()
-                            });
-                        }
-                    }
-                }
-            }
-
-            let fetched_items = candidates.len();
-            let pref = QualityPreference::default();
-            let outcome = crate::routes::organizer_sub::execute_subscription_dispatch(
+            let mut val = crate::routes::organizer_sub::run_targeted_subscription_grab(
                 state,
                 id,
-                media.tmdb_id,
-                &candidates,
-                &pref,
+                None,
+                None,
+                None,
+                &[],
             )
             .await
-            .map_err(|e| McpToolDispatchError::Execution(e.to_string()))?;
+            .map_err(|(_, msg)| McpToolDispatchError::Execution(msg))?;
 
-            Ok(json!({
-                "ok": true,
-                "subscription_id": id,
-                "title": media.title,
-                "keyword": media.title,
-                "searched_sources": queried_sources,
-                "queried_sources": queried_sources,
-                "candidates_found": fetched_items,
-                "fetched_items": fetched_items,
-                "matched_items": outcome.best_candidates.len(),
-                "dispatched_units": outcome.delivered_count,
-                "delivered_count": outcome.delivered_count,
-                "failed_count": outcome.failed_count,
-                "warnings": warnings,
-                "outcome": outcome,
-            }))
+            if let Some(obj) = val.as_object_mut() {
+                if !obj.contains_key("searched_sources")
+                    && let Some(v) = obj.get("queried_sources").cloned()
+                {
+                    obj.insert("searched_sources".into(), v);
+                }
+                if !obj.contains_key("candidates_found")
+                    && let Some(v) = obj.get("fetched_items").cloned()
+                {
+                    obj.insert("candidates_found".into(), v);
+                }
+                if !obj.contains_key("delivered_count")
+                    && let Some(v) = obj.get("dispatched_units").cloned()
+                {
+                    obj.insert("delivered_count".into(), v);
+                }
+            }
+            Ok(val)
         }
 
         // 16. downloaders_landing_health
@@ -14629,6 +14611,7 @@ mod tests {
     use hexgate_db::{Database, PendingDeletionRow};
     use hexgate_p115::ApiEndpoints;
     use hexgate_sources::downloaders::{DownloaderStatus, DownloaderTask};
+    use hexgate_subscription::CandidateInput;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
     use tokio::net::TcpListener;

@@ -377,10 +377,24 @@ fn parse_cursor(raw: &str) -> CursorKind {
     {
         return CursorKind::EventId(id);
     }
-    if let Ok(ts) = trimmed.parse::<i64>()
+    if let Some(rest) = trimmed.strip_prefix("ts:")
+        && let Ok(ts) = rest.parse::<i64>()
         && ts > 0
     {
         return CursorKind::LegacyTimestamp(ts);
+    }
+    if let Ok(num) = trimmed.parse::<i64>()
+        && num > 0
+    {
+        // Legacy Rust timestamp cursors are 10-digit Unix epoch seconds (2017..2100).
+        // Go-written 115 life-event cursors are bare event IDs (either large 11..19-digit IDs
+        // or small sequential IDs in tests) and must parse as EventId.
+        const MIN_UNIX_TS: i64 = 1_500_000_000;
+        const MAX_UNIX_TS: i64 = 4_102_444_800;
+        if (MIN_UNIX_TS..=MAX_UNIX_TS).contains(&num) {
+            return CursorKind::LegacyTimestamp(num);
+        }
+        return CursorKind::EventId(num);
     }
     CursorKind::Empty
 }
@@ -788,6 +802,7 @@ struct TaskApplyOutcome {
     snap_dirty: bool,
     matched_event_ids: Vec<String>,
     claimed_event_ids: Vec<String>,
+    failed_event_ids: Vec<String>,
 }
 
 fn task_identity_tuple(
@@ -830,6 +845,7 @@ impl IncrementalSyncer {
 
     /// Poll and incrementally synchronize all configured accounts independently, tracking each
     /// account's life-event cursor and baseline under its own `account_key`.
+    /// Per-account failures are isolated so a failing account never starves healthy accounts.
     pub async fn poll_and_sync_multi_accounts(
         &self,
         accounts: &[AccountSyncTarget],
@@ -837,6 +853,7 @@ impl IncrementalSyncer {
         tasks: &[StrmTaskConfig],
     ) -> Result<Vec<IncrementalReport>> {
         let mut reports = Vec::with_capacity(accounts.len());
+        let mut first_err: Option<hexgate_core::HexError> = None;
         for acct in accounts {
             let scoped_tasks: Vec<StrmTaskConfig> = tasks
                 .iter()
@@ -846,9 +863,10 @@ impl IncrementalSyncer {
             if scoped_tasks.is_empty() {
                 continue;
             }
-            let rep = self
+            let acct_key = resolve_account_key(&acct.account_key, acct.driver.as_ref());
+            match self
                 .poll_and_sync_inner(
-                    &resolve_account_key(&acct.account_key, acct.driver.as_ref()),
+                    &acct_key,
                     acct.binding_generation,
                     acct.driver.clone(),
                     global_cfg,
@@ -856,8 +874,25 @@ impl IncrementalSyncer {
                     true,
                     Some(acct),
                 )
-                .await?;
-            reports.push(rep);
+                .await
+            {
+                Ok(rep) => reports.push(rep),
+                Err(e) => {
+                    warn!(
+                        account = %acct_key,
+                        error = %e,
+                        "incremental STRM sync failed for account; continuing remaining accounts"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if reports.is_empty()
+            && let Some(err) = first_err
+        {
+            return Err(err);
         }
         Ok(reports)
     }
@@ -1148,14 +1183,27 @@ impl IncrementalSyncer {
                 )
                 .await?;
             needs_full_rescan = outcome.needs_full_rescan;
-            report.new_events = outcome.claimed_event_ids.len();
-            claimed_for_rollback = outcome.claimed_event_ids;
+            let failed_set: HashSet<String> = outcome.failed_event_ids.iter().cloned().collect();
+            if !outcome.failed_event_ids.is_empty() {
+                let _ = self
+                    .store
+                    .unmark_life_events_processed(&dedup_scope, &outcome.failed_event_ids)
+                    .await;
+            }
+            claimed_for_rollback = outcome
+                .claimed_event_ids
+                .into_iter()
+                .filter(|id| !failed_set.contains(id))
+                .collect();
+            report.new_events = claimed_for_rollback.len();
 
             if !needs_full_rescan {
-                if outcome.snap_dirty || (!newest_cursor.is_empty() && snap.cursor != newest_cursor)
+                let can_advance_cursor = failed_set.is_empty();
+                if outcome.snap_dirty
+                    || (can_advance_cursor && !newest_cursor.is_empty() && snap.cursor != newest_cursor)
                 {
                     snap.task_key = baseline_key.clone();
-                    if !newest_cursor.is_empty() {
+                    if can_advance_cursor && !newest_cursor.is_empty() {
                         snap.cursor = newest_cursor.clone();
                     }
                     if let Err(e) = save_baseline_snapshot(
@@ -1390,6 +1438,7 @@ impl IncrementalSyncer {
         let mut needs_full_rescan = false;
         let mut matched_event_ids: Vec<String> = Vec::new();
         let mut claimed_event_ids: Vec<String> = Vec::new();
+        let mut failed_event_ids: Vec<String> = Vec::new();
         let cache_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
         let task_snap_cursor = parse_cursor(&snap.cursor);
 
@@ -1547,6 +1596,8 @@ impl IncrementalSyncer {
                                             task_report
                                                 .errors
                                                 .push(format!("apply {full_path}: {e}"));
+                                            failed_event_ids.push(ev_id.clone());
+                                            continue;
                                         }
                                     }
                                     if !pick_code.is_empty() {
@@ -1578,6 +1629,8 @@ impl IncrementalSyncer {
                                             task_report
                                                 .errors
                                                 .push(format!("sidecar {full_path}: {e}"));
+                                            failed_event_ids.push(ev_id.clone());
+                                            continue;
                                         }
                                     }
                                 }
@@ -1611,6 +1664,7 @@ impl IncrementalSyncer {
                                     .store
                                     .delete_remote_file_by_path(&cache_driver_name, &old.path)
                                     .await;
+                                let _ = self.store.delete_path_pickcode_by_path(&old.path).await;
                                 if old.is_media {
                                     if let Ok(Some(removed_path)) = self
                                         .generator
@@ -1640,20 +1694,33 @@ impl IncrementalSyncer {
                                         ev.file_name.clone()
                                     };
                                     let full_path = join_cloud_path(&parent_path, &file_name);
-                                    let pick_code = if ev.pick_code.is_empty() {
+                                    let is_media = matches_ext_set(&file_name, strm_exts);
+                                    let is_meta =
+                                        !is_media && matches_ext_set(&file_name, meta_exts);
+                                    let mut pick_code = if ev.pick_code.is_empty() {
                                         old.pick_code.clone()
                                     } else {
                                         ev.pick_code.clone()
                                     };
-                                    let is_media = matches_ext_set(&file_name, strm_exts);
-                                    let is_meta =
-                                        !is_media && matches_ext_set(&file_name, meta_exts);
+                                    let mut size = old.size;
+                                    if (is_media || (task.download_metadata && is_meta))
+                                        && pick_code.is_empty()
+                                        && (task.effective_strm_format() == "pickcode" || is_meta)
+                                        && let Ok(Some(found)) = driver
+                                            .search_file_in_dir(&ev.parent_id, &file_name)
+                                            .await
+                                    {
+                                        pick_code = found.pick_code;
+                                        if size == 0 {
+                                            size = found.size;
+                                        }
+                                    }
                                     let vf = VfsFile {
                                         id: ev.file_id.clone(),
                                         parent_id: ev.parent_id.clone(),
                                         name: file_name.clone(),
                                         path: full_path.clone(),
-                                        size: old.size,
+                                        size,
                                         sha1: old.sha1.clone(),
                                         pick_code: pick_code.clone(),
                                         is_dir: false,
@@ -1667,7 +1734,7 @@ impl IncrementalSyncer {
                                     }
                                     if is_media {
                                         let sys_host = self.generator.system_host();
-                                        if let Ok(Some(out_path)) = self
+                                        match self
                                             .generator
                                             .apply_single_file_with_path(
                                                 global_cfg,
@@ -1679,23 +1746,33 @@ impl IncrementalSyncer {
                                             )
                                             .await
                                         {
-                                            task_report.strm_written += 1;
-                                            report.incremental_applied += 1;
-                                            record_incremental_added_entry(
-                                                task_report,
-                                                build_generated_entry(
-                                                    out_path.to_string_lossy().into_owned(),
-                                                    &vf,
-                                                    &cache_driver_name,
-                                                    task,
-                                                ),
-                                            );
+                                            Ok(Some(out_path)) => {
+                                                task_report.strm_written += 1;
+                                                report.incremental_applied += 1;
+                                                record_incremental_added_entry(
+                                                    task_report,
+                                                    build_generated_entry(
+                                                        out_path.to_string_lossy().into_owned(),
+                                                        &vf,
+                                                        &cache_driver_name,
+                                                        task,
+                                                    ),
+                                                );
+                                            }
+                                            Ok(None) => task_report.strm_unchanged += 1,
+                                            Err(e) => {
+                                                task_report
+                                                    .errors
+                                                    .push(format!("apply {full_path}: {e}"));
+                                                failed_event_ids.push(ev_id.clone());
+                                                continue;
+                                            }
                                         }
                                         let obs = ObservedFile {
                                             file_id: ev.file_id.clone(),
                                             path: full_path.clone(),
                                             name: file_name.clone(),
-                                            size: old.size,
+                                            size,
                                             sha1: old.sha1.clone(),
                                             pick_code: pick_code.clone(),
                                         };
@@ -1716,6 +1793,8 @@ impl IncrementalSyncer {
                                                 task_report
                                                     .errors
                                                     .push(format!("sidecar {full_path}: {e}"));
+                                                failed_event_ids.push(ev_id.clone());
+                                                continue;
                                             }
                                         }
                                     }
@@ -1725,7 +1804,7 @@ impl IncrementalSyncer {
                                             path: full_path,
                                             pick_code,
                                             name: file_name,
-                                            size: old.size,
+                                            size,
                                             sha1: old.sha1,
                                             is_media,
                                         },
@@ -1778,7 +1857,7 @@ impl IncrementalSyncer {
                                 }
                                 if is_media {
                                     let sys_host = self.generator.system_host();
-                                    if let Ok(Some(out_path)) = self
+                                    match self
                                         .generator
                                         .apply_single_file_with_path(
                                             global_cfg,
@@ -1790,17 +1869,27 @@ impl IncrementalSyncer {
                                         )
                                         .await
                                     {
-                                        task_report.strm_written += 1;
-                                        report.incremental_applied += 1;
-                                        record_incremental_added_entry(
-                                            task_report,
-                                            build_generated_entry(
-                                                out_path.to_string_lossy().into_owned(),
-                                                &vf,
-                                                &cache_driver_name,
-                                                task,
-                                            ),
-                                        );
+                                        Ok(Some(out_path)) => {
+                                            task_report.strm_written += 1;
+                                            report.incremental_applied += 1;
+                                            record_incremental_added_entry(
+                                                task_report,
+                                                build_generated_entry(
+                                                    out_path.to_string_lossy().into_owned(),
+                                                    &vf,
+                                                    &cache_driver_name,
+                                                    task,
+                                                ),
+                                            );
+                                        }
+                                        Ok(None) => task_report.strm_unchanged += 1,
+                                        Err(e) => {
+                                            task_report
+                                                .errors
+                                                .push(format!("apply {full_path}: {e}"));
+                                            failed_event_ids.push(ev_id.clone());
+                                            continue;
+                                        }
                                     }
                                     let obs = ObservedFile {
                                         file_id: ev.file_id.clone(),
@@ -1828,6 +1917,8 @@ impl IncrementalSyncer {
                                             task_report
                                                 .errors
                                                 .push(format!("sidecar {full_path}: {e}"));
+                                            failed_event_ids.push(ev_id.clone());
+                                            continue;
                                         }
                                     }
                                 }
@@ -1859,6 +1950,7 @@ impl IncrementalSyncer {
                                     .store
                                     .delete_remote_file_by_path(&cache_driver_name, &old.path)
                                     .await;
+                                let _ = self.store.delete_path_pickcode_by_path(&old.path).await;
                                 if old.is_media {
                                     if let Ok(Some(removed_path)) = self
                                         .generator
@@ -1890,20 +1982,33 @@ impl IncrementalSyncer {
                                     && !ev.file_name.is_empty()
                                 {
                                     let full_path = join_cloud_path(&parent_path, &ev.file_name);
-                                    let pick_code = if ev.pick_code.is_empty() {
+                                    let is_media = matches_ext_set(&ev.file_name, strm_exts);
+                                    let is_meta =
+                                        !is_media && matches_ext_set(&ev.file_name, meta_exts);
+                                    let mut pick_code = if ev.pick_code.is_empty() {
                                         old.pick_code.clone()
                                     } else {
                                         ev.pick_code.clone()
                                     };
-                                    let is_media = matches_ext_set(&ev.file_name, strm_exts);
-                                    let is_meta =
-                                        !is_media && matches_ext_set(&ev.file_name, meta_exts);
+                                    let mut size = old.size;
+                                    if (is_media || (task.download_metadata && is_meta))
+                                        && pick_code.is_empty()
+                                        && (task.effective_strm_format() == "pickcode" || is_meta)
+                                        && let Ok(Some(found)) = driver
+                                            .search_file_in_dir(&ev.parent_id, &ev.file_name)
+                                            .await
+                                    {
+                                        pick_code = found.pick_code;
+                                        if size == 0 {
+                                            size = found.size;
+                                        }
+                                    }
                                     let vf = VfsFile {
                                         id: ev.file_id.clone(),
                                         parent_id: ev.parent_id.clone(),
                                         name: ev.file_name.clone(),
                                         path: full_path.clone(),
-                                        size: old.size,
+                                        size,
                                         sha1: old.sha1.clone(),
                                         pick_code: pick_code.clone(),
                                         is_dir: false,
@@ -1917,7 +2022,7 @@ impl IncrementalSyncer {
                                     }
                                     if is_media {
                                         let sys_host = self.generator.system_host();
-                                        if let Ok(Some(out_path)) = self
+                                        match self
                                             .generator
                                             .apply_single_file_with_path(
                                                 global_cfg,
@@ -1929,23 +2034,33 @@ impl IncrementalSyncer {
                                             )
                                             .await
                                         {
-                                            task_report.strm_written += 1;
-                                            report.incremental_applied += 1;
-                                            record_incremental_added_entry(
-                                                task_report,
-                                                build_generated_entry(
-                                                    out_path.to_string_lossy().into_owned(),
-                                                    &vf,
-                                                    &cache_driver_name,
-                                                    task,
-                                                ),
-                                            );
+                                            Ok(Some(out_path)) => {
+                                                task_report.strm_written += 1;
+                                                report.incremental_applied += 1;
+                                                record_incremental_added_entry(
+                                                    task_report,
+                                                    build_generated_entry(
+                                                        out_path.to_string_lossy().into_owned(),
+                                                        &vf,
+                                                        &cache_driver_name,
+                                                        task,
+                                                    ),
+                                                );
+                                            }
+                                            Ok(None) => task_report.strm_unchanged += 1,
+                                            Err(e) => {
+                                                task_report
+                                                    .errors
+                                                    .push(format!("apply {full_path}: {e}"));
+                                                failed_event_ids.push(ev_id.clone());
+                                                continue;
+                                            }
                                         }
                                         let obs = ObservedFile {
                                             file_id: ev.file_id.clone(),
                                             path: full_path.clone(),
                                             name: ev.file_name.clone(),
-                                            size: old.size,
+                                            size,
                                             sha1: old.sha1.clone(),
                                             pick_code: pick_code.clone(),
                                         };
@@ -1966,6 +2081,8 @@ impl IncrementalSyncer {
                                                 task_report
                                                     .errors
                                                     .push(format!("sidecar {full_path}: {e}"));
+                                                failed_event_ids.push(ev_id.clone());
+                                                continue;
                                             }
                                         }
                                     }
@@ -1975,7 +2092,7 @@ impl IncrementalSyncer {
                                             path: full_path,
                                             pick_code,
                                             name: ev.file_name.clone(),
-                                            size: old.size,
+                                            size,
                                             sha1: old.sha1,
                                             is_media,
                                         },
@@ -1995,6 +2112,7 @@ impl IncrementalSyncer {
                                     .store
                                     .delete_remote_file_by_path(&cache_driver_name, &old.path)
                                     .await;
+                                let _ = self.store.delete_path_pickcode_by_path(&old.path).await;
                                 if old.is_media {
                                     if let Ok(Some(removed_path)) = self
                                         .generator
@@ -2024,6 +2142,10 @@ impl IncrementalSyncer {
                                 let _ = self
                                     .store
                                     .delete_remote_file_by_path(&cache_driver_name, &full_path)
+                                    .await;
+                                let _ = self
+                                    .store
+                                    .delete_path_pickcode_by_path(&full_path)
                                     .await;
                                 if matches_ext_set(&ev.file_name, strm_exts) {
                                     if let Ok(Some(removed_path)) = self
@@ -2074,6 +2196,7 @@ impl IncrementalSyncer {
             snap_dirty,
             matched_event_ids,
             claimed_event_ids,
+            failed_event_ids,
         })
     }
 
@@ -2230,6 +2353,13 @@ impl IncrementalSyncer {
             } else {
                 format!("{}:{}:{}", ev.update_time, ev.event_type, ev.file_id)
             };
+            if self
+                .store
+                .is_life_event_processed(account_key, &ev_id)
+                .await?
+            {
+                continue;
+            }
             if is_strm_relevant_event_type(ev.event_type) {
                 pending_relevant.push((ev_id, ev));
             } else {
@@ -2240,7 +2370,7 @@ impl IncrementalSyncer {
         let newest_cursor = if newest_id > 0 {
             format!("id:{newest_id}")
         } else if newest_ts > 0 {
-            newest_ts.to_string()
+            format!("ts:{newest_ts}")
         } else {
             prev_cursor_raw.clone()
         };
@@ -2311,6 +2441,7 @@ impl IncrementalSyncer {
         }
 
         let mut matched_event_ids: HashSet<String> = HashSet::new();
+        let mut failed_event_ids: HashSet<String> = HashSet::new();
 
         for task in enabled_tasks {
             let effective_task = resolve_effective_task_for_driver(task, driver.as_ref());
@@ -2390,13 +2521,17 @@ impl IncrementalSyncer {
                     .await?;
                 needs_full_rescan = outcome.needs_full_rescan;
                 matched_event_ids.extend(outcome.matched_event_ids);
+                let task_had_error = !outcome.failed_event_ids.is_empty();
+                failed_event_ids.extend(outcome.failed_event_ids);
 
                 if !needs_full_rescan {
                     if outcome.snap_dirty
-                        || (!newest_cursor.is_empty() && snap.cursor != newest_cursor)
+                        || (!task_had_error
+                            && !newest_cursor.is_empty()
+                            && snap.cursor != newest_cursor)
                     {
                         snap.task_key = baseline_key.clone();
-                        if !newest_cursor.is_empty() {
+                        if !task_had_error && !newest_cursor.is_empty() {
                             snap.cursor = newest_cursor.clone();
                         }
                         if let Err(e) = save_baseline_snapshot(
@@ -2506,7 +2641,8 @@ impl IncrementalSyncer {
 
         let mut committed_relevant = 0_usize;
         for (ev_id, ev) in &pending_relevant {
-            if (matched_event_ids.contains(ev_id) || covers_all_account_tasks)
+            if !failed_event_ids.contains(ev_id)
+                && (matched_event_ids.contains(ev_id) || covers_all_account_tasks)
                 && self
                     .store
                     .mark_life_event_processed(
@@ -2524,13 +2660,26 @@ impl IncrementalSyncer {
         report.new_events = committed_relevant;
 
         if covers_all_account_tasks {
+            let cursor_to_persist = if failed_event_ids.is_empty() {
+                &newest_cursor
+            } else {
+                &prev_cursor_raw
+            };
+            let err_note = if failed_event_ids.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{} incremental event(s) failed to apply; holding cursor for retry",
+                    failed_event_ids.len()
+                )
+            };
             self.store
                 .upsert_life_event_state(
                     account_key,
                     effective_gen,
-                    &newest_cursor,
+                    cursor_to_persist,
                     report.new_events as i64,
-                    "",
+                    &err_note,
                 )
                 .await?;
         }

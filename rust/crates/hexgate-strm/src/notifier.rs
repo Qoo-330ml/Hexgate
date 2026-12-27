@@ -892,11 +892,42 @@ impl EmbyStrmWatcher {
         };
         let max_batch = config.max_batch.max(1);
         let callback = Arc::new(on_batch);
+        let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<EmbyStrmChangeBatch>(32);
+        let dispatcher_cb = callback.clone();
+        let dispatcher_handle = tokio::spawn(async move {
+            while let Some(batch) = dispatch_rx.recv().await {
+                (dispatcher_cb)(batch).await;
+            }
+        });
 
         let handle = tokio::spawn(async move {
             let mut pending_created: BTreeSet<String> = BTreeSet::new();
             let mut pending_deleted: BTreeSet<String> = BTreeSet::new();
             let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+            let try_enqueue = |pending_created: &mut BTreeSet<String>,
+                               pending_deleted: &mut BTreeSet<String>,
+                               flush_deadline: &mut Option<tokio::time::Instant>| {
+                let batch = drain_batch(pending_created, pending_deleted);
+                if batch.is_empty() {
+                    return;
+                }
+                match dispatch_tx.try_send(batch) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(returned)) => {
+                        for p in returned.created {
+                            pending_deleted.remove(&p);
+                            pending_created.insert(p);
+                        }
+                        for p in returned.deleted {
+                            pending_created.remove(&p);
+                            pending_deleted.insert(p);
+                        }
+                        *flush_deadline = Some(tokio::time::Instant::now() + debounce);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
+            };
 
             loop {
                 let current_deadline = flush_deadline;
@@ -914,23 +945,24 @@ impl EmbyStrmWatcher {
                         if changed.is_err() || *stop_rx.borrow() {
                             let batch = drain_batch(&mut pending_created, &mut pending_deleted);
                             if !batch.is_empty() {
-                                (callback)(batch).await;
+                                let _ = dispatch_tx.send(batch).await;
                             }
                             break;
                         }
                     }
                     _ = &mut sleep_fut => {
                         flush_deadline = None;
-                        let batch = drain_batch(&mut pending_created, &mut pending_deleted);
-                        if !batch.is_empty() {
-                            (callback)(batch).await;
-                        }
+                        try_enqueue(
+                            &mut pending_created,
+                            &mut pending_deleted,
+                            &mut flush_deadline,
+                        );
                     }
                     maybe_ev = raw_rx.recv() => {
                         let Some(ev) = maybe_ev else {
                             let batch = drain_batch(&mut pending_created, &mut pending_deleted);
                             if !batch.is_empty() {
-                                (callback)(batch).await;
+                                let _ = dispatch_tx.send(batch).await;
                             }
                             break;
                         };
@@ -948,16 +980,19 @@ impl EmbyStrmWatcher {
                         }
                         if pending_created.len() + pending_deleted.len() >= max_batch {
                             flush_deadline = None;
-                            let batch = drain_batch(&mut pending_created, &mut pending_deleted);
-                            if !batch.is_empty() {
-                                (callback)(batch).await;
-                            }
+                            try_enqueue(
+                                &mut pending_created,
+                                &mut pending_deleted,
+                                &mut flush_deadline,
+                            );
                         } else {
                             flush_deadline = Some(tokio::time::Instant::now() + debounce);
                         }
                     }
                 }
             }
+            drop(dispatch_tx);
+            let _ = dispatcher_handle.await;
             debug!("EmbyStrmWatcher event loop exited cleanly");
         });
 

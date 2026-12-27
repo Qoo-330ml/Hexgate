@@ -469,17 +469,16 @@ impl StrmGenerator {
         check_strm_task_inner(driver, global_cfg, task, Some(&self.store)).await
     }
 
-    /// Resolve an effective non-zero binding generation by querying SQLite's global high-water
-    /// mark whenever `requested <= 0`.
+    /// Resolve an effective non-zero binding generation by computing `max(requested, high_water, 1)`
+    /// (matching Go `currentBindingGenerationForTask`), so untouched tasks stay aligned with global
+    /// generation fences instead of tripping orphan guards or cache-missing on 302 playback.
     pub async fn resolve_binding_generation(&self, requested: i64) -> i64 {
-        if requested > 0 {
-            return requested;
-        }
-        self.store
+        let high_water = self
+            .store
             .get_binding_generation_high_water()
             .await
-            .unwrap_or(1)
-            .max(1)
+            .unwrap_or(1);
+        requested.max(high_water).max(1)
     }
 
     fn effective_skip_existing(&self, task: &StrmTaskConfig) -> bool {
@@ -547,6 +546,21 @@ impl StrmGenerator {
                     .await;
                 return Err(e);
             }
+        };
+
+        // Capture life-event cursor BEFORE scanning the cloud tree (and before 1-QPS sidecar
+        // downloads) so any mutation occurring during a long full scan is never missed by
+        // subsequent incremental sync cycles.
+        let pre_scan_cursor = if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+            match driver.list_changes(0, 1).await {
+                Ok(ev) if !ev.is_empty() && ev[0].id > 0 => format!("id:{}", ev[0].id),
+                Ok(ev) if !ev.is_empty() && ev[0].update_time > 0 => {
+                    format!("ts:{}", ev[0].update_time)
+                }
+                _ => format!("ts:{}", chrono::Utc::now().timestamp()),
+            }
+        } else {
+            format!("ts:{}", chrono::Utc::now().timestamp())
         };
 
         let strm_exts = build_ext_set(&global_cfg.strm_exts);
@@ -890,7 +904,7 @@ impl StrmGenerator {
                 task_key: baseline_key,
                 root_path: root_path.clone(),
                 root_dir_id: root_dir.id.clone(),
-                cursor: now_ts.to_string(),
+                cursor: pre_scan_cursor.clone(),
                 captured_at: now_ts,
                 files: report.observed_files.clone(),
                 dir_map,
@@ -907,6 +921,27 @@ impl StrmGenerator {
             .await
             {
                 warn!(task = %task.name, error = %e, "failed to persist STRM baseline snapshot");
+            }
+            if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+                let has_cursor = self
+                    .store
+                    .get_life_event_state(account_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| !s.cursor.trim().is_empty());
+                if !has_cursor {
+                    let _ = self
+                        .store
+                        .upsert_life_event_state(
+                            account_key,
+                            effective_gen,
+                            &pre_scan_cursor,
+                            0,
+                            "",
+                        )
+                        .await;
+                }
             }
         }
         let err_summary = if report.errors.is_empty() {
@@ -1691,6 +1726,9 @@ impl StrmGenerator {
         if !is_115 && meta_jobs.len() > 1 {
             let mut pending_meta = Vec::new();
             for (file, out_path) in meta_jobs {
+                if is_cancelled() {
+                    return;
+                }
                 if let Ok(meta) = fs::metadata(&out_path).await
                     && meta.is_file()
                     && meta.len() > 0
@@ -1700,23 +1738,32 @@ impl StrmGenerator {
                 }
                 pending_meta.push((file, out_path));
             }
-            let dl_results: Vec<std::result::Result<(), String>> = stream::iter(pending_meta)
-                .map(|(file, out_path)| {
-                    let this = self.clone();
-                    let drv = driver.clone();
-                    async move {
-                        this.download_sidecar(&drv, &file, &out_path)
-                            .await
-                            .map_err(|e| format!("sidecar {}: {e}", file.path))
-                    }
-                })
-                .buffer_unordered(NON_115_SIDECAR_CONCURRENCY)
-                .collect()
-                .await;
+            let cancel_rx = cancel.cloned();
+            let dl_results: Vec<Option<std::result::Result<(), String>>> =
+                stream::iter(pending_meta)
+                    .map(|(file, out_path)| {
+                        let this = self.clone();
+                        let drv = driver.clone();
+                        let cancel_rx = cancel_rx.clone();
+                        async move {
+                            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                                return None;
+                            }
+                            Some(
+                                this.download_sidecar(&drv, &file, &out_path)
+                                    .await
+                                    .map_err(|e| format!("sidecar {}: {e}", file.path)),
+                            )
+                        }
+                    })
+                    .buffer_unordered(NON_115_SIDECAR_CONCURRENCY)
+                    .collect()
+                    .await;
             for res in dl_results {
                 match res {
-                    Ok(()) => report.metadata_downloaded += 1,
-                    Err(e) => report.errors.push(e),
+                    None => {}
+                    Some(Ok(())) => report.metadata_downloaded += 1,
+                    Some(Err(e)) => report.errors.push(e),
                 }
             }
         } else {
@@ -1847,6 +1894,19 @@ async fn resolve_sidecar_download_key(
     }
 }
 
+fn strip_storage_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in ["storage:", "plugin:"] {
+        if trimmed.len() >= prefix.len()
+            && trimmed.is_char_boundary(prefix.len())
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return trimmed[prefix.len()..].trim();
+        }
+    }
+    trimmed
+}
+
 /// Resolve a runtime [`StrmTaskConfig`] against the actual [`StorageDriver`] kind so non-115
 /// storage tasks (WebDAV, OpenList, AliPan, 123Pan, Cloud189, Guangya, Local) never get
 /// misclassified as 115 even when `task.storage_type` carries the default `"115"` value.
@@ -1858,13 +1918,16 @@ pub fn resolve_effective_task_for_driver(
     if !matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
         let kind_str = driver.kind().as_str();
         effective.storage_type = kind_str.to_owned();
-        if effective.storage_name.trim().is_empty() {
-            let acct = driver.account_name().trim();
+        let cleaned = strip_storage_prefix(&effective.storage_name);
+        if cleaned.is_empty() {
+            let acct = strip_storage_prefix(driver.account_name());
             effective.storage_name = if !acct.is_empty() {
                 acct.to_owned()
             } else {
                 kind_str.to_owned()
             };
+        } else {
+            effective.storage_name = cleaned.to_owned();
         }
     }
     effective

@@ -701,6 +701,81 @@ impl Store {
             .map_err(db_err)
     }
 
+    pub async fn get_resource_candidate_by_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<ResourceCandidateRow>> {
+        let fp = fingerprint.trim();
+        if fp.is_empty() {
+            return Ok(None);
+        }
+        sqlx::query_as("SELECT * FROM resource_candidates WHERE fingerprint = ? LIMIT 1")
+            .bind(fp)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
+    }
+
+    /// Persist a newly unlocked share/ed2k/magnet payload back onto `resource_candidates`
+    /// so subsequent retries or season-pack episode dispatches reuse it without re-unlocking.
+    pub async fn update_resource_candidate_unlocked_payload(
+        &self,
+        fingerprint: &str,
+        download_url: &str,
+        receive_code: &str,
+        ed2k: &str,
+        info_hash: &str,
+    ) -> Result<u64> {
+        let fp = fingerprint.trim();
+        if fp.is_empty() {
+            return Ok(0);
+        }
+        let now = now_iso();
+        let res = sqlx::query(
+            r#"UPDATE resource_candidates
+               SET download_url = CASE WHEN ? <> '' THEN ? ELSE download_url END,
+                   receive_code = CASE WHEN ? <> '' THEN ? ELSE receive_code END,
+                   ed2k = CASE WHEN ? <> '' THEN ? ELSE ed2k END,
+                   info_hash = CASE WHEN ? <> '' THEN ? ELSE info_hash END,
+                   requires_unlock = 0,
+                   unlock_cost = 0,
+                   updated_at = ?
+               WHERE fingerprint = ?"#,
+        )
+        .bind(download_url.trim())
+        .bind(download_url.trim())
+        .bind(receive_code.trim())
+        .bind(receive_code.trim())
+        .bind(ed2k.trim())
+        .bind(ed2k.trim())
+        .bind(info_hash.trim())
+        .bind(info_hash.trim())
+        .bind(&now)
+        .bind(fp)
+        .execute(self.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
+    /// Reset any PT upload attempts interrupted in `status = 'uploading'` across a server restart
+    /// back to `'active'` so `poll_pt_attempts` resumes staging/uploading cleanly.
+    pub async fn reset_interrupted_uploading_attempts(&self) -> Result<u64> {
+        let now = now_iso();
+        let res = sqlx::query(
+            r#"UPDATE subscription_attempts
+               SET status = 'active',
+                   next_upload_retry = NULL,
+                   updated_at = ?
+               WHERE delivery_method = 'pt_upload' AND status = 'uploading'"#,
+        )
+        .bind(&now)
+        .execute(self.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn list_resource_candidates(
         &self,
         query: Option<&str>,
@@ -778,9 +853,9 @@ impl Store {
                 QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE tmdb_id = ");
             qb.push_bind(filter.tmdb_id);
             if let Some(ref now) = now_str {
-                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
+                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
                 qb.push_bind(now.as_str());
-                qb.push(")");
+                qb.push("))");
             }
             qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
             qb.push_bind(limit);
@@ -803,9 +878,9 @@ impl Store {
             qb.push_bind(imdb_upper);
             qb.push(")");
             if let Some(ref now) = now_str {
-                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
+                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
                 qb.push_bind(now.as_str());
-                qb.push(")");
+                qb.push("))");
             }
             qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
             qb.push_bind(limit);
@@ -824,9 +899,9 @@ impl Store {
                 QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE douban_id = ");
             qb.push_bind(douban);
             if let Some(ref now) = now_str {
-                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
+                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
                 qb.push_bind(now.as_str());
-                qb.push(")");
+                qb.push("))");
             }
             qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
             qb.push_bind(limit);
@@ -872,9 +947,9 @@ impl Store {
             }
             qb.push(")");
             if let Some(ref now) = now_str {
-                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
+                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
                 qb.push_bind(now.as_str());
-                qb.push(")");
+                qb.push("))");
             }
             qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
             qb.push_bind(limit);
@@ -891,9 +966,9 @@ impl Store {
         let mut qb_recent =
             QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE 1 = 1");
         if let Some(ref now) = now_str {
-            qb_recent.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
+            qb_recent.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
             qb_recent.push_bind(now.as_str());
-            qb_recent.push(")");
+            qb_recent.push("))");
         }
         qb_recent.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
         qb_recent.push_bind(recent_cap);
@@ -1064,6 +1139,74 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Returns true if another live/protected PT attempt (`id != exclude_attempt_id`) references
+    /// the same `(downloader_id, info_hash)` so deleting the torrent/files would break sibling
+    /// downloads or violate another attempt's retention.
+    pub async fn has_other_live_pt_attempt_for_hash(
+        &self,
+        downloader_id: &str,
+        info_hash: &str,
+        exclude_attempt_id: i64,
+    ) -> Result<bool> {
+        let dl = downloader_id.trim();
+        let hash = info_hash.trim();
+        if dl.is_empty() || hash.is_empty() {
+            return Ok(false);
+        }
+        let count: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(1) FROM subscription_attempts
+               WHERE id != ?
+                 AND LOWER(TRIM(delivery_method)) = 'pt_upload'
+                 AND LOWER(TRIM(downloader_id)) = LOWER(?)
+                 AND LOWER(TRIM(info_hash)) = LOWER(?)
+                 AND LOWER(TRIM(status)) IN (
+                     'submitting', 'active', 'trial', 'replacement_pending',
+                     'uploading', 'cleanup_pending', 'retained'
+                 )"#,
+        )
+        .bind(exclude_attempt_id)
+        .bind(dl)
+        .bind(hash)
+        .fetch_one(self.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(count > 0)
+    }
+
+    /// Returns true if any other subscription (`subscription_id != exclude_subscription_id`)
+    /// references the same `(downloader_id, info_hash)` in a live or retained/completed PT attempt.
+    pub async fn has_other_subscription_pt_attempt_for_hash(
+        &self,
+        downloader_id: &str,
+        info_hash: &str,
+        exclude_subscription_id: i64,
+    ) -> Result<bool> {
+        let dl = downloader_id.trim();
+        let hash = info_hash.trim();
+        if dl.is_empty() || hash.is_empty() {
+            return Ok(false);
+        }
+        let count: i64 = sqlx::query_scalar(
+            r#"SELECT COUNT(1) FROM subscription_attempts
+               WHERE subscription_id != ?
+                 AND LOWER(TRIM(delivery_method)) = 'pt_upload'
+                 AND LOWER(TRIM(downloader_id)) = LOWER(?)
+                 AND LOWER(TRIM(info_hash)) = LOWER(?)
+                 AND LOWER(TRIM(status)) IN (
+                     'submitting', 'active', 'trial', 'replacement_pending',
+                     'uploading', 'cleanup_pending', 'retained',
+                     'completed', 'succeeded', 'imported'
+                 )"#,
+        )
+        .bind(exclude_subscription_id)
+        .bind(dl)
+        .bind(hash)
+        .fetch_one(self.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(count > 0)
+    }
+
     pub async fn find_owned_pack_attempt(
         &self,
         subscription_id: i64,
@@ -1198,7 +1341,7 @@ impl Store {
                 let out = if !act.dedupe_key.trim().is_empty() {
                     let existing: Option<SubscriptionActivityRow> = sqlx::query_as(
                         r#"SELECT * FROM subscription_activities
-                           WHERE subscription_id = ? AND dedupe_key = ? AND updated_at >= ?
+                           WHERE subscription_id = ? AND dedupe_key = ? AND datetime(updated_at) >= datetime(?)
                            ORDER BY updated_at DESC LIMIT 1"#,
                     )
                     .bind(act.subscription_id)

@@ -3619,11 +3619,20 @@ impl HexgateConfig {
             if let Some(old) = old {
                 restore_secret(&mut acc.refresh_token, &old.refresh_token);
                 restore_secret(&mut acc.access_token, &old.access_token);
-                if acc.user_id.trim().is_empty() {
-                    let old_uid = old.effective_user_id();
-                    if !old_uid.is_empty() {
-                        acc.user_id = old_uid;
+                let tokens_changed = (!acc.refresh_token.trim().is_empty()
+                    && acc.refresh_token != old.refresh_token)
+                    || (!acc.access_token.trim().is_empty()
+                        && acc.access_token != old.access_token);
+                let old_uid = old.effective_user_id();
+                if tokens_changed {
+                    // Tokens were replaced: never copy stale `old.user_id` onto the new credentials;
+                    // clear it if the UI echoed back the previous UID so DualDriver115 fails closed
+                    // until UID backfill verifies the new account's real UID.
+                    if !old_uid.is_empty() && acc.user_id.trim() == old_uid {
+                        acc.user_id.clear();
                     }
+                } else if acc.user_id.trim().is_empty() && !old_uid.is_empty() {
+                    acc.user_id = old_uid;
                 }
                 restore_extra_map(&mut acc.extra, &old.extra);
                 acc.extra.remove("user_id");

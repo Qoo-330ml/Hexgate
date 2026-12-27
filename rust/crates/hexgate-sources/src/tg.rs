@@ -3546,11 +3546,11 @@ impl ResourceSource for TgChannelSource {
         }
 
         // Merge MTProto SearchGlobal results & persist into local SQLite index (bounded by deadline)
-        if let Some(gh) = global_handle {
+        if let Some(mut gh) = global_handle {
             if online_timed_out || tokio::time::Instant::now() >= online_deadline {
                 gh.abort();
             } else {
-                match tokio::time::timeout_at(online_deadline, gh).await {
+                match tokio::time::timeout_at(online_deadline, &mut gh).await {
                     Ok(Ok(Ok(hits))) if !hits.is_empty() => {
                         if let Some(ref hist) = self.history {
                             let batches: Vec<(String, String, Vec<SourceItem>)> = hits
@@ -3578,6 +3578,7 @@ impl ResourceSource for TgChannelSource {
                         warnings.push(format!("全局跨频道搜索提示: {e}"));
                     }
                     Err(_) => {
+                        gh.abort();
                         warnings.push("全局跨频道搜索超时，已跳过等待".into());
                     }
                     _ => {}

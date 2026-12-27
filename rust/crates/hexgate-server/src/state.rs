@@ -642,6 +642,7 @@ pub struct AppState {
     pub services: ServicesHub,
     pub sources: Arc<DashMap<String, Arc<dyn ResourceSource>>>,
     pub downloaders: Arc<DashMap<String, Arc<dyn DownloaderClient>>>,
+    pub(crate) downloader_fingerprints: Arc<DashMap<String, String>>,
     pub qr_sessions: Arc<DashMap<String, QRCodeSession>>,
     // Stage 3A & 4A runtime components exposed for route & scheduler waves
     pub runtime_tasks: TaskRuntimeRegistry,
@@ -667,6 +668,11 @@ pub struct AppState {
     pub pt_keepalive_lock: Arc<tokio::sync::Mutex<()>>,
     pub pt_rss_lock: Arc<tokio::sync::Mutex<()>>,
     pub pt_poll_lock: Arc<tokio::sync::Mutex<()>>,
+    pub post_delivery_lock: Arc<tokio::sync::Mutex<()>>,
+    pub sub_sweep_lock: Arc<tokio::sync::Mutex<()>>,
+    pub feed_poll_lock: Arc<tokio::sync::Mutex<()>>,
+    pub share_watch_lock: Arc<tokio::sync::Mutex<()>>,
+    pub life_events_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) pt_rss_config_cache:
         Arc<RwLock<Option<crate::routes::hexpool_pt_mcp::PtRssAutofillConfig>>>,
     pub plugin_oauth_states: Arc<DashMap<String, PluginOAuthPendingState>>,
@@ -699,6 +705,8 @@ pub struct AppState {
     debounced_events: Arc<DashMap<String, Value>>,
     qr_pan_client: Arc<RwLock<(String, Option<Pan115Client>)>>,
     open_anon_client: Arc<RwLock<(String, Open115Client)>>,
+    #[allow(clippy::type_complexity)]
+    open115_clients: Arc<DashMap<String, (String, Arc<Open115Client>)>>,
     #[allow(clippy::type_complexity)]
     additional_emby_reload_hook: Arc<RwLock<Option<Arc<dyn Fn(&HexgateConfig) + Send + Sync>>>>,
     open115_uid_backfill_attempted: Arc<DashSet<String>>,
@@ -982,7 +990,15 @@ impl Server115RapidProber {
 
 impl RapidUploadProber for Server115RapidProber {
     fn supports_driver(&self, driver: &dyn StorageDriver) -> bool {
-        matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open)
+        if driver.kind() != VfsKind::P115 {
+            return false;
+        }
+        let acct = driver.account_name().trim();
+        if is_generic_115_driver_ref(acct) {
+            self.pool115.primary_driver().is_some()
+        } else {
+            self.pool115.driver_by_name(acct).is_some()
+        }
     }
 
     fn try_rapid_upload<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
@@ -1076,6 +1092,7 @@ struct ServerPostUploadHook {
     notifier: MediaServerNotifier,
     tmdb_client: Arc<RwLock<Option<Arc<TmdbClient>>>>,
     douban_client: Arc<RwLock<Option<Arc<DoubanClient>>>>,
+    organizer_inbox_cache: Arc<InboxScanCache>,
 }
 
 fn is_generic_115_driver_ref(raw: &str) -> bool {
@@ -1944,12 +1961,14 @@ impl PostUploadHook for ServerPostUploadHook {
                 {
                     let selected_org = org_idx
                         .and_then(|i| cfg.organizer.tasks.get(i).cloned())
+                        .filter(|t| !t.task_type.trim().eq_ignore_ascii_case("local"))
                         .or_else(|| {
                             cfg.organizer
                                 .tasks
                                 .iter()
                                 .find(|t| {
                                     t.enabled
+                                        && !t.task_type.trim().eq_ignore_ascii_case("local")
                                         && !t.source_path.trim().is_empty()
                                         && Self::path_under_root(&event.remote_dir, &t.source_path)
                                 })
@@ -1980,12 +1999,17 @@ impl PostUploadHook for ServerPostUploadHook {
                             self.events.clone(),
                             cfg.organizer.clone(),
                         )
+                        .with_policies(cfg.movie.clone(), cfg.tv.clone())
                         .with_tmdb_client(tmdb)
-                        .with_douban_client(douban);
+                        .with_douban_client(douban)
+                        .with_shared_inbox_cache(self.organizer_inbox_cache.clone());
                         let only_paths: HashSet<String> = cloud_paths.iter().cloned().collect();
                         let run_opts = OrganizeRunOptions {
                             task_index: org_idx.map(|i| i as i64).unwrap_or(-1),
                             task_config: Some(org_task.clone()),
+                            movie_policy: Some(cfg.movie.clone()),
+                            tv_policy: Some(cfg.tv.clone()),
+                            min_video_size_mb: org_task.min_video_size_mb,
                             only_source_paths: Some(only_paths),
                             ..Default::default()
                         };
@@ -1999,7 +2023,7 @@ impl PostUploadHook for ServerPostUploadHook {
                                 driver,
                                 &org_task.name,
                                 &source_dir,
-                                false,
+                                org_task.dry_run,
                                 run_opts,
                             )
                             .await
@@ -2123,11 +2147,12 @@ impl PostUploadHook for ServerPostUploadHook {
                     }
                 }
                 let scope = binding_scope_for_strm_task(idx);
-                let binding_gen = self
+                let scoped_gen = self
                     .store
                     .get_binding_generation(&scope)
                     .await
-                    .unwrap_or(1);
+                    .unwrap_or(0);
+                let binding_gen = self.strm.resolve_binding_generation(scoped_gen).await;
                 let account_key = resolve_strm_account_key_for_parts(
                     &cfg,
                     &self.pool115,
@@ -2611,18 +2636,30 @@ pub(crate) fn resolve_tg_history_dir(data_dir: &Path) -> PathBuf {
     let rust_dir = data_dir.join("tg_history");
     let legacy_db = legacy_dir.join("history_index.db");
     let rust_db = rust_dir.join("history_index.db");
+    let total_size = |db: &Path| -> Option<u64> {
+        let meta = std::fs::metadata(db).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let wal_len = std::fs::metadata(format!("{}-wal", db.display()))
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        Some(meta.len().saturating_add(wal_len))
+    };
 
-    match (std::fs::metadata(&legacy_db), std::fs::metadata(&rust_db)) {
-        (Ok(l_meta), Ok(r_meta)) if l_meta.is_file() && r_meta.is_file() => {
-            if l_meta.len() >= r_meta.len() {
+    match (total_size(&legacy_db), total_size(&rust_db)) {
+        (Some(l_len), Some(r_len)) => {
+            if l_len >= r_len {
                 legacy_dir
             } else {
                 rust_dir
             }
         }
-        (Ok(l_meta), _) if l_meta.is_file() => legacy_dir,
-        (_, Ok(r_meta)) if r_meta.is_file() => rust_dir,
-        _ => legacy_dir,
+        (Some(_), None) => legacy_dir,
+        (None, Some(_)) => rust_dir,
+        (None, None) => legacy_dir,
     }
 }
 
@@ -2767,7 +2804,7 @@ pub(crate) fn build_remote_plugin_instance_json(
         "token": inst.token,
         "root_path": inst.root_path,
         "stream_mode": inst.stream_mode,
-        "insecure_tls": inst.insecure_tls,
+        "insecure_tls": inst.insecure_tls || yaml_extra_bool(inst, "insecure_tls", false),
         "use_proxy": inst.use_proxy,
         "extra": Value::Object(extra_map),
     })
@@ -2926,6 +2963,7 @@ impl AppState {
         let tmdb_client_cache: Arc<RwLock<Option<Arc<TmdbClient>>>> = Arc::new(RwLock::new(None));
         let douban_client_cache: Arc<RwLock<Option<Arc<DoubanClient>>>> =
             Arc::new(RwLock::new(None));
+        let organizer_inbox_cache = new_shared_inbox_cache();
 
         // P0 #31: Attach real 115 rapid-upload prober and post-upload STRM/Organizer/Emby hook.
         upload.set_rapid_prober(Some(Arc::new(Server115RapidProber {
@@ -2942,6 +2980,7 @@ impl AppState {
             notifier: notifier.clone(),
             tmdb_client: tmdb_client_cache.clone(),
             douban_client: douban_client_cache.clone(),
+            organizer_inbox_cache: organizer_inbox_cache.clone(),
         }));
 
         let grace_worker = Arc::new(GraceWorker::new(
@@ -3155,6 +3194,7 @@ impl AppState {
             services,
             sources: Arc::new(DashMap::new()),
             downloaders: Arc::new(DashMap::new()),
+            downloader_fingerprints: Arc::new(DashMap::new()),
             qr_sessions: Arc::new(DashMap::new()),
             runtime_tasks,
             shutdown_tx,
@@ -3171,13 +3211,18 @@ impl AppState {
             tg_history,
             non115_url_cache: Arc::new(DashMap::new()),
             non115_inflight: Arc::new(DashMap::new()),
-            organizer_inbox_cache: new_shared_inbox_cache(),
+            organizer_inbox_cache,
             telemetry: Arc::new(SystemTelemetrySampler::new()),
             manual_offline_tracker: Arc::new(DashMap::new()),
             wecom_msg_dedupe: Arc::new(DashMap::new()),
             pt_keepalive_lock: Arc::new(tokio::sync::Mutex::new(())),
             pt_rss_lock: Arc::new(tokio::sync::Mutex::new(())),
             pt_poll_lock: Arc::new(tokio::sync::Mutex::new(())),
+            post_delivery_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sub_sweep_lock: Arc::new(tokio::sync::Mutex::new(())),
+            feed_poll_lock: Arc::new(tokio::sync::Mutex::new(())),
+            share_watch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            life_events_locks: Arc::new(DashMap::new()),
             pt_rss_config_cache: Arc::new(RwLock::new(None)),
             plugin_oauth_states: Arc::new(DashMap::new()),
             tg_sources: Arc::new(DashMap::new()),
@@ -3206,6 +3251,7 @@ impl AppState {
             debounced_events: Arc::new(DashMap::new()),
             qr_pan_client: Arc::new(RwLock::new((String::new(), None))),
             open_anon_client,
+            open115_clients: Arc::new(DashMap::new()),
             additional_emby_reload_hook: Arc::new(RwLock::new(None)),
             open115_uid_backfill_attempted: Arc::new(DashSet::new()),
             last_persisted_sync_digest: Arc::new(Mutex::new(None)),
@@ -4066,6 +4112,7 @@ impl AppState {
         let save_lock = self.config_save_lock.clone();
         let jwt_secret = self.jwt_secret.clone();
         let events = self.events.clone();
+        let open115_clients = self.open115_clients.clone();
 
         Arc::new(move |snap: &Open115TokenSnapshot| {
             let _guard = save_lock.lock();
@@ -4179,6 +4226,31 @@ impl AppState {
 
             if !updated {
                 return;
+            }
+            // Keep any cached live Open115Client instances (DualDriver115 / Pool115 / HLS) in sync
+            // with rotated tokens immediately so they never reuse a revoked refresh_token.
+            let matched_cache_key = next_cfg
+                .open_platform
+                .accounts
+                .get(idx)
+                .map(|a| a.name.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("name:{s}"));
+            if let Some(ref key) = matched_cache_key
+                && let Some(entry) = open115_clients.get(key)
+            {
+                entry.value().1.sync_rotated_tokens(snap);
+            } else {
+                for entry in open115_clients.iter() {
+                    if !snap.previous_refresh_token.trim().is_empty()
+                        && entry
+                            .value()
+                            .1
+                            .matches_or_rotated_from("", &snap.previous_refresh_token)
+                    {
+                        entry.value().1.sync_rotated_tokens(snap);
+                    }
+                }
             }
             next_cfg.normalize_legacy_fields();
             match next_cfg.save_to_file_if_match(&config_path, None) {
@@ -5105,6 +5177,51 @@ impl AppState {
             self.emby_host_dns_cache.clear();
         }
 
+        // Reconcile removed or disabled external UDS plugin instances so stale downloader/source
+        // instances are deleted from running UDS plugin processes (matching Go `reconcilePluginInstances`).
+        let active_new_ids: HashSet<(String, String)> = new_cfg
+            .plugins
+            .instances
+            .iter()
+            .filter(|i| i.enabled)
+            .map(|i| {
+                let id = if i.id.trim().is_empty() {
+                    i.name.trim()
+                } else {
+                    i.id.trim()
+                };
+                (
+                    i.plugin_type.trim().to_ascii_lowercase(),
+                    id.to_ascii_lowercase(),
+                )
+            })
+            .collect();
+        for old_inst in &old_cfg.plugins.instances {
+            let id = if old_inst.id.trim().is_empty() {
+                old_inst.name.trim()
+            } else {
+                old_inst.id.trim()
+            };
+            let kind = old_inst.plugin_type.trim().to_ascii_lowercase();
+            if id.is_empty()
+                || kind.is_empty()
+                || active_new_ids.contains(&(kind.clone(), id.to_ascii_lowercase()))
+            {
+                continue;
+            }
+            if self.plugin_host.get_running_plugin(&kind).is_some()
+                && let Ok((client, _)) = self.plugin_host.ensure_client(&kind).await
+                && let Err(e) = client.delete_instance(id).await
+            {
+                warn!(
+                    plugin = %kind,
+                    instance_id = %id,
+                    error = %e,
+                    "failed to delete removed/disabled instance from external UDS plugin"
+                );
+            }
+        }
+
         // Notify watchers (`EmbyStrmWatcher`, `UploadWatcherController`) of updated config
         self.emit_topic_event("config", json!({ "reloaded": true }));
     }
@@ -5295,9 +5412,10 @@ impl AppState {
         let mut active_downloader_keys = HashSet::new();
         let mut active_stream_mode_keys = HashSet::new();
 
-        // 2. Build enabled Open115 clients and wire them into both `pool115` (so 302 playback
-        //    honors UID-matched Dual115 read preference AND supports Open115-only setups) and
-        //    `DualDriver115` registered under `"115"`.
+        // 2. Build (or reuse live shared) enabled Open115 clients and wire them into both
+        //    `pool115` (so 302 playback honors UID-matched Dual115 read preference AND supports
+        //    Open115-only setups) and `DualDriver115` registered under `"115"`.
+        let mut active_open_keys = HashSet::new();
         let enabled_open_clients: Vec<Arc<Open115Client>> = cfg
             .open_platform
             .accounts
@@ -5306,12 +5424,29 @@ impl AppState {
                 a.enabled
                     && (!a.access_token.trim().is_empty() || !a.refresh_token.trim().is_empty())
             })
-            .filter_map(|acc| self.build_open115_client(acc, &cfg).ok().map(Arc::new))
+            .filter_map(|acc| {
+                let key = Self::open115_client_cache_key(acc, &cfg);
+                match self.get_or_build_open115_client(acc, &cfg) {
+                    Ok(client) => {
+                        active_open_keys.insert(key);
+                        Some(client)
+                    }
+                    Err(e) => {
+                        warn!(
+                            account = %acc.name,
+                            error = %e,
+                            "skipping invalid 115 OpenPlatform account during runtime sync"
+                        );
+                        None
+                    }
+                }
+            })
             .collect();
+        self.open115_clients
+            .retain(|k, _| active_open_keys.contains(k));
         self.pool115.set_open_clients(enabled_open_clients.clone());
 
         if let Some(primary) = self.pool115.primary_driver() {
-
             if let Some(matched_open) = enabled_open_clients
                 .iter()
                 .find(|c| c.matches_cookie_driver(&primary))
@@ -5360,6 +5495,8 @@ impl AppState {
         self.drivers.retain_keys(&active_driver_keys);
         self.sources.retain(|k, _| active_source_keys.contains(k));
         self.downloaders
+            .retain(|k, _| active_downloader_keys.contains(k));
+        self.downloader_fingerprints
             .retain(|k, _| active_downloader_keys.contains(k));
         self.plugin_stream_modes
             .retain(|k, _| active_stream_mode_keys.contains(k));
@@ -5988,30 +6125,53 @@ impl AppState {
         }
 
         // 3. Downloaders (qBittorrent / Transmission with defaults, insecure_tls & opt-in proxy)
-        let maybe_dl: Option<Arc<dyn DownloaderClient>> = match kind.as_str() {
-            "qbittorrent" | "qb" if !inst.base_url.trim().is_empty() => {
-                Some(Arc::new(
-                    QBittorrentClient::new(id, &inst.base_url, &inst.username, &inst.password)
-                        .with_defaults(
-                            extra_str("default_save_path"),
-                            extra_str("default_category"),
-                            inst.insecure_tls,
-                        )
-                        .with_proxy(plugin_proxy_opt),
-                ))
+        // Reuse existing built-in client instance when its effective config fingerprint is unchanged
+        // so qBittorrent SID cookie, incremental `sync_rid`, Transmission session ID, and HTTP
+        // connection pools survive unrelated config saves.
+        if matches!(kind.as_str(), "qbittorrent" | "qb" | "transmission" | "tr")
+            && !inst.base_url.trim().is_empty()
+        {
+            let default_save_path = extra_str("default_save_path");
+            let default_category = extra_str("default_category");
+            let fp = serde_json::json!({
+                "kind": kind,
+                "base_url": inst.base_url.trim(),
+                "username": inst.username,
+                "password": inst.password,
+                "default_save_path": default_save_path,
+                "default_category": default_category,
+                "insecure_tls": effective_insecure_tls,
+                "proxy": plugin_proxy_opt,
+            })
+            .to_string();
+            let unchanged = self
+                .downloader_fingerprints
+                .get(id)
+                .is_some_and(|prev| *prev == fp)
+                && self.downloaders.contains_key(id);
+            if unchanged {
+                active_downloader_keys.insert(id.to_owned());
+            } else {
+                let dl: Arc<dyn DownloaderClient> = match kind.as_str() {
+                    "qbittorrent" | "qb" => Arc::new(
+                        QBittorrentClient::new(id, &inst.base_url, &inst.username, &inst.password)
+                            .with_defaults(
+                                default_save_path,
+                                default_category,
+                                effective_insecure_tls,
+                            )
+                            .with_proxy(plugin_proxy_opt),
+                    ),
+                    _ => Arc::new(
+                        TransmissionClient::new(id, &inst.base_url, &inst.username, &inst.password)
+                            .with_defaults(default_save_path, effective_insecure_tls)
+                            .with_proxy(plugin_proxy_opt),
+                    ),
+                };
+                self.downloaders.insert(id.to_owned(), dl);
+                self.downloader_fingerprints.insert(id.to_owned(), fp);
+                active_downloader_keys.insert(id.to_owned());
             }
-            "transmission" | "tr" if !inst.base_url.trim().is_empty() => {
-                Some(Arc::new(
-                    TransmissionClient::new(id, &inst.base_url, &inst.username, &inst.password)
-                        .with_defaults(extra_str("default_save_path"), inst.insecure_tls)
-                        .with_proxy(plugin_proxy_opt),
-                ))
-            }
-            _ => None,
-        };
-        if let Some(dl) = maybe_dl {
-            self.downloaders.insert(id.to_owned(), dl);
-            active_downloader_keys.insert(id.to_owned());
         }
     }
 
@@ -6175,6 +6335,92 @@ impl AppState {
     pub(crate) fn set_shared_qr_pan_client_for_test(&self, client: Pan115Client) {
         let mut guard = self.qr_pan_client.write();
         *guard = ("test".to_owned(), Some(client));
+    }
+
+    fn open115_client_cache_key(acc: &OpenPlatformAccount, cfg: &HexgateConfig) -> String {
+        let name = acc.name.trim();
+        if !name.is_empty() {
+            format!("name:{}", name.to_ascii_lowercase())
+        } else {
+            let (quota_key, _) = open115_quota_key_and_budget(acc, cfg, None);
+            format!("quota:{quota_key}")
+        }
+    }
+
+    fn open115_structural_fingerprint(acc: &OpenPlatformAccount, cfg: &HexgateConfig) -> String {
+        let extra_str = |key: &str| -> String { open115_extra_str(acc, key) };
+        let resolve_base = |k: &str| -> String {
+            let from_acc = extra_str(k);
+            if !from_acc.is_empty() {
+                return from_acc;
+            }
+            cfg.open_platform
+                .extra
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let proxy = {
+            let p = extra_str("proxy_url");
+            if !p.is_empty() {
+                p
+            } else {
+                extra_str("proxy")
+            }
+        };
+        let effective_qps = ["api_qps", "qps"]
+            .into_iter()
+            .filter_map(|k| {
+                acc.extra.get(k).and_then(|v| match v {
+                    serde_yaml_ng::Value::Number(n) => n.as_f64(),
+                    serde_yaml_ng::Value::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                })
+            })
+            .find(|&q| q > 0.0)
+            .unwrap_or(if cfg.cookies.qps > 0.0 {
+                cfg.cookies.qps
+            } else {
+                1.0
+            });
+        // Omit `user_id` from the structural fingerprint so dynamic UID backfill after
+        // `get_user_info()` never evicts a live client (and its refresh cooldown/previous token).
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            acc.name.trim(),
+            cfg.open_platform.client_id.trim(),
+            proxy,
+            effective_qps.to_bits(),
+            resolve_base("api_base"),
+            resolve_base("auth_base"),
+            resolve_base("qrcode_base"),
+        )
+    }
+
+    /// Return a shared live `Arc<Open115Client>` for `acc` so `DualDriver115`, `Pool115`,
+    /// `resolve_cloud_hls`, `open115_account_info`, and UID backfill all share one `TokenState`
+    /// and one `refresh_lock` (preventing concurrent single-use `refresh_token` races).
+    pub fn get_or_build_open115_client(
+        &self,
+        acc: &OpenPlatformAccount,
+        cfg: &HexgateConfig,
+    ) -> Result<Arc<Open115Client>> {
+        let key = Self::open115_client_cache_key(acc, cfg);
+        let fp = Self::open115_structural_fingerprint(acc, cfg);
+        if let Some(existing) = self.open115_clients.get(&key) {
+            let (cached_fp, cached_client) = existing.value();
+            if *cached_fp == fp
+                && cached_client.matches_or_rotated_from(&acc.access_token, &acc.refresh_token)
+            {
+                return Ok(cached_client.clone());
+            }
+        }
+        let built = Arc::new(self.build_open115_client(acc, cfg)?);
+        self.open115_clients
+            .insert(key, (fp, built.clone()));
+        Ok(built)
     }
 
     /// Build a fully-wired `Open115Client` for `acc` with live proxy, expiry metadata,
@@ -6377,9 +6623,9 @@ impl AppState {
             return 0;
         }
 
-        let mut discovered: Vec<(String, String, String)> = Vec::new();
+        let mut discovered: Vec<(String, String, String, String)> = Vec::new();
         for (acc, fp) in candidates {
-            let client = match self.build_open115_client(&acc, cfg) {
+            let client = match self.get_or_build_open115_client(&acc, cfg) {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(
@@ -6394,7 +6640,17 @@ impl AppState {
                 Ok(Ok(info)) => {
                     let uid = info.user_id.trim().to_owned();
                     if !uid.is_empty() && uid.parse::<i64>().is_ok_and(|n| n > 0) {
-                        discovered.push((acc.name.clone(), fp, uid));
+                        let post_tokens = client.current_tokens();
+                        let post_token_fp = open115_binding_fingerprint(
+                            &post_tokens.access_token,
+                            &post_tokens.refresh_token,
+                        );
+                        let post_fp = if post_token_fp.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}|{}", acc.name.trim().to_ascii_lowercase(), post_token_fp)
+                        };
+                        discovered.push((acc.name.clone(), fp, post_fp, uid));
                     }
                 }
                 Ok(Err(e)) => {
@@ -6421,7 +6677,7 @@ impl AppState {
             let _guard = self.config_save_lock.lock();
             let mut next_cfg = self.config.read().clone();
             let mut count = 0usize;
-            for (acc_name, orig_fp, uid) in &discovered {
+            for (acc_name, orig_fp, post_fp, uid) in &discovered {
                 let target_idx = if !acc_name.trim().is_empty() {
                     next_cfg
                         .open_platform
@@ -6429,11 +6685,10 @@ impl AppState {
                         .iter()
                         .position(|a| a.name.trim().eq_ignore_ascii_case(acc_name.trim()))
                 } else {
-                    next_cfg
-                        .open_platform
-                        .accounts
-                        .iter()
-                        .position(|a| Self::open115_uid_backfill_fingerprint(a) == *orig_fp)
+                    next_cfg.open_platform.accounts.iter().position(|a| {
+                        let cur_fp = Self::open115_uid_backfill_fingerprint(a);
+                        cur_fp == *orig_fp || (!post_fp.is_empty() && cur_fp == *post_fp)
+                    })
                 };
                 if let Some(idx) = target_idx
                     && let Some(slot) = next_cfg.open_platform.accounts.get_mut(idx)
@@ -6472,27 +6727,61 @@ impl AppState {
     }
 
     /// Reuse the shared direct anonymous `Open115Client` HTTP pool for OpenAPI QR & authorize flows,
-    /// wiring shared pacer & budget and never inheriting global `system.proxy`.
+    /// wiring shared pacer & budget, honoring `open_platform.extra` base URL overrides, and never
+    /// inheriting global `system.proxy`.
     pub fn open_anon_client(&self) -> Open115Client {
-        let qps = {
+        let (qps, api_base, auth_base, qr_base) = {
             let cfg = self.config.read();
-            if cfg.cookies.qps > 0.0 {
+            let qps = if cfg.cookies.qps > 0.0 {
                 cfg.cookies.qps
             } else {
                 1.0
-            }
+            };
+            let extra_base = |k: &str| -> String {
+                cfg.open_platform
+                    .extra
+                    .get(k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            (
+                qps,
+                extra_base("api_base"),
+                extra_base("auth_base"),
+                extra_base("qrcode_base"),
+            )
         };
-        let cache_key = qps.to_bits().to_string();
+        let cache_key = format!("{}|{}|{}|{}", qps.to_bits(), api_base, auth_base, qr_base);
         {
             let guard = self.open_anon_client.read();
             if guard.0 == cache_key {
                 return guard.1.clone();
             }
         }
-        let rebuilt = Open115Client::new("", "")
+        let mut rebuilt = Open115Client::new("", "")
             .expect("default Open115Client")
             .with_pacer_registry(self.pool115.pacers(), "open:anon", qps)
             .with_budget(self.budgets.clone(), "open:anon");
+        if !api_base.is_empty() || !auth_base.is_empty() || !qr_base.is_empty() {
+            let eff_api = if api_base.is_empty() {
+                hexgate_p115::open_api::OPEN_API_BASE.to_owned()
+            } else {
+                api_base
+            };
+            let eff_auth = if auth_base.is_empty() {
+                hexgate_p115::open_api::OPEN_PASSPORT_BASE.to_owned()
+            } else {
+                auth_base
+            };
+            let eff_qr = if qr_base.is_empty() {
+                hexgate_p115::open_api::OPEN_QRCODE_BASE.to_owned()
+            } else {
+                qr_base
+            };
+            rebuilt = rebuilt.with_base_urls(eff_api, eff_auth, eff_qr);
+        }
         let mut guard = self.open_anon_client.write();
         *guard = (cache_key, rebuilt.clone());
         rebuilt
@@ -6554,6 +6843,17 @@ impl AppState {
         }
         self.downloader_media_hints.insert(key, entry);
         true
+    }
+
+    /// Return a cloned copy of the preserved media hint for `(downloader_id, info_hash)` without
+    /// consuming it, so callers only consume the hint after pipeline job creation succeeds.
+    pub fn peek_downloader_media_hint(
+        &self,
+        downloader_id: &str,
+        info_hash: &str,
+    ) -> Option<DownloaderMediaHintEntry> {
+        let key = Self::normalize_downloader_hint_key(downloader_id, info_hash)?;
+        self.downloader_media_hints.get(&key).map(|v| v.clone())
     }
 
     /// Pop and return the preserved media hint for `(downloader_id, info_hash)`, if present.
@@ -7881,6 +8181,7 @@ mod tests {
             notifier: state.notifier.clone(),
             tmdb_client: state.tmdb_client.clone(),
             douban_client: state.douban_client.clone(),
+            organizer_inbox_cache: state.organizer_inbox_cache.clone(),
         };
         assert_eq!(
             hook.resolve_driver("cookie:uid:22222", "115")
@@ -8312,6 +8613,7 @@ mod tests {
             notifier: state.notifier.clone(),
             tmdb_client: state.tmdb_client.clone(),
             douban_client: state.douban_client.clone(),
+            organizer_inbox_cache: state.organizer_inbox_cache.clone(),
         };
 
         assert_eq!(
@@ -8941,6 +9243,7 @@ mod tests {
             notifier: state.notifier.clone(),
             tmdb_client: state.tmdb_client.clone(),
             douban_client: state.douban_client.clone(),
+            organizer_inbox_cache: state.organizer_inbox_cache.clone(),
         };
 
         let uploaded_txt = vec![UploadJobResult {
@@ -9913,6 +10216,7 @@ UnixServer(sock, Handler).serve_forever()
             notifier: state.notifier.clone(),
             tmdb_client: state.tmdb_client.clone(),
             douban_client: state.douban_client.clone(),
+            organizer_inbox_cache: state.organizer_inbox_cache.clone(),
         };
         assert!(hook.is_115_driver_name("开放副号"));
         assert!(hook.is_115_driver_name("访客号"));
@@ -10027,6 +10331,7 @@ UnixServer(sock, Handler).serve_forever()
             notifier: state.notifier.clone(),
             tmdb_client: state.tmdb_client.clone(),
             douban_client: state.douban_client.clone(),
+            organizer_inbox_cache: state.organizer_inbox_cache.clone(),
         };
         hook.on_upload_completed(PostUploadEvent {
             task_index: 0,

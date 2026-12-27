@@ -591,10 +591,15 @@ fn parse_flexible_pubdate(raw: &str) -> i64 {
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return dt.timestamp();
     }
+    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z") {
+        return dt.timestamp();
+    }
+    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%:z") {
+        return dt.timestamp();
+    }
     for fmt in [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S %z",
         "%Y-%m-%d %H:%M:%S",
     ] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {

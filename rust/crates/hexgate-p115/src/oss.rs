@@ -238,6 +238,68 @@ pub fn parse_oss_callback_body(status: u16, body: &str) -> OssUploadResult {
     out
 }
 
+/// Parse and validate a 2xx OSS callback response.
+///
+/// For HTTP 203 (`CallbackFailed`), returns `Ok(res)` with `callback_failed = true` so callers can
+/// run 203 directory recovery. For non-203 2xx responses (e.g. HTTP 200 where OSS forwards 115's
+/// callback JSON body verbatim), explicit 115 callback failures (`state == false` or non-zero
+/// `code`/`errno`/`errcode` without confirmed `file_id`/`pick_code`) are converted into `Err`.
+pub fn validate_oss_callback_response(status: u16, body: &str) -> Result<OssUploadResult> {
+    let res = parse_oss_callback_body(status, body);
+    if status == 203 || res.callback_failed {
+        return Ok(res);
+    }
+
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(res);
+    }
+
+    if let Ok(json) = serde_json::from_str::<Value>(trimmed)
+        && json.is_object()
+    {
+        let explicit_state = json.get("state").map(|v| match v {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+            Value::String(s) => s == "true" || s == "1",
+            _ => false,
+        });
+        let code = json_i64_field(&json, &["code", "errno", "errcode", "statuscode"]).unwrap_or(0);
+        let msg = json_string_field(&json, &["message", "msg", "error", "statusmsg"])
+            .unwrap_or_else(|| trimmed.to_owned());
+
+        let rejected = matches!(explicit_state, Some(false))
+            || (explicit_state != Some(true) && code != 0 && !res.has_confirmed_file());
+        if rejected {
+            if matches!(
+                code,
+                99 | 990001
+                    | 40101017
+                    | 40101030
+                    | 40101032
+                    | 40101035
+                    | 40101037
+                    | 40101038
+            ) {
+                return Err(HexError::Auth(format!(
+                    "115 OSS callback auth error ({code}): {msg}"
+                )));
+            }
+            if matches!(code, 405 | 429 | 911) {
+                return Err(HexError::RiskBlocked(format!(
+                    "115 OSS callback risk/rate error ({code}): {msg}"
+                )));
+            }
+            return Err(HexError::Upstream {
+                code: if code != 0 { code } else { status as i64 },
+                message: format!("115 OSS callback rejected upload ({code}): {msg}"),
+            });
+        }
+    }
+
+    Ok(res)
+}
+
 fn json_string_field(v: &Value, keys: &[&str]) -> Option<String> {
     for &k in keys {
         if let Some(val) = v.get(k) {
@@ -598,7 +660,7 @@ impl OssUploader {
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if (200..300).contains(&status) {
-            return Ok(parse_oss_callback_body(status, &text));
+            return validate_oss_callback_response(status, &text);
         }
         Err(HexError::Upstream {
             code: status as i64,
@@ -889,7 +951,7 @@ impl OssUploader {
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
         if (200..300).contains(&status) {
-            return Ok(parse_oss_callback_body(status, &text));
+            return validate_oss_callback_response(status, &text);
         }
         Err(HexError::Upstream {
             code: status as i64,
@@ -983,17 +1045,28 @@ impl OssUploader {
                     }
                 }
             }
-            let mut cloned = file.try_clone()?;
-            let offset = chunk.offset;
-            let size = chunk.size as usize;
-            let buf = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-                cloned.seek(SeekFrom::Start(offset))?;
-                let mut b = vec![0u8; size];
-                cloned.read_exact(&mut b)?;
-                Ok(b)
-            })
-            .await
-            .map_err(|e| HexError::Other(format!("multipart read join error: {e}")))??;
+            let read_res: Result<Vec<u8>> = async {
+                let mut cloned = file.try_clone()?;
+                let offset = chunk.offset;
+                let size = chunk.size as usize;
+                let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                    cloned.seek(SeekFrom::Start(offset))?;
+                    let mut b = vec![0u8; size];
+                    cloned.read_exact(&mut b)?;
+                    Ok(b)
+                })
+                .await
+                .map_err(|e| HexError::Other(format!("multipart read join error: {e}")))??;
+                Ok(bytes)
+            }
+            .await;
+            let buf = match read_res {
+                Ok(b) => b,
+                Err(e) => {
+                    self.abort_multipart(&creds, params, &upload_id).await;
+                    return Err(e);
+                }
+            };
 
             // Retry transient per-part failures up to 3 attempts with exponential backoff before aborting.
             let mut last_err = None;
@@ -1038,8 +1111,49 @@ impl OssUploader {
             }
         }
 
-        self.complete_multipart_checked(&creds, params, &upload_id, &completed)
+        if token_at.elapsed() >= Duration::from_secs(45 * 60) {
+            match refresh_creds().await {
+                Ok(next) => {
+                    creds = next;
+                }
+                Err(e) => {
+                    self.abort_multipart(&creds, params, &upload_id).await;
+                    return Err(e);
+                }
+            }
+        }
+
+        match self
+            .complete_multipart_checked(&creds, params, &upload_id, &completed)
             .await
+        {
+            Ok(res) => Ok(res),
+            Err(e) if is_oss_auth_expired_error(&e) => {
+                match refresh_creds().await {
+                    Ok(next) => {
+                        creds = next;
+                        match self
+                            .complete_multipart_checked(&creds, params, &upload_id, &completed)
+                            .await
+                        {
+                            Ok(res) => Ok(res),
+                            Err(err2) => {
+                                self.abort_multipart(&creds, params, &upload_id).await;
+                                Err(err2)
+                            }
+                        }
+                    }
+                    Err(refresh_err) => {
+                        self.abort_multipart(&creds, params, &upload_id).await;
+                        Err(refresh_err)
+                    }
+                }
+            }
+            Err(e) => {
+                self.abort_multipart(&creds, params, &upload_id).await;
+                Err(e)
+            }
+        }
     }
 
     /// Sequential multipart upload with automatic HTTP 203 CallbackFailed recovery.

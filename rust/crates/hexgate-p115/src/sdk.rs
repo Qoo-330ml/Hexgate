@@ -270,6 +270,7 @@ pub struct QRCodeSession {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QRCodeStatus {
+    #[serde(default)]
     pub status: i32,
     #[serde(default)]
     pub msg: String,
@@ -634,7 +635,18 @@ impl Pan115Client {
         let url = self.endpoints.read().app_version.clone();
         let req = self.http.get(&url);
         let (status, body) = self.send_traced("GET", &url, req).await?;
-        let json = self.parse_checked_json_for_client(status, &body)?;
+        // Pure check: `appversion.115.com` is an unauthenticated endpoint; HTTP 403/WAF errors
+        // must NEVER invoke `notify_cookie_failure` and poison a healthy 115 account cookie.
+        Self::check_raw_http_status(status, &body)?;
+        if body.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(HexError::Upstream {
+                code: status as i64,
+                message: format!("115 app version response empty (HTTP {status})"),
+            });
+        }
+        let json: Value =
+            serde_json::from_slice(&body).map_err(|e| HexError::Serialization(e.to_string()))?;
+        Self::check_http_and_json_status(status, &json)?;
         let Some(data) = json.get("data").and_then(Value::as_object) else {
             return Err(HexError::Upstream {
                 code: 0,
@@ -909,7 +921,9 @@ impl Pan115Client {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.observe_client_error(&err);
-                if status == 401 || status == 403 {
+                // Only fire deterministic cookie-failure hook on genuine HTTP auth failures,
+                // never on transient WAF/HTML RiskBlocked 403 pages.
+                if matches!(err, HexError::Auth(_)) {
                     self.notify_cookie_failure(&format!("115 HTTP {status} auth failure"));
                 }
                 Err(err)
@@ -1346,6 +1360,7 @@ impl Pan115Client {
         let resp = self
             .http
             .get(API_QRCODE_STATUS)
+            .timeout(Duration::from_secs(60))
             .query(&[
                 ("uid", session.uid.as_str()),
                 ("time", &session.time.to_string()),
@@ -1357,9 +1372,34 @@ impl Pan115Client {
             .map_err(Self::map_reqwest_err)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        let json = Self::parse_checked_json(status, &body)?;
+        Self::check_raw_http_status(status, &body)?;
+        let json: Value =
+            serde_json::from_slice(&body).map_err(|e| HexError::Serialization(e.to_string()))?;
+        let code = json_i64(&json, &["code", "errno", "errNo", "errcode"]).unwrap_or(0);
+        if code == 40199002 {
+            let msg = json_str(&json, &["message", "msg", "error"])
+                .unwrap_or_else(|| "二维码已过期".to_owned());
+            return Ok(QRCodeStatus {
+                status: -1,
+                msg,
+                version: String::new(),
+            });
+        }
+        Self::check_http_and_json_status(status, &json)?;
         let data = json.get("data").cloned().unwrap_or(Value::Null);
-        serde_json::from_value(data).map_err(|e| HexError::Serialization(e.to_string()))
+        match &data {
+            Value::Null => Ok(QRCodeStatus {
+                status: 0,
+                msg: String::new(),
+                version: String::new(),
+            }),
+            Value::Array(arr) if arr.is_empty() => Ok(QRCodeStatus {
+                status: 0,
+                msg: String::new(),
+                version: String::new(),
+            }),
+            _ => serde_json::from_value(data).map_err(|e| HexError::Serialization(e.to_string())),
+        }
     }
 
     async fn qrcode_login_with_app_at_url(
@@ -2423,6 +2463,8 @@ impl Pan115Client {
         if let Some(arr) = json.get("result").and_then(Value::as_array) {
             let mut failed_msgs = Vec::new();
             let mut failed_code: i64 = 0;
+            let mut positional = Vec::with_capacity(arr.len());
+            let mut ok_count = 0usize;
             for item in arr {
                 let item_ok = item
                     .get("state")
@@ -2433,7 +2475,8 @@ impl Pan115Client {
                     })
                     .unwrap_or(true);
                 if let Some(h) = json_str(item, &["info_hash"]) {
-                    hashes.push(h);
+                    positional.push(h);
+                    ok_count += 1;
                 } else if !item_ok {
                     let item_code =
                         json_i64(item, &["errcode", "errno", "errNo", "code"]).unwrap_or(0);
@@ -2443,13 +2486,27 @@ impl Pan115Client {
                     let msg = json_str(item, &["error_msg", "msg", "error"])
                         .unwrap_or_else(|| "offline item rejected".into());
                     failed_msgs.push(msg);
+                    // Preserve positional alignment with input `uris` so later indices never shift.
+                    positional.push(String::new());
+                } else {
+                    positional.push(String::new());
+                    ok_count += 1;
                 }
             }
-            if hashes.is_empty() && !failed_msgs.is_empty() {
+            if ok_count == 0 && !failed_msgs.is_empty() {
                 return Err(HexError::Upstream {
                     code: failed_code,
                     message: failed_msgs.join("; "),
                 });
+            }
+            if !failed_msgs.is_empty() && uris.len() > 1 {
+                return Err(HexError::Upstream {
+                    code: failed_code,
+                    message: failed_msgs.join("; "),
+                });
+            }
+            if hashes.is_empty() {
+                hashes = positional;
             }
         }
         Ok(hashes)
@@ -2849,14 +2906,23 @@ impl Pan115Client {
                 .map_err(|e| HexError::Serialization(e.to_string()))?;
             self.check_upload_init_status_for_client(&json)?;
 
-            let init_status = json_i64(&json, &["status"]).unwrap_or(0) as i32;
-            if init_status == 4 && !app_ver_refreshed {
-                app_ver_refreshed = true;
-                let refreshed = self.ensure_latest_app_ver(true).await;
-                if refreshed != app_ver {
-                    app_ver = refreshed;
-                    continue;
+            let init_status = json_status_i32(&json);
+            if init_status == 4 {
+                if !app_ver_refreshed {
+                    app_ver_refreshed = true;
+                    let refreshed = self.ensure_latest_app_ver(true).await;
+                    if refreshed != app_ver {
+                        app_ver = refreshed;
+                        continue;
+                    }
                 }
+                let sc = json_i64(&json, &["statuscode", "errno", "errcode"]).unwrap_or(4);
+                let sm = json_str(&json, &["statusmsg", "message", "msg"])
+                    .unwrap_or_else(|| "client appversion rejected (status=4)".into());
+                return Err(HexError::Upstream {
+                    code: sc,
+                    message: format!("115 initupload rejected appversion={app_ver} (status=4): {sm}"),
+                });
             }
             let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
             let resp_sign_check = json_str(&json, &["sign_check"]).unwrap_or_default();
@@ -2957,7 +3023,7 @@ impl Pan115Client {
                 .map_err(|e| HexError::Serialization(e.to_string()))?;
             self.check_upload_init_status_for_client(&json)?;
 
-            let init_status = json_i64(&json, &["status"]).unwrap_or(0) as i32;
+            let init_status = json_status_i32(&json);
             let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
             let resp_sign_check = json_str(&json, &["sign_check"]).unwrap_or_default();
 
@@ -3179,6 +3245,17 @@ impl Pan115Client {
                 "115 initupload auth error ({code}): {msg}"
             )));
         }
+        let init_status = json_status_i32(json);
+        if init_status != 4 && code != 0 && code != 701 {
+            return Err(HexError::Upstream {
+                code,
+                message: if msg.is_empty() {
+                    format!("115 initupload failed (statuscode={code})")
+                } else {
+                    format!("115 initupload failed ({code}): {msg}")
+                },
+            });
+        }
         Ok(())
     }
 }
@@ -3326,6 +3403,36 @@ fn json_str(v: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+fn json_status_i32(v: &Value) -> i32 {
+    if let Some(val) = v.get("status") {
+        match val {
+            Value::Bool(b) => return if *b { 1 } else { 0 },
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    return i as i32;
+                }
+                if let Some(f) = n.as_f64() {
+                    return f as i32;
+                }
+            }
+            Value::String(s) => {
+                let t = s.trim();
+                if t.eq_ignore_ascii_case("true") {
+                    return 1;
+                }
+                if t.eq_ignore_ascii_case("false") {
+                    return 0;
+                }
+                if let Ok(i) = t.parse::<i32>() {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    0
 }
 
 fn json_i64(v: &Value, keys: &[&str]) -> Option<i64> {
@@ -3989,11 +4096,13 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let mut eps = ApiEndpoints::default();
-        eps.app_version = format!("{base}/api/chrome");
-        eps.upload_info = format!("{base}/app/uploadinfo");
-        eps.upload_init = format!("{base}/4.0/initupload.php");
-        eps.offline_add_batch = format!("{base}/offline/add_batch");
+        let eps = ApiEndpoints {
+            app_version: format!("{base}/api/chrome"),
+            upload_info: format!("{base}/app/uploadinfo"),
+            upload_init: format!("{base}/4.0/initupload.php"),
+            offline_add_batch: format!("{base}/offline/add_batch"),
+            ..Default::default()
+        };
         cli.set_api_endpoints(eps);
         cli.set_credential(Credential {
             uid: "12345_A1_1".into(),

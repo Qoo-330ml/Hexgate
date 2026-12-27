@@ -36,6 +36,12 @@ impl VfsKind {
             Self::Local => "local",
         }
     }
+
+    /// Returns `true` for path-keyed VFS drivers whose file/dir IDs are normalized paths
+    /// (rather than opaque remote IDs like 115 / 123pan / Alipan), so renames/moves update IDs.
+    pub fn is_path_keyed(&self) -> bool {
+        matches!(self, Self::Local | Self::WebDav | Self::OpenList)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -306,6 +312,19 @@ pub trait StorageDriver: Send + Sync {
         remote_dir_id: &str,
         remote_name: &str,
     ) -> Result<UploadOutcome>;
+
+    /// Upload a local file while reusing a caller-precomputed uppercase/lowercase 40-hex SHA-1
+    /// digest when supported by the driver (avoids re-reading multi-GB files from disk).
+    async fn upload_file_with_sha1(
+        &self,
+        local_path: &Path,
+        remote_dir_id: &str,
+        remote_name: &str,
+        _sha1: Option<&str>,
+    ) -> Result<UploadOutcome> {
+        self.upload_file(local_path, remote_dir_id, remote_name)
+            .await
+    }
 
     async fn list_changes(&self, offset: usize, limit: usize) -> Result<Vec<BehaviorEvent>>;
     async fn space_info(&self) -> Result<SpaceInfo>;

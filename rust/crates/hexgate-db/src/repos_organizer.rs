@@ -1462,7 +1462,7 @@ impl Store {
         let records: Vec<UploadRecordRow> = sqlx::query_as(
             r#"SELECT * FROM upload_records
                WHERE task_name = ? AND file_path = ? AND file_size = ? AND sha1 <> ''
-                 AND status IN ('uploaded', 'completed', 'skipped')
+                 AND (status IN ('uploaded', 'completed') OR (status = 'skipped' AND message LIKE '%SHA1匹配%'))
                ORDER BY created_at DESC, id DESC
                LIMIT 50"#,
         )
@@ -2236,12 +2236,38 @@ impl Store {
         sqlx::query_as(
             r#"SELECT * FROM media_pipeline_jobs
                WHERE status IN ('pending', 'queued', 'running')
-                 AND ((stage = 'organize' AND snapshot_id > 0) OR stage = 'strm')
+                 AND (stage = 'organize' OR stage = 'strm')
                ORDER BY created_at ASC, id ASC"#,
         )
         .fetch_all(self.pool())
         .await
         .map_err(db_err)
+    }
+
+    /// Atomically claim a `pending` or `queued` pipeline job by transitioning it to `running`.
+    /// Returns `Ok(true)` if this caller won the claim (`rows_affected() == 1`), or `Ok(false)` if
+    /// another worker already claimed or finished the job.
+    pub async fn claim_media_pipeline_job(&self, id: i64, next_stage: &str) -> Result<bool> {
+        let now = now_iso();
+        let stage = next_stage.trim();
+        let res = sqlx::query(
+            r#"UPDATE media_pipeline_jobs
+               SET status = 'running',
+                   stage = CASE WHEN ? <> '' THEN ? ELSE stage END,
+                   attempts = attempts + 1,
+                   last_attempt_at = ?,
+                   updated_at = ?
+               WHERE id = ? AND status IN ('pending', 'queued')"#,
+        )
+        .bind(stage)
+        .bind(stage)
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .execute(self.pool())
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected() == 1)
     }
 
     pub async fn mark_interrupted_transfers_needs_review(&self) -> Result<u64> {

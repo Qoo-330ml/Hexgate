@@ -548,10 +548,10 @@ pub fn predict_release(
 /// Reports whether an episode (>7d old) or movie (>30d old) is historical backfill that should bypass waiting.
 pub fn is_backfill_release(kind: &str, air_date: &str, now: DateTime<Utc>) -> bool {
     let trimmed = air_date.trim();
-    if trimmed.len() < 10 {
+    let Some(date_str) = trimmed.get(..10) else {
         return false;
-    }
-    let Ok(aired) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d") else {
+    };
+    let Ok(aired) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
         return false;
     };
     let aired_end = aired.and_hms_opt(0, 0, 0).unwrap().and_utc() + ChronoDuration::days(1);

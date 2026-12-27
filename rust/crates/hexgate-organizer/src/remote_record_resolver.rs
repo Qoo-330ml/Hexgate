@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use hexgate_core::{normalize_cloud_path, HexError, Result, StorageDriver, VfsFile, VfsKind};
+use hexgate_core::{normalize_cloud_path, HexError, Result, StorageDriver, VfsFile};
 use hexgate_db::{FileRow, OrganizerRecordRow, RemoteFileCacheRow, Store};
 
 /// Reports whether a file ID is path-keyed (e.g. Local / WebDAV / OpenList `/Media/...`)
@@ -195,7 +195,7 @@ pub async fn resolve_remote_organizer_record_file_with_store(
         ));
     }
 
-    let is_opaque_driver = !matches!(driver.kind(), VfsKind::Local | VfsKind::WebDav);
+    let is_opaque_driver = !driver.kind().is_path_keyed();
     let mut last_err: Option<HexError> = None;
 
     for path in &paths {
@@ -310,7 +310,7 @@ pub async fn resolve_remote_organizer_record_file_with_store(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use hexgate_core::{BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome};
+    use hexgate_core::{BehaviorEvent, DownloadInfo, SpaceInfo, UploadOutcome, VfsKind};
     use std::collections::HashMap;
 
     struct StaticFileDriver {

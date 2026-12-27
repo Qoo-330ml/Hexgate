@@ -576,13 +576,20 @@ impl SandboxHttpClient {
         self.primary_set.contains(&host.trim().to_ascii_lowercase())
     }
 
-    /// Primary hosts always allow credential injection; `credential_domains` ONLY allow HTTPS on port 443.
+    /// Primary hosts allow credential injection without `https -> http` scheme downgrade;
+    /// `credential_domains` ONLY allow HTTPS on port 443.
     pub fn can_inject_credentials(&self, url: &reqwest::Url) -> bool {
         let Some(host) = url.host_str() else {
             return false;
         };
         let low = host.to_ascii_lowercase();
         if self.primary_set.contains(&low) {
+            let base_is_https = reqwest::Url::parse(&self.base_url)
+                .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+                .unwrap_or(true);
+            if base_is_https && !url.scheme().eq_ignore_ascii_case("https") {
+                return false;
+            }
             return true;
         }
         if self.cred_set.contains(&low) {

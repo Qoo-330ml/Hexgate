@@ -1353,8 +1353,7 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                         { "key": "password", "label": "密码", "type": "password", "secret": true },
                         { "key": "default_save_path", "label": "默认下载目录（qB 视角）", "type": "text", "placeholder": "/downloads/hexgate" },
                         { "key": "local_save_path", "label": "本机对应路径（同路径留空）", "type": "text" },
-                        { "key": "default_category", "label": "默认分类", "type": "text", "default": "hexgate" },
-                        { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                        { "key": "default_category", "label": "默认分类", "type": "text", "default": "hexgate" }
                     ]
                 }
             }),
@@ -1381,8 +1380,7 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                         { "key": "username", "label": "用户名", "type": "text", "placeholder": "transmission" },
                         { "key": "password", "label": "密码", "type": "password", "secret": true },
                         { "key": "default_save_path", "label": "默认下载目录（TR 视角）", "type": "text", "placeholder": "/downloads/hexgate" },
-                        { "key": "local_save_path", "label": "本机对应路径（同路径留空）", "type": "text" },
-                        { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                        { "key": "local_save_path", "label": "本机对应路径（同路径留空）", "type": "text" }
                     ]
                 }
             }),
@@ -2727,22 +2725,10 @@ fn hydrate_masked_instance(state: &AppState, mut inst: PluginInstanceConfig) -> 
         .plugins
         .instances
         .iter()
-        .find(|i| i.id == inst.id)
+        .find(|i| i.id.eq_ignore_ascii_case(inst.id.trim()))
         .cloned();
     if let Some(old) = existing {
-        if is_secret_mask_sentinel(&inst.password) {
-            inst.password = old.password;
-        }
-        if is_secret_mask_sentinel(&inst.token) {
-            inst.token = old.token;
-        }
-        for (k, v) in &mut inst.extra {
-            if v.as_str().is_some_and(is_secret_mask_sentinel)
-                && let Some(old_v) = old.extra.get(k)
-            {
-                *v = old_v.clone();
-            }
-        }
+        restore_plugin_instance_secrets_keep_empty(state, &mut inst, &old);
     }
     inst
 }
@@ -3145,6 +3131,8 @@ async fn run_instance_connectivity_test(
                 let global_proxy = system_proxy_opt(&state);
                 let proxy =
                     crate::state::resolve_plugin_effective_proxy(&inst, global_proxy.as_deref());
+                let effective_insecure_tls =
+                    inst.insecure_tls || parse_loose_bool(&extra_str(&inst, "insecure_tls"));
                 let dl = QBittorrentClient::new(
                     "test-qb",
                     &inst.base_url,
@@ -3154,7 +3142,7 @@ async fn run_instance_connectivity_test(
                 .with_defaults(
                     extra_str(&inst, "default_save_path"),
                     extra_str(&inst, "default_category"),
-                    inst.insecure_tls,
+                    effective_insecure_tls,
                 )
                 .with_proxy(proxy.as_deref());
                 dl.get_version_and_free_space()
@@ -3176,13 +3164,15 @@ async fn run_instance_connectivity_test(
                 let global_proxy = system_proxy_opt(&state);
                 let proxy =
                     crate::state::resolve_plugin_effective_proxy(&inst, global_proxy.as_deref());
+                let effective_insecure_tls =
+                    inst.insecure_tls || parse_loose_bool(&extra_str(&inst, "insecure_tls"));
                 let dl = TransmissionClient::new(
                     "test-tr",
                     &inst.base_url,
                     &inst.username,
                     &inst.password,
                 )
-                .with_defaults(extra_str(&inst, "default_save_path"), inst.insecure_tls)
+                .with_defaults(extra_str(&inst, "default_save_path"), effective_insecure_tls)
                 .with_proxy(proxy.as_deref());
                 dl.get_version_and_free_space()
                     .await
@@ -3427,6 +3417,7 @@ async fn resolve_p115_cookie_account_name(
     fallback.trim().to_owned()
 }
 
+#[cfg(test)]
 fn map_open115_qr_status(raw_status: i64) -> &'static str {
     match raw_status {
         0 => "pending",
@@ -3881,53 +3872,60 @@ async fn poll_auth_flow_impl(
                     return api_err(StatusCode::NOT_FOUND, "open115 qr session not found or expired");
                 };
                 let client = state.open_anon_client().with_client_id(&entry.client_id);
-                let st_val = match client
-                    .qrcode_status(&entry.session.uid, entry.session.time, &entry.session.sign)
+                // Match Go `drivers/115/actions.go` & `/api/115open/qrcode/status`: poll PKCE
+                // deviceCodeToToken directly so confirmed scans return tokens cleanly without
+                // relying on the fragile legacy QR status endpoint.
+                match client
+                    .qrcode_result(&entry.session.uid, &entry.session.code_verifier)
                     .await
                 {
-                    Ok(v) => v,
-                    Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-                };
-                let raw_status = st_val
-                    .pointer("/data/status")
-                    .or_else(|| st_val.get("status"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                if raw_status == 2 {
-                    match client
-                        .device_code_to_token(&entry.session.uid, &entry.session.code_verifier)
-                        .await
-                    {
-                        Ok(bundle) => {
-                            OPEN115_AUTH_SESSIONS.remove(sid);
-                            api_ok(json!({
-                                "session_id": sid,
-                                "status": "completed",
-                                "raw_status": 2,
-                                "result": {
-                                    "access_token": bundle.access_token,
-                                    "refresh_token": bundle.refresh_token,
-                                    "expires_in": bundle.expires_in,
-                                },
-                                "data": {
-                                    "access_token": bundle.access_token,
-                                    "refresh_token": bundle.refresh_token,
-                                    "expires_in": bundle.expires_in,
-                                }
-                            }))
-                        }
-                        Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
-                    }
-                } else {
-                    let status_str = map_open115_qr_status(raw_status);
-                    if raw_status < 0 {
+                    Ok(res) if res.status == "success" && !res.access_token.is_empty() => {
                         OPEN115_AUTH_SESSIONS.remove(sid);
+                        api_ok(json!({
+                            "session_id": sid,
+                            "status": "completed",
+                            "raw_status": 2,
+                            "result": {
+                                "access_token": res.access_token,
+                                "refresh_token": res.refresh_token,
+                                "expires_in": res.expires_in,
+                                "expires_at": res.expires_at,
+                                "open_id": res.open_id,
+                            },
+                            "data": {
+                                "access_token": res.access_token,
+                                "refresh_token": res.refresh_token,
+                                "expires_in": res.expires_in,
+                                "expires_at": res.expires_at,
+                                "open_id": res.open_id,
+                            }
+                        }))
                     }
-                    api_ok(json!({
+                    Ok(res) if res.status == "expired" => {
+                        OPEN115_AUTH_SESSIONS.remove(sid);
+                        api_ok(json!({
+                            "session_id": sid,
+                            "status": "expired",
+                            "raw_status": -1,
+                            "message": res.message,
+                        }))
+                    }
+                    Ok(res) if res.status == "canceled" => {
+                        OPEN115_AUTH_SESSIONS.remove(sid);
+                        api_ok(json!({
+                            "session_id": sid,
+                            "status": "canceled",
+                            "raw_status": -2,
+                            "message": res.message,
+                        }))
+                    }
+                    Ok(res) => api_ok(json!({
                         "session_id": sid,
-                        "status": status_str,
-                        "raw_status": raw_status,
-                    }))
+                        "status": "pending",
+                        "raw_status": 0,
+                        "message": res.message,
+                    })),
+                    Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
                 }
             } else {
                 // 115 Cookie QR status (honors auto_complete matching Go drivers/115/actions.go)
@@ -8587,7 +8585,11 @@ async fn run_instance_diagnose(state: AppState, instance_id: &str) -> Response {
                 return map_hex_error_response(e);
             }
             if ext_snap.category == "source" {
-                return match client.source_diagnose(&inst.id).await {
+                let res = client.source_diagnose(&inst.id).await;
+                if !inst.enabled {
+                    let _ = client.delete_instance(&inst.id).await;
+                }
+                return match res {
                     Ok(d) => api_ok(json!({
                         "ok": d.ok,
                         "instance_id": instance_id,
@@ -8600,6 +8602,9 @@ async fn run_instance_diagnose(state: AppState, instance_id: &str) -> Response {
                     })),
                     Err(e) => map_hex_error_response(e),
                 };
+            }
+            if !inst.enabled {
+                let _ = client.delete_instance(&inst.id).await;
             }
         }
         let hint = inst.plugin_type.clone();

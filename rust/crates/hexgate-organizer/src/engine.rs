@@ -409,6 +409,27 @@ impl InboxScanCache {
         }
     }
 
+    pub fn evict_paths_any_root(&self, driver_name: &str, mutated_paths: &[String]) {
+        if mutated_paths.is_empty() {
+            return;
+        }
+        let prefix = format!("{}|", driver_name.trim());
+        let norm_targets: Vec<String> = mutated_paths
+            .iter()
+            .map(|p| normalize_cloud_path(p))
+            .collect();
+        for mut entry in self.entries.iter_mut() {
+            if entry.key().starts_with(&prefix) {
+                entry.value_mut().files.retain(|f| {
+                    let fp = normalize_cloud_path(&f.path);
+                    !norm_targets
+                        .iter()
+                        .any(|t| fp == *t || fp.starts_with(&format!("{t}/")))
+                });
+            }
+        }
+    }
+
     pub fn invalidate(&self, driver_name: &str, source_path: &str) {
         self.entries.remove(&Self::key(driver_name, source_path));
     }
@@ -634,14 +655,39 @@ impl OrganizerEngine {
         };
 
         // Collect valid video files (strictly applying selective `only_source_paths`/`only_source_ids` first!)
+        // Also track full-subtree video counts and protected/excluded descendants across ALL scanned
+        // files (before filtering) so MoveRoot NEVER sweeps sibling subdirectories or unselected files.
         let require_episode_plan_match =
             is_locked_hint && !has_snapshot_id && !has_explicit_scope && has_episode_plan_scope;
         let allow_episode_plan_bare_basename = !require_episode_plan_match;
+        let mut subtree_video_counts: HashMap<String, usize> = HashMap::new();
+        let mut subtree_unsafe_dirs: HashSet<String> = HashSet::new();
         let mut candidate_files: Vec<VfsFile> = Vec::new();
         for file in files {
             if file.is_dir {
                 continue;
             }
+            let file_is_video = is_video_file(&file.name);
+            let mut mark_ancestors = |mark_video: bool, mark_unsafe: bool| {
+                let mut cur = Path::new(&file.path).parent();
+                while let Some(p) = cur {
+                    let anc = normalize_cloud_path(&p.to_string_lossy());
+                    if anc == "/" || anc == src_norm {
+                        break;
+                    }
+                    if mark_video {
+                        *subtree_video_counts.entry(anc.clone()).or_insert(0) += 1;
+                    }
+                    if mark_unsafe {
+                        subtree_unsafe_dirs.insert(anc);
+                    }
+                    cur = p.parent();
+                }
+            };
+            if file_is_video {
+                mark_ancestors(true, false);
+            }
+
             if selective_mode
                 && !matches_cloud_source_filter(
                     &file,
@@ -649,6 +695,7 @@ impl OrganizerEngine {
                     norm_only_ids.as_ref(),
                 )
             {
+                mark_ancestors(false, true);
                 continue;
             }
             if require_episode_plan_match
@@ -660,20 +707,23 @@ impl OrganizerEngine {
                     )
                     .is_some_and(|row| row.selected)
             {
+                mark_ancestors(false, true);
                 continue;
             }
             if !protected_tops.is_empty()
                 && let Some(top) = top_level_segment_under(&src_norm, &file.path)
                 && protected_tops.contains(top)
             {
+                mark_ancestors(false, true);
                 report.skipped += 1;
                 continue;
             }
-            if !is_video_file(&file.name) {
+            if !file_is_video {
                 report.skipped += 1;
                 continue;
             }
             if min_bytes > 0 && file.size > 0 && file.size < min_bytes {
+                mark_ancestors(false, true);
                 report.skipped += 1;
                 continue;
             }
@@ -690,10 +740,14 @@ impl OrganizerEngine {
             h.effective_context().validate_files(&paths)?;
         }
 
-        // Load active pending share-transfer snapshots (hinted snapshot or unhinted non-pipeline snapshots)
-        let active_snapshots = self
-            .load_active_share_transfer_snapshots(&src_norm, options.task_index, hint)
-            .await?;
+        // Load active pending share-transfer snapshots (hinted snapshot or unhinted non-pipeline snapshots).
+        // Avoid auto-binding unrelated pending snapshots during unhinted selective subset runs.
+        let active_snapshots = if selective_mode && hint.is_none() {
+            Vec::new()
+        } else {
+            self.load_active_share_transfer_snapshots(&src_norm, options.task_index, hint)
+                .await?
+        };
         let mut snapshot_top_share_codes: HashMap<String, String> = HashMap::new();
         for snap in &active_snapshots {
             for name in decode_snapshot_top_levels(&snap.top_level_json) {
@@ -818,16 +872,6 @@ impl OrganizerEngine {
                         .await;
                 }
             }
-        }
-
-        // Count videos per immediate parent dir to detect single-work movie MoveRoot opportunities
-        let mut dir_video_counts: HashMap<String, usize> = HashMap::new();
-        for f in &candidate_files {
-            let parent = Path::new(&f.path)
-                .parent()
-                .map(|p| normalize_cloud_path(&p.to_string_lossy()))
-                .unwrap_or_else(|| "/".to_owned());
-            *dir_video_counts.entry(parent).or_insert(0) += 1;
         }
 
         // Parse + apply LockedMediaContext + 3-coordinate EpisodePlan overrides
@@ -1132,7 +1176,8 @@ impl OrganizerEngine {
                 && src_parent != src_norm
                 && src_parent != "/"
                 && !is_generic_container_dir(src_parent_name)
-                && dir_video_counts.get(&src_parent).copied().unwrap_or(0) == 1;
+                && subtree_video_counts.get(&src_parent).copied().unwrap_or(0) == 1
+                && !subtree_unsafe_dirs.contains(&src_parent);
 
             let move_root_dest_category = if can_move_root {
                 Path::new(&target_dir)
@@ -1177,7 +1222,7 @@ impl OrganizerEngine {
                         &share_dedup_evict_paths,
                     );
                 }
-                if !active_snapshots.is_empty() && report.failed == 0 {
+                if !active_snapshots.is_empty() && report.failed == 0 && report.needs_review == 0 {
                     for snap in &active_snapshots {
                         let _ = self
                             .store
@@ -1199,8 +1244,8 @@ impl OrganizerEngine {
         // - Single-work movie `MoveRoot` / directory merge optimization
         // - SHA1/size duplicate cleanup & `overwrite_existing` replacement
         // - 2s 115 move throttle between multi-directory moves
-        // - Path-keyed ID tracking (Local/WebDAV)
-        let path_keyed_driver = matches!(driver.kind(), VfsKind::Local | VfsKind::WebDav);
+        // - Path-keyed ID tracking (Local/WebDAV/OpenList)
+        let path_keyed_driver = driver.kind().is_path_keyed();
         let mut dir_cache: HashMap<String, String> = HashMap::new();
         let mut target_entries_cache: HashMap<String, HashMap<String, VfsFile>> = HashMap::new();
         let mut failed_reasons: HashMap<String, String> = HashMap::new();
@@ -1387,6 +1432,7 @@ impl OrganizerEngine {
         }
 
         if !report.cancelled {
+            let mut fatal_aborted = false;
             if path_keyed_driver {
                 for (idx, dst_dir_id) in prepared {
                     if is_cancelled(cancel_ref) {
@@ -1407,6 +1453,10 @@ impl OrganizerEngine {
                         let msg = format!("洗版覆盖删除旧文件失败: {e}");
                         report.errors.push(msg.clone());
                         failed_reasons.insert(item.file.id.clone(), msg);
+                        if is_fatal_cloud_err(&e) {
+                            fatal_aborted = true;
+                            break;
+                        }
                         continue;
                     }
                     if item.file.name != item.target_name {
@@ -1416,6 +1466,10 @@ impl OrganizerEngine {
                             let msg = format!("rename {}: {e}", item.file.name);
                             report.errors.push(msg.clone());
                             failed_reasons.insert(item.file.id.clone(), msg);
+                            if is_fatal_cloud_err(&e) {
+                                fatal_aborted = true;
+                                break;
+                            }
                             continue;
                         }
                         let parent = Path::new(&current_id)
@@ -1439,6 +1493,10 @@ impl OrganizerEngine {
                         let msg = format!("洗版覆盖删除旧文件失败: {e}");
                         report.errors.push(msg.clone());
                         failed_reasons.insert(item.file.id.clone(), msg);
+                        if is_fatal_cloud_err(&e) {
+                            fatal_aborted = true;
+                            break;
+                        }
                         continue;
                     }
                     if src_parent != normalize_cloud_path(&dst_dir_id)
@@ -1447,6 +1505,10 @@ impl OrganizerEngine {
                         let msg = format!("move to {dst_dir_id}: {e}");
                         report.errors.push(msg.clone());
                         failed_reasons.insert(item.file.id.clone(), msg);
+                        if is_fatal_cloud_err(&e) {
+                            fatal_aborted = true;
+                            break;
+                        }
                         continue;
                     }
                     succeeded_indices.insert(idx);
@@ -1477,6 +1539,7 @@ impl OrganizerEngine {
                                 report.errors.push(msg.clone());
                                 failed_reasons.insert(item.file.id.clone(), msg);
                                 if is_fatal_cloud_err(&e) {
+                                    fatal_aborted = true;
                                     break;
                                 }
                                 continue;
@@ -1502,136 +1565,154 @@ impl OrganizerEngine {
                     }
                 }
                 let mut renamed_indices: HashSet<usize> = HashSet::new();
-                for chunk in renames.chunks(BATCH_RENAME_CHUNK) {
-                    if is_cancelled(cancel_ref) {
-                        report.cancelled = true;
-                        break;
-                    }
-                    let chunk_map: HashMap<String, String> = chunk
-                        .iter()
-                        .map(|(_, fid, name)| (fid.clone(), name.clone()))
-                        .collect();
-                    if let Err(e) = driver.batch_rename(&chunk_map).await {
-                        let msg = format!("batch_rename: {e}");
-                        report.errors.push(msg.clone());
-                        for (_, fid, _) in chunk {
-                            failed_reasons.insert(fid.clone(), msg.clone());
-                        }
-                        if is_fatal_cloud_err(&e) {
+                if !fatal_aborted && !report.cancelled {
+                    for chunk in renames.chunks(BATCH_RENAME_CHUNK) {
+                        if is_cancelled(cancel_ref) {
+                            report.cancelled = true;
                             break;
                         }
-                    } else {
-                        for (idx, _, _) in chunk {
-                            renamed_indices.insert(*idx);
-                        }
-                    }
-                }
-                for (idx, dst_dir_id) in in_place_renamed {
-                    if is_cancelled(cancel_ref) {
-                        report.cancelled = true;
-                        break;
-                    }
-                    let item = &report.items[idx];
-                    if failed_reasons.contains_key(&item.file.id) {
-                        continue;
-                    }
-                    let needed_rename = item.file.name != item.target_name;
-                    if needed_rename && !renamed_indices.contains(&idx) {
-                        continue;
-                    }
-                    if let Some(old_id) = deferred_overwrites.get(&idx)
-                        && let Err(e) = driver.delete_files(std::slice::from_ref(old_id)).await
-                    {
-                        let msg = format!("洗版覆盖删除旧文件失败: {e}");
-                        report.errors.push(msg.clone());
-                        failed_reasons.insert(item.file.id.clone(), msg);
-                        continue;
-                    }
-                    succeeded_indices.insert(idx);
-                    succeeded_parent_ids.insert(idx, dst_dir_id);
-                    mutated_paths.push(item.file.path.clone());
-                    report
-                        .strm_paths
-                        .push(normalize_cloud_path(&item.target_path));
-                }
-                for dst_id in move_dir_order {
-                    if is_cancelled(cancel_ref) {
-                        report.cancelled = true;
-                        break;
-                    }
-                    let entries = &moves_by_dir[&dst_id];
-                    let pending: Vec<&(usize, String, String, String)> = entries
-                        .iter()
-                        .filter(|(idx, fid, _, _)| {
-                            if failed_reasons.contains_key(fid) {
-                                return false;
+                        let chunk_map: HashMap<String, String> = chunk
+                            .iter()
+                            .map(|(_, fid, name)| (fid.clone(), name.clone()))
+                            .collect();
+                        if let Err(e) = driver.batch_rename(&chunk_map).await {
+                            let msg = format!("batch_rename: {e}");
+                            report.errors.push(msg.clone());
+                            for (_, fid, _) in chunk {
+                                failed_reasons.insert(fid.clone(), msg.clone());
                             }
-                            let item = &report.items[*idx];
-                            item.file.name == item.target_name || renamed_indices.contains(idx)
-                        })
-                        .collect();
-                    if pending.is_empty() {
-                        continue;
+                            if is_fatal_cloud_err(&e) {
+                                fatal_aborted = true;
+                                break;
+                            }
+                        } else {
+                            for (idx, _, _) in chunk {
+                                renamed_indices.insert(*idx);
+                            }
+                        }
                     }
-                    // 2s 115 move throttle between move RPCs
-                    if move_calls_made > 0
-                        && driver.kind() == VfsKind::P115
-                        && !self.move_throttle.is_zero()
-                    {
-                        tokio::time::sleep(self.move_throttle).await;
+                }
+                if !fatal_aborted && !report.cancelled {
+                    for (idx, dst_dir_id) in in_place_renamed {
                         if is_cancelled(cancel_ref) {
                             report.cancelled = true;
                             break;
                         }
-                    }
-                    let mut ready_to_move: Vec<&(usize, String, String, String)> =
-                        Vec::with_capacity(pending.len());
-                    for entry in pending {
-                        let (idx, fid, _, _) = entry;
-                        if is_cancelled(cancel_ref) {
-                            report.cancelled = true;
-                            break;
+                        let item = &report.items[idx];
+                        if failed_reasons.contains_key(&item.file.id) {
+                            continue;
                         }
-                        if let Some(old_id) = deferred_overwrites.get(idx)
+                        let needed_rename = item.file.name != item.target_name;
+                        if needed_rename && !renamed_indices.contains(&idx) {
+                            continue;
+                        }
+                        if let Some(old_id) = deferred_overwrites.get(&idx)
                             && let Err(e) = driver.delete_files(std::slice::from_ref(old_id)).await
                         {
                             let msg = format!("洗版覆盖删除旧文件失败: {e}");
                             report.errors.push(msg.clone());
-                            failed_reasons.insert(fid.clone(), msg);
+                            failed_reasons.insert(item.file.id.clone(), msg);
                             if is_fatal_cloud_err(&e) {
+                                fatal_aborted = true;
                                 break;
                             }
                             continue;
                         }
-                        ready_to_move.push(entry);
+                        succeeded_indices.insert(idx);
+                        succeeded_parent_ids.insert(idx, dst_dir_id);
+                        mutated_paths.push(item.file.path.clone());
+                        report
+                            .strm_paths
+                            .push(normalize_cloud_path(&item.target_path));
                     }
-                    if ready_to_move.is_empty() {
-                        continue;
-                    }
-                    let pending_ids: Vec<String> = ready_to_move
-                        .iter()
-                        .map(|(_, fid, _, _)| fid.clone())
-                        .collect();
-                    if let Err(e) = driver.move_files(&dst_id, &pending_ids).await {
-                        let msg = format!("move to {dst_id}: {e}");
-                        report.errors.push(msg.clone());
-                        for fid in pending_ids {
-                            failed_reasons.insert(fid, msg.clone());
-                        }
-                        if is_fatal_cloud_err(&e) {
+                }
+                if !fatal_aborted && !report.cancelled {
+                    for dst_id in move_dir_order {
+                        if is_cancelled(cancel_ref) {
+                            report.cancelled = true;
                             break;
                         }
-                    } else {
-                        move_calls_made += 1;
-                        for (idx, _, orig_path, target_path) in ready_to_move {
-                            succeeded_indices.insert(*idx);
-                            succeeded_parent_ids.insert(*idx, dst_id.clone());
-                            mutated_paths.push(orig_path.clone());
-                            report.strm_paths.push(target_path.clone());
+                        let entries = &moves_by_dir[&dst_id];
+                        let pending: Vec<&(usize, String, String, String)> = entries
+                            .iter()
+                            .filter(|(idx, fid, _, _)| {
+                                if failed_reasons.contains_key(fid) {
+                                    return false;
+                                }
+                                let item = &report.items[*idx];
+                                item.file.name == item.target_name || renamed_indices.contains(idx)
+                            })
+                            .collect();
+                        if pending.is_empty() {
+                            continue;
+                        }
+                        // 2s 115 move throttle between move RPCs
+                        if move_calls_made > 0
+                            && driver.kind() == VfsKind::P115
+                            && !self.move_throttle.is_zero()
+                        {
+                            tokio::time::sleep(self.move_throttle).await;
+                            if is_cancelled(cancel_ref) {
+                                report.cancelled = true;
+                                break;
+                            }
+                        }
+                        let mut ready_to_move: Vec<&(usize, String, String, String)> =
+                            Vec::with_capacity(pending.len());
+                        for entry in pending {
+                            let (idx, fid, _, _) = entry;
+                            if is_cancelled(cancel_ref) {
+                                report.cancelled = true;
+                                break;
+                            }
+                            if let Some(old_id) = deferred_overwrites.get(idx)
+                                && let Err(e) =
+                                    driver.delete_files(std::slice::from_ref(old_id)).await
+                            {
+                                let msg = format!("洗版覆盖删除旧文件失败: {e}");
+                                report.errors.push(msg.clone());
+                                failed_reasons.insert(fid.clone(), msg);
+                                if is_fatal_cloud_err(&e) {
+                                    fatal_aborted = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            ready_to_move.push(entry);
+                        }
+                        if fatal_aborted || report.cancelled {
+                            break;
+                        }
+                        if ready_to_move.is_empty() {
+                            continue;
+                        }
+                        let pending_ids: Vec<String> = ready_to_move
+                            .iter()
+                            .map(|(_, fid, _, _)| fid.clone())
+                            .collect();
+                        if let Err(e) = driver.move_files(&dst_id, &pending_ids).await {
+                            let msg = format!("move to {dst_id}: {e}");
+                            report.errors.push(msg.clone());
+                            for fid in pending_ids {
+                                failed_reasons.insert(fid, msg.clone());
+                            }
+                            if is_fatal_cloud_err(&e) {
+                                fatal_aborted = true;
+                                break;
+                            }
+                        } else {
+                            move_calls_made += 1;
+                            for (idx, _, orig_path, target_path) in ready_to_move {
+                                succeeded_indices.insert(*idx);
+                                succeeded_parent_ids.insert(*idx, dst_id.clone());
+                                mutated_paths.push(orig_path.clone());
+                                report.strm_paths.push(target_path.clone());
+                            }
                         }
                     }
                 }
             }
+            let _ = fatal_aborted;
         }
 
         if !share_dedup_evict_paths.is_empty() {
@@ -1791,7 +1872,7 @@ impl OrganizerEngine {
         }
 
         if !report.cancelled && !active_snapshots.is_empty() {
-            if report.failed == 0 {
+            if report.failed == 0 && report.needs_review == 0 {
                 if !share_snapshot_kept_files.is_empty() {
                     let records: Vec<ShareTransferOriginalNameRow> = share_snapshot_kept_files
                         .iter()
@@ -1822,7 +1903,7 @@ impl OrganizerEngine {
                         )
                         .await;
                 }
-            } else {
+            } else if report.failed > 0 {
                 for snap in &active_snapshots {
                     let _ = self.store.fail_share_transfer_snapshot(snap.id).await;
                 }
@@ -1923,27 +2004,19 @@ impl OrganizerEngine {
             .unwrap_or("")
             .to_owned();
 
-        // 1. Rename primary video inside source dir first if needed
-        let mut video_id = item.file.id.clone();
-        if item.file.name != item.target_name {
-            let mut rename_map = HashMap::new();
-            rename_map.insert(video_id.clone(), item.target_name.clone());
-            driver.batch_rename(&rename_map).await?;
-            if path_keyed_driver {
-                video_id = normalize_cloud_path(&format!("{src_dir_path}/{}", item.target_name));
-            }
-        }
-
-        // 2. Ensure parent category directory exists
+        // 1. Ensure parent category directory exists and check target existence/conflicts
+        //    BEFORE mutating `src_dir` or renaming the source video.
         let (cat_dir_id, _) =
             ensure_cloud_dir(driver, dir_cache, &item.move_root_dest_category).await?;
 
-        // 3. Check whether target movie folder already exists -> merge or move whole root!
+        let mut video_id = item.file.id.clone();
+
+        // 2. Check whether target movie folder already exists -> merge or move whole root!
         if let Ok(existing_dir) = driver.get_dir_by_path(&target_dir_norm).await
             && existing_dir.is_dir
             && existing_dir.id != src_dir.id
         {
-            // Target directory already exists -> check conflict on primary video and merge children!
+            // Target directory already exists -> check conflict on primary video BEFORE mutating source!
             let existing_entries = driver.list_dir(&existing_dir.id).await.unwrap_or_default();
             if let Some(existing_video) = existing_entries
                 .iter()
@@ -1973,6 +2046,16 @@ impl OrganizerEngine {
                     )));
                 }
             }
+            // Safe to rename primary video inside source dir now that target conflict is resolved.
+            if item.file.name != item.target_name {
+                let mut rename_map = HashMap::new();
+                rename_map.insert(video_id.clone(), item.target_name.clone());
+                driver.batch_rename(&rename_map).await?;
+                if path_keyed_driver {
+                    video_id = normalize_cloud_path(&format!("{src_dir_path}/{}", item.target_name));
+                }
+            }
+            let _ = video_id;
             let children = driver.list_dir(&src_dir.id).await?;
             let child_ids: Vec<String> = children.into_iter().map(|c| c.id).collect();
             if !child_ids.is_empty() {
@@ -1985,10 +2068,25 @@ impl OrganizerEngine {
                 driver.move_files(&existing_dir.id, &child_ids).await?;
                 *move_calls_made += 1;
             }
+            // Remove now-empty source folder after clean merge so inbox isn't littered with empty shells.
+            if driver
+                .list_dir(&src_dir.id)
+                .await
+                .map(|rem| rem.is_empty())
+                .unwrap_or(false)
+            {
+                let _ = driver.delete_files(std::slice::from_ref(&src_dir.id)).await;
+            }
             return Ok(MoveRootOutcome::Moved(existing_dir.id));
         }
 
-        // Target directory does NOT exist -> rename source dir to `Title (Year)` and move whole dir!
+        // Target directory does NOT exist -> rename primary video inside source dir, rename
+        // source dir to `Title (Year)`, and move whole dir!
+        if item.file.name != item.target_name {
+            let mut rename_map = HashMap::new();
+            rename_map.insert(video_id.clone(), item.target_name.clone());
+            driver.batch_rename(&rename_map).await?;
+        }
         let mut dir_id = src_dir.id.clone();
         if src_dir.name != target_dir_name && !target_dir_name.is_empty() {
             let mut rename_dir = HashMap::new();
@@ -2344,42 +2442,31 @@ impl OrganizerEngine {
         // 2. Human correction memory (normalized via Stage 1B `normalize_organizer_correction_title`)
         let norm_title = normalize_organizer_correction_title(&parsed.title);
         let parsed_year = parsed.year.unwrap_or(0) as i64;
-        if !norm_title.is_empty() {
-            let corr_hit = match self
+        if !norm_title.is_empty()
+            && let Ok(Some(corr)) = self
                 .store
                 .find_organizer_correction(&norm_title, parsed_year, media_type)
                 .await
-            {
-                Ok(Some(c)) => Some(c),
-                _ if parsed_year != 0 => self
-                    .store
-                    .find_organizer_correction(&norm_title, 0, media_type)
+        {
+            if self.tmdb.is_configured()
+                && corr.corrected_tmdb_id > 0
+                && let Ok(Some(mut m)) = self
+                    .tmdb
+                    .get_by_id(media_type, corr.corrected_tmdb_id)
                     .await
-                    .ok()
-                    .flatten(),
-                _ => None,
-            };
-            if let Some(corr) = corr_hit {
-                if self.tmdb.is_configured()
-                    && corr.corrected_tmdb_id > 0
-                    && let Ok(Some(mut m)) = self
-                        .tmdb
-                        .get_by_id(media_type, corr.corrected_tmdb_id)
-                        .await
-                {
-                    m.confidence = CONFIDENCE_CORRECTION.to_owned();
-                    return Ok(Some(m));
-                }
-                return Ok(Some(TmdbMatch {
-                    tmdb_id: corr.corrected_tmdb_id,
-                    title: corr.corrected_title,
-                    original_title: parsed.title.clone(),
-                    year: parsed.year,
-                    media_type: media_type.to_owned(),
-                    confidence: CONFIDENCE_CORRECTION.to_owned(),
-                    ..Default::default()
-                }));
+            {
+                m.confidence = CONFIDENCE_CORRECTION.to_owned();
+                return Ok(Some(m));
             }
+            return Ok(Some(TmdbMatch {
+                tmdb_id: corr.corrected_tmdb_id,
+                title: corr.corrected_title,
+                original_title: parsed.title.clone(),
+                year: parsed.year,
+                media_type: media_type.to_owned(),
+                confidence: CONFIDENCE_CORRECTION.to_owned(),
+                ..Default::default()
+            }));
         }
 
         // 3. Explicit `{tmdb-123}` / `[tmdbid=123]` tag in filename or parent path
@@ -2677,6 +2764,26 @@ impl OrganizerEngine {
         } else {
             "movie".to_owned()
         };
+        if media_type != "movie" && media_type != "tv" {
+            return Err(HexError::InvalidInput(format!(
+                "类型必须是 movie 或 tv: {media_type}"
+            )));
+        }
+        if media_type == "tv" {
+            if parsed.season.is_none() && rec.season > 0 {
+                parsed.season = Some(rec.season as i32);
+            }
+            if parsed.episode.unwrap_or(0) <= 0 {
+                if rec.episode > 0 {
+                    parsed.episode = Some(rec.episode as i32);
+                    if parsed.season.is_none() {
+                        parsed.season = Some(if rec.season > 0 { rec.season as i32 } else { 1 });
+                    }
+                } else {
+                    return Err(HexError::InvalidInput("剧集必须填写集数".into()));
+                }
+            }
+        }
 
         let tmdb_match = if self.tmdb.is_configured() && req.tmdb_id > 0 {
             match self.tmdb.get_by_id(&media_type, req.tmdb_id).await {
@@ -2785,11 +2892,24 @@ impl OrganizerEngine {
             .filter(|&s| s > 0)
             .unwrap_or(rec.file_size);
 
-        // 2. Remote directory ensure -> rename -> move
+        // 2. Remote directory ensure -> collision check -> rename -> move
         if !file_id.trim().is_empty() {
-            let path_keyed = matches!(driver.kind(), VfsKind::Local | VfsKind::WebDav);
+            let path_keyed = driver.kind().is_path_keyed();
             let mut dir_cache = HashMap::new();
             let (dst_dir_id, _) = ensure_cloud_dir(&driver, &mut dir_cache, &new_dir).await?;
+            if let Ok(Some(existing)) = driver.search_file_in_dir(&dst_dir_id, &new_name).await
+                && !existing.is_dir
+                && existing.id != file_id
+            {
+                let same_sha1 = !existing.sha1.trim().is_empty()
+                    && !file_sha1.trim().is_empty()
+                    && existing.sha1.trim().eq_ignore_ascii_case(file_sha1.trim());
+                if !same_sha1 {
+                    return Err(HexError::InvalidInput(format!(
+                        "目标路径已存在不同文件: {new_target}"
+                    )));
+                }
+            }
             if new_name != current_remote_name {
                 let mut rename_map = HashMap::new();
                 rename_map.insert(file_id.clone(), new_name.clone());
@@ -2816,7 +2936,8 @@ impl OrganizerEngine {
                 }
             }
 
-            // Sync `remote_file_cache` so future Emby delete / wash / reorganize always sees the moved file
+            // Sync `remote_file_cache`, `path_pickcode`, and `inbox_cache` so future Emby delete /
+            // 302 playback / inbox scans always reflect the moved path.
             self.sync_remote_file_cache_after_move(
                 driver.account_name(),
                 &old_path,
@@ -2831,6 +2952,27 @@ impl OrganizerEngine {
                 &file_sha1,
             )
             .await;
+            let old_norm = normalize_cloud_path(&old_path);
+            let new_norm = normalize_cloud_path(&new_target);
+            if old_norm != "/" && old_norm != new_norm {
+                let _ = self.store.delete_path_pickcode_by_path(&old_norm).await;
+            }
+            if new_norm != "/" && !pick_code.trim().is_empty() {
+                let binding_gen = self
+                    .store
+                    .get_binding_generation_high_water()
+                    .await
+                    .unwrap_or(1)
+                    .max(1);
+                let _ = self
+                    .store
+                    .upsert_path_pickcodes_batch(&[(new_norm, pick_code.clone())], binding_gen)
+                    .await;
+            }
+            if !old_path.trim().is_empty() {
+                self.inbox_cache
+                    .evict_paths_any_root(driver.account_name(), std::slice::from_ref(&old_path));
+            }
         }
 
         // 3. DB update (`status = "success"`, aligned with Go) + `organizer_record_metas`
@@ -2840,15 +2982,21 @@ impl OrganizerEngine {
         let final_year = tmdb_match.year.map(|y| y as i64).unwrap_or(rec.tmdb_year);
 
         self.store
-            .update_organizer_record_reorganized(
+            .update_organizer_record_reorganized_full(
                 record_id,
+                &media_type,
                 &new_target,
                 &new_name,
                 &new_target,
                 req.tmdb_id,
                 &final_title,
+                final_year,
                 season_i64,
                 episode_i64,
+                &file_id,
+                &pick_code,
+                &file_sha1,
+                file_size,
                 "success",
                 "手动重新整理完成",
             )
@@ -2859,7 +3007,7 @@ impl OrganizerEngine {
             .upsert_organizer_record_meta(record_id, CONFIDENCE_LOCKED, "", 0)
             .await;
 
-        // 4. Write manual correction memory for future runs
+        // 4. Write manual correction memory for future runs (keyed by parsed source year)
         let corr_title = if !parsed.title.trim().is_empty() {
             parsed.title.as_str()
         } else {
@@ -2868,7 +3016,7 @@ impl OrganizerEngine {
         let _ = self
             .save_manual_correction(
                 corr_title,
-                rec.tmdb_year,
+                parsed.year.unwrap_or(0) as i64,
                 &media_type,
                 rec.tmdb_id,
                 req.tmdb_id,
@@ -3078,9 +3226,10 @@ async fn ensure_cloud_dir(
     cache: &mut HashMap<String, String>,
     remote_path: &str,
 ) -> Result<(String, bool)> {
-    let root_id = match driver.kind() {
-        VfsKind::Local | VfsKind::WebDav => "/",
-        _ => "0",
+    let root_id = if driver.kind().is_path_keyed() {
+        "/"
+    } else {
+        "0"
     };
     let norm = normalize_cloud_path(remote_path);
     if let Some(id) = cache.get(&norm) {

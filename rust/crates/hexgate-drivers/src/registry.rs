@@ -108,6 +108,9 @@ impl DriverRegistry {
     }
 
     pub fn default_115(&self) -> Option<Arc<dyn StorageDriver>> {
+        if let Some(primary) = self.get("115") {
+            return Some(primary);
+        }
         self.drivers
             .iter()
             .find(|e| e.value().kind() == VfsKind::P115)

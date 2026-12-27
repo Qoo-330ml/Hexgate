@@ -1169,7 +1169,18 @@ impl Pool115 {
                 cfg.api_qps,
                 cfg.download_qps,
                 item.daily_budget,
-            )?;
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(
+                        account = %item.name,
+                        is_guest = item.is_guest,
+                        error = %e,
+                        "skipping invalid 115 cookie account during pool sync_config"
+                    );
+                    continue;
+                }
+            };
             driver.set_cookie_failure_hook(Some(driver_hook.clone()));
             let account_key = driver.quota_key().to_owned();
             let vip_expire_at = self.lookup_known_vip_expire(&item.name, &account_key, &driver);

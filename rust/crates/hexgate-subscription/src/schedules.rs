@@ -68,10 +68,10 @@ pub fn compute_movie_search_phase(
         grace_days
     };
     let trimmed = release_date.trim();
-    if trimmed.len() < 10 {
+    let Some(date_str) = trimmed.get(..10) else {
         return (MovieSearchPhase::Active, Some(now + ChronoDuration::hours(24)));
-    }
-    let Ok(rd) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d") else {
+    };
+    let Ok(rd) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
         return (MovieSearchPhase::Active, Some(now + ChronoDuration::hours(24)));
     };
     let rd_utc = rd.and_hms_opt(0, 0, 0).unwrap().and_utc();
@@ -114,7 +114,10 @@ pub fn schedule_next_search_at(
             Some(now)
         };
     }
-    let Ok(parsed) = NaiveDate::parse_from_str(&trimmed[..trimmed.len().min(10)], "%Y-%m-%d") else {
+    let Some(date_str) = trimmed.get(..10) else {
+        return Some(now);
+    };
+    let Ok(parsed) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
         return Some(now);
     };
     let air_utc = parsed.and_hms_opt(0, 0, 0).unwrap().and_utc();
@@ -248,8 +251,9 @@ pub async fn sync_schedule_obligations(
         if air_date.is_empty() {
             continue;
         }
-        let air_at = NaiveDate::parse_from_str(&air_date[..air_date.len().min(10)], "%Y-%m-%d")
-            .ok()
+        let air_at = air_date
+            .get(..10)
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
             .and_then(|d| d.and_hms_opt(0, 0, 0))
             .map(|dt| dt.and_utc().to_rfc3339());
         let status = if w.status == "fulfilled" {

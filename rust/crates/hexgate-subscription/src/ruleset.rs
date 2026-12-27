@@ -523,8 +523,12 @@ pub fn evaluate_rule_set_for_media(
         let is_movie = media_kind.eq_ignore_ascii_case("movie");
         let is_tv = media_kind.eq_ignore_ascii_case("tv");
 
+        let is_unknown_count_season_pack =
+            is_tv && parsed.is_season_pack && parsed.episodes.is_empty() && parsed.max_episode_hint <= 1;
         let effective_gb = if is_tv && parsed.episodes.len() > 1 {
             raw_gb / (parsed.episodes.len() as f64)
+        } else if is_tv && parsed.is_season_pack && parsed.episodes.is_empty() && parsed.max_episode_hint > 1 {
+            raw_gb / (parsed.max_episode_hint as f64)
         } else {
             raw_gb
         };
@@ -539,7 +543,11 @@ pub fn evaluate_rule_set_for_media(
         let max_gb = if is_movie && spec.movie_max_size_gb > 0.0 {
             spec.movie_max_size_gb
         } else if is_tv && spec.episode_max_size_gb > 0.0 {
-            spec.episode_max_size_gb
+            if is_unknown_count_season_pack {
+                0.0
+            } else {
+                spec.episode_max_size_gb
+            }
         } else {
             spec.max_size_gb
         };
@@ -613,6 +621,9 @@ pub fn is_rule_upgrade(
     for raw_dim in dims {
         match raw_dim.trim().to_ascii_lowercase().as_str() {
             "resolution" => {
+                if current.resolution.trim().is_empty() {
+                    return false;
+                }
                 let inc = dim_rank(
                     &incoming.resolution,
                     &spec.resolutions,
@@ -628,6 +639,9 @@ pub fn is_rule_upgrade(
                 }
             }
             "source" | "source_tier" => {
+                if current.source_tier.trim().is_empty() {
+                    return false;
+                }
                 let inc = dim_rank(
                     &incoming.source_tier,
                     &spec.source_tiers,

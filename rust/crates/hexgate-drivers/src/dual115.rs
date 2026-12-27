@@ -526,7 +526,7 @@ impl StorageDriver for DualDriver115 {
     ) -> Result<DownloadInfo> {
         if let Some(open) = self.prefer_open_for_read() {
             let (info, fell_back) = route_dual_op(
-                || open.download_url(pick_code, user_agent),
+                || open.download_url_with_priority(pick_code, user_agent, priority),
                 || {
                     self.cookie_driver
                         .resolve_download_with_priority(pick_code, user_agent, priority)
@@ -552,7 +552,9 @@ impl StorageDriver for DualDriver115 {
                     return Err(err);
                 }
                 if let Some(open) = self.fallback_open() {
-                    let info = open.download_url(pick_code, user_agent).await?;
+                    let info = open
+                        .download_url_with_priority(pick_code, user_agent, priority)
+                        .await?;
                     self.set_last_download_driver("115open");
                     return Ok(info);
                 }
@@ -783,6 +785,18 @@ impl StorageDriver for DualDriver115 {
     ) -> Result<UploadOutcome> {
         self.cookie_driver
             .upload_file(local_path, remote_dir_id, remote_name)
+            .await
+    }
+
+    async fn upload_file_with_sha1(
+        &self,
+        local_path: &Path,
+        remote_dir_id: &str,
+        remote_name: &str,
+        sha1: Option<&str>,
+    ) -> Result<UploadOutcome> {
+        self.cookie_driver
+            .upload_file_with_sha1(local_path, remote_dir_id, remote_name, sha1)
             .await
     }
 

@@ -304,8 +304,10 @@ impl CoPlayManager {
         match action {
             SlotAction::Return(session) => Ok(session),
             SlotAction::Wait(notify, result_slot) => {
-                // Avoid lost wakeup if initialization already completed before we waited.
+                // Register waiter BEFORE checking `result_slot` so notify_waiters() cannot be missed.
                 let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if let Some(res) = result_slot.lock().clone() {
                     return res.map_err(HexError::Other);
                 }
@@ -399,13 +401,13 @@ impl CoPlayManager {
         entry_name: &str,
         source: &VfsFile,
     ) -> SlotAction {
-        // Evict expired sessions and collect used slots for this path.
+        // Evict expired sessions and collect used slots for this (account, path).
         let mut used_slots = HashSet::new();
         guard.retain(|_, session| {
             if now >= session.expires_at() {
                 return false;
             }
-            if session.path() == clean_source_path {
+            if session.path() == clean_source_path && session.entry_name() == entry_name {
                 used_slots.insert(session.slot());
             }
             true
@@ -621,11 +623,18 @@ impl CoPlayManager {
     }
 
     pub fn remove_sessions_for_copy(&self, clone_path: &str) {
+        self.remove_sessions_for_account_copy("", clone_path);
+    }
+
+    pub fn remove_sessions_for_account_copy(&self, entry_name: &str, clone_path: &str) {
         if clone_path.is_empty() {
             return;
         }
         self.sessions.lock().retain(|_, entry| match entry {
-            SessionEntry::Ready(s) => s.clone_path != clone_path,
+            SessionEntry::Ready(s) => {
+                !(s.clone_path == clone_path
+                    && (entry_name.is_empty() || s.entry_name == entry_name))
+            }
             SessionEntry::Initializing { .. } => true,
         });
     }
@@ -685,7 +694,7 @@ impl CoPlayManager {
                     Ok(()) => {
                         deleted_count += chunk.len();
                         for item in chunk {
-                            self.remove_sessions_for_copy(&item.path);
+                            self.remove_sessions_for_account_copy(&item.entry_name, &item.path);
                         }
                     }
                     Err(err) => {

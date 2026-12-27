@@ -87,6 +87,26 @@ pub struct SourceItem {
     pub unlocked: bool,
 }
 
+/// Canonical 32-hex candidate fingerprint shared across source ingestion, feed polling,
+/// candidate persistence, and dispatch so blacklisting and dedup always agree.
+pub fn canonical_source_item_fingerprint(item: &SourceItem, fallback_source_kind: &str) -> String {
+    let fp_key = if !item.download_url.trim().is_empty() {
+        item.download_url.trim()
+    } else if !item.external_id.trim().is_empty() {
+        item.external_id.trim()
+    } else {
+        item.title.trim()
+    };
+    let fp_prefix = if !item.provider.trim().is_empty() {
+        item.provider.trim()
+    } else if !item.source_kind.trim().is_empty() {
+        item.source_kind.trim()
+    } else {
+        fallback_source_kind.trim()
+    };
+    make_fingerprint(fp_prefix, fp_key)
+}
+
 impl SourceItem {
     /// Convert this rich `SourceItem` into a `CandidateInput` for subscription scoring/dispatch.
     pub fn into_candidate_input(self, fallback_source_kind: &str) -> CandidateInput {
@@ -100,22 +120,11 @@ impl SourceItem {
         source_instance_id: &str,
         fallback_source_kind: &str,
     ) -> CandidateInput {
+        let fingerprint = canonical_source_item_fingerprint(&self, fallback_source_kind);
         let sk = if self.source_kind.trim().is_empty() {
             fallback_source_kind.to_owned()
         } else {
             self.source_kind
-        };
-        let fp_key = if !self.download_url.is_empty() {
-            self.download_url.as_str()
-        } else if !self.external_id.is_empty() {
-            self.external_id.as_str()
-        } else {
-            self.title.as_str()
-        };
-        let fp_prefix = if !self.provider.is_empty() {
-            self.provider.as_str()
-        } else {
-            fallback_source_kind
         };
         let published_at = if self.published_at > 0 {
             chrono::DateTime::from_timestamp(self.published_at, 0)
@@ -125,7 +134,7 @@ impl SourceItem {
             String::new()
         };
         CandidateInput {
-            fingerprint: make_fingerprint(fp_prefix, fp_key),
+            fingerprint,
             source_instance_id: source_instance_id.to_owned(),
             source_kind: sk,
             provider: self.provider,

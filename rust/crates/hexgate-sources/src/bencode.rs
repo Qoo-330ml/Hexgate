@@ -278,8 +278,21 @@ pub fn parse_torrent_metadata(raw: &[u8]) -> Result<TorrentMetadata> {
             HexError::Parse("invalid torrent payload: info is not a dictionary".into())
         })?;
 
-    let digest = Sha1::digest(&raw[info_start..info_end]);
-    let info_hash = hex::encode(digest);
+    let is_v2_only = info_dict
+        .get(b"meta version".as_slice())
+        .and_then(BencodeValue::as_int)
+        == Some(2)
+        && !info_dict.contains_key(b"pieces".as_slice())
+        && info_dict.contains_key(b"file tree".as_slice());
+
+    let info_hash = if is_v2_only {
+        let digest = Sha256::digest(&raw[info_start..info_end]);
+        // qBittorrent & BEP 52 use the first 20 bytes (40 hex chars) as the truncated v2 hash.
+        hex::encode(&digest[..20])
+    } else {
+        let digest = Sha1::digest(&raw[info_start..info_end]);
+        hex::encode(digest)
+    };
 
     let name = info_dict
         .get(b"name.utf-8".as_slice())
@@ -343,16 +356,17 @@ pub fn parse_torrent_metadata(raw: &[u8]) -> Result<TorrentMetadata> {
                 trimmed
             }
         };
-        for (idx, item) in raw_files.iter().enumerate() {
+        let mut logical_idx = 0usize;
+        for item in raw_files {
             let Some(fd) = item.as_dict() else {
                 continue;
             };
-            let length = fd
-                .get(b"length".as_slice())
-                .and_then(BencodeValue::as_int)
-                .unwrap_or(0)
-                .max(0);
-            total_size = total_size.saturating_add(length);
+            // Skip BEP 47 padding files (`attr` containing 'p' or `.pad/...`) so file indices
+            // match qBittorrent `/api/v2/torrents/files` on hybrid v1+v2 torrents.
+            let is_padding_attr = fd
+                .get(b"attr".as_slice())
+                .and_then(BencodeValue::as_bytes)
+                .is_some_and(|b| b.contains(&b'p'));
 
             let raw_path = fd
                 .get(b"path.utf-8".as_slice())
@@ -375,6 +389,17 @@ pub fn parse_torrent_metadata(raw: &[u8]) -> Result<TorrentMetadata> {
                     }
                 }
             }
+            let is_padding_path = segs.first().is_some_and(|s| s == ".pad");
+            if is_padding_attr || is_padding_path {
+                continue;
+            }
+            let length = fd
+                .get(b"length".as_slice())
+                .and_then(BencodeValue::as_int)
+                .unwrap_or(0)
+                .max(0);
+            total_size = total_size.saturating_add(length);
+
             let rel_path = segs.join("/");
             let full_path = if !safe_root.is_empty() && !rel_path.is_empty() {
                 format!("{safe_root}/{rel_path}")
@@ -382,11 +407,27 @@ pub fn parse_torrent_metadata(raw: &[u8]) -> Result<TorrentMetadata> {
                 rel_path
             };
             files.push(TorrentFileInfo {
-                index: idx,
+                index: logical_idx,
                 path: full_path,
                 size: length,
             });
+            logical_idx += 1;
         }
+    } else if let Some(file_tree) = info_dict
+        .get(b"file tree".as_slice())
+        .and_then(BencodeValue::as_dict)
+    {
+        let safe_root = {
+            let trimmed = name.trim();
+            if trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\\')
+            {
+                ""
+            } else {
+                trimmed
+            }
+        };
+        let mut prefix: Vec<String> = Vec::new();
+        collect_v2_file_tree(file_tree, safe_root, &mut prefix, &mut files, &mut total_size);
     } else if let Some(length) = info_dict
         .get(b"length".as_slice())
         .and_then(BencodeValue::as_int)
@@ -412,6 +453,49 @@ pub fn parse_torrent_metadata(raw: &[u8]) -> Result<TorrentMetadata> {
     })
 }
 
+fn collect_v2_file_tree(
+    node: &BTreeMap<Vec<u8>, BencodeValue>,
+    safe_root: &str,
+    prefix: &mut Vec<String>,
+    files: &mut Vec<TorrentFileInfo>,
+    total_size: &mut i64,
+) {
+    for (k, v) in node {
+        let Some(child) = v.as_dict() else {
+            continue;
+        };
+        if k.is_empty() {
+            // Leaf file attributes dict: `{"length": <int>, "pieces root": ...}`
+            let length = child
+                .get(b"length".as_slice())
+                .and_then(BencodeValue::as_int)
+                .unwrap_or(0)
+                .max(0);
+            *total_size = total_size.saturating_add(length);
+            let rel_path = prefix.join("/");
+            let full_path = if !safe_root.is_empty() && !rel_path.is_empty() {
+                format!("{safe_root}/{rel_path}")
+            } else {
+                rel_path
+            };
+            let idx = files.len();
+            files.push(TorrentFileInfo {
+                index: idx,
+                path: full_path,
+                size: length,
+            });
+            continue;
+        }
+        let seg = String::from_utf8_lossy(k).trim().to_owned();
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') {
+            continue;
+        }
+        prefix.push(seg);
+        collect_v2_file_tree(child, safe_root, prefix, files, total_size);
+        prefix.pop();
+    }
+}
+
 /// Normalize a BitTorrent v1 info_hash (40-char hex or 32-char RFC4648 base32)
 /// into a canonical lowercase 40-char hex string.
 pub fn normalize_info_hash(raw: &str) -> Option<String> {
@@ -435,6 +519,7 @@ pub fn extract_magnet_info_hash(raw_magnet: &str) -> Option<String> {
         return None;
     }
     let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let mut v2_fallback: Option<String> = None;
     for (k, v) in parsed.query_pairs() {
         if !k.eq_ignore_ascii_case("xt") {
             continue;
@@ -445,8 +530,15 @@ pub fn extract_magnet_info_hash(raw_magnet: &str) -> Option<String> {
         {
             return Some(norm);
         }
+        if v2_fallback.is_none()
+            && let Some(rest) = lower.strip_prefix("urn:btmh:1220")
+            && rest.len() == 64
+            && rest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            v2_fallback = Some(rest[..40].to_owned());
+        }
     }
-    None
+    v2_fallback
 }
 
 fn decode_base32_nopad(s: &str) -> Option<Vec<u8>> {
@@ -652,5 +744,93 @@ mod tests {
             Some("0000000000000000000000000000000000000000")
         );
         assert!(normalize_info_hash("invalid").is_none());
+    }
+
+    #[test]
+    fn skips_bep47_padding_files_and_supports_bep52_v2_file_tree_and_btmh() {
+        // 1. BEP 47 padding files (`attr: p` and `.pad/...`) are skipped so logical indices stay dense.
+        let mut f0 = BTreeMap::new();
+        f0.insert(b"length".to_vec(), BencodeValue::Int(1000));
+        f0.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"ep01.mkv".to_vec())]),
+        );
+
+        let mut f_pad_attr = BTreeMap::new();
+        f_pad_attr.insert(b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec()));
+        f_pad_attr.insert(b"length".to_vec(), BencodeValue::Int(65536));
+        f_pad_attr.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"pad1".to_vec())]),
+        );
+
+        let mut f_pad_dir = BTreeMap::new();
+        f_pad_dir.insert(b"length".to_vec(), BencodeValue::Int(4096));
+        f_pad_dir.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Bytes(b".pad".to_vec()),
+                BencodeValue::Bytes(b"4096".to_vec()),
+            ]),
+        );
+
+        let mut f1 = BTreeMap::new();
+        f1.insert(b"length".to_vec(), BencodeValue::Int(2000));
+        f1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"ep02.mkv".to_vec())]),
+        );
+
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"Show.S01".to_vec()));
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Dict(f0),
+                BencodeValue::Dict(f_pad_attr),
+                BencodeValue::Dict(f_pad_dir),
+                BencodeValue::Dict(f1),
+            ]),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw = encode_bencode(&BencodeValue::Dict(root));
+
+        let meta = parse_torrent_metadata(&raw).unwrap();
+        assert_eq!(meta.files.len(), 2);
+        assert_eq!(meta.files[0].index, 0);
+        assert_eq!(meta.files[0].path, "Show.S01/ep01.mkv");
+        assert_eq!(meta.files[1].index, 1);
+        assert_eq!(meta.files[1].path, "Show.S01/ep02.mkv");
+        assert_eq!(meta.total_size, 3000);
+
+        // 2. Pure BEP 52 v2 torrent (`meta version: 2` + `file tree`, no `pieces`) uses SHA-256 truncated to 40 hex.
+        let mut leaf_meta = BTreeMap::new();
+        leaf_meta.insert(b"length".to_vec(), BencodeValue::Int(4096));
+        let mut file_node = BTreeMap::new();
+        file_node.insert(Vec::new(), BencodeValue::Dict(leaf_meta));
+        let mut file_tree = BTreeMap::new();
+        file_tree.insert(b"v2_movie.mkv".to_vec(), BencodeValue::Dict(file_node));
+
+        let mut info_v2 = BTreeMap::new();
+        info_v2.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        info_v2.insert(b"name".to_vec(), BencodeValue::Bytes(b"V2Movie".to_vec()));
+        info_v2.insert(b"file tree".to_vec(), BencodeValue::Dict(file_tree));
+        let mut root_v2 = BTreeMap::new();
+        root_v2.insert(b"info".to_vec(), BencodeValue::Dict(info_v2));
+        let raw_v2 = encode_bencode(&BencodeValue::Dict(root_v2));
+
+        let meta_v2 = parse_torrent_metadata(&raw_v2).unwrap();
+        assert_eq!(meta_v2.info_hash.len(), 40);
+        assert_eq!(meta_v2.files.len(), 1);
+        assert_eq!(meta_v2.files[0].path, "V2Movie/v2_movie.mkv");
+        assert_eq!(meta_v2.total_size, 4096);
+
+        // 3. BEP 52 `urn:btmh:1220<64-hex>` magnet extraction
+        let v2_mag = "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&dn=v2";
+        assert_eq!(
+            extract_magnet_info_hash(v2_mag).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
     }
 }

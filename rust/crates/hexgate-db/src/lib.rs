@@ -987,9 +987,11 @@ impl Database {
             }
         }
 
-        // Phase 4: Idempotent startup backfills (compact_search_text & playback_daily_stats).
+        // Phase 4: Idempotent startup backfills (compact_search_text, playback_daily_stats,
+        // and legacy Go subscription JSON columns -> user_preferences).
         self.backfill_candidate_compact_search_text().await?;
         self.backfill_playback_daily_stats().await?;
+        self.migrate_legacy_go_subscription_prefs().await?;
 
         Ok(())
     }
@@ -1881,6 +1883,225 @@ impl Database {
         tx.commit()
             .await
             .map_err(|e| HexError::Other(format!("commit playback_daily_stats backfill failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Idempotently migrate legacy Go subscription & wanted JSON columns (when present on a
+    /// Go-originated SQLite DB) into Rust `user_preferences` via `INSERT OR IGNORE` so existing
+    /// Rust preferences are never overwritten.
+    async fn migrate_legacy_go_subscription_prefs(&self) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let sub_cols = self.table_columns("subscriptions").await.unwrap_or_default();
+        let has_sub_legacy = [
+            "smart_policy_json",
+            "delivery_order_json",
+            "pinned_shares_json",
+            "episode_caps_json",
+            "episode_floors_json",
+            "episode_evidence_json",
+        ]
+        .iter()
+        .any(|c| sub_cols.contains(*c));
+
+        if has_sub_legacy {
+            let sel = |c: &str| {
+                if sub_cols.contains(c) {
+                    format!("COALESCE(\"{c}\", '')")
+                } else {
+                    "''".to_owned()
+                }
+            };
+            let sql = sqlx::AssertSqlSafe(format!(
+                "SELECT id, {}, {}, {}, {}, {}, {} FROM subscriptions",
+                sel("smart_policy_json"),
+                sel("delivery_order_json"),
+                sel("pinned_shares_json"),
+                sel("episode_caps_json"),
+                sel("episode_floors_json"),
+                sel("episode_evidence_json"),
+            ));
+            if let Ok(rows) = sqlx::query(sql).fetch_all(&self.pool).await {
+                for row in rows {
+                    let Ok(sub_id) = row.try_get::<i64, _>(0) else {
+                        continue;
+                    };
+                    let smart_json: String = row.try_get(1).unwrap_or_default();
+                    let order_json: String = row.try_get(2).unwrap_or_default();
+                    let pinned_json: String = row.try_get(3).unwrap_or_default();
+                    let caps_json: String = row.try_get(4).unwrap_or_default();
+                    let floors_json: String = row.try_get(5).unwrap_or_default();
+                    let evidence_json: String = row.try_get(6).unwrap_or_default();
+
+                    let non_empty_obj = |s: &str| {
+                        let t = s.trim();
+                        !t.is_empty() && t != "{}" && t != "null"
+                    };
+                    let non_empty_arr = |s: &str| {
+                        let t = s.trim();
+                        !t.is_empty() && t != "[]" && t != "null"
+                    };
+
+                    if non_empty_obj(&smart_json) {
+                        let _ = sqlx::query(
+                            "INSERT OR IGNORE INTO user_preferences (user_key, pref_key, value_json, updated_at) VALUES ('sub_smart_memory', ?, ?, ?)",
+                        )
+                        .bind(sub_id.to_string())
+                        .bind(smart_json.trim())
+                        .bind(&now)
+                        .execute(&self.pool)
+                        .await;
+                    }
+                    if non_empty_arr(&order_json) {
+                        let _ = sqlx::query(
+                            "INSERT OR IGNORE INTO user_preferences (user_key, pref_key, value_json, updated_at) VALUES ('sub_delivery_order', ?, ?, ?)",
+                        )
+                        .bind(sub_id.to_string())
+                        .bind(order_json.trim())
+                        .bind(&now)
+                        .execute(&self.pool)
+                        .await;
+                    }
+                    if non_empty_arr(&pinned_json) {
+                        let _ = sqlx::query(
+                            "INSERT OR IGNORE INTO user_preferences (user_key, pref_key, value_json, updated_at) VALUES ('__subscription_meta__', ?, ?, ?)",
+                        )
+                        .bind(format!("sub:{sub_id}:pinned_shares"))
+                        .bind(pinned_json.trim())
+                        .bind(&now)
+                        .execute(&self.pool)
+                        .await;
+                    }
+                    if non_empty_obj(&caps_json)
+                        || non_empty_obj(&floors_json)
+                        || non_empty_obj(&evidence_json)
+                    {
+                        let mut meta = serde_json::Map::new();
+                        if non_empty_obj(&floors_json)
+                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(floors_json.trim())
+                        {
+                            meta.insert("episode_floors".into(), v);
+                        }
+                        if non_empty_obj(&caps_json)
+                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(caps_json.trim())
+                        {
+                            meta.insert("episode_caps".into(), v);
+                        }
+                        if non_empty_obj(&evidence_json)
+                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(evidence_json.trim())
+                        {
+                            meta.insert("episode_evidence".into(), v);
+                        }
+                        if !meta.is_empty()
+                            && let Ok(encoded) = serde_json::to_string(&serde_json::Value::Object(meta))
+                        {
+                            let _ = sqlx::query(
+                                "INSERT OR IGNORE INTO user_preferences (user_key, pref_key, value_json, updated_at) VALUES ('__subscription_meta__', ?, ?, ?)",
+                            )
+                            .bind(format!("sub:{sub_id}:gap_meta"))
+                            .bind(&encoded)
+                            .bind(&now)
+                            .execute(&self.pool)
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        let wanted_cols = self
+            .table_columns("subscription_wanted_items")
+            .await
+            .unwrap_or_default();
+        let has_wanted_legacy = [
+            "selection_state_json",
+            "current_quality_json",
+            "locked_series_key",
+            "active_attempt_id",
+            "pipeline_job_id",
+        ]
+        .iter()
+        .any(|c| wanted_cols.contains(*c));
+
+        if has_wanted_legacy {
+            let sel_text = |c: &str| {
+                if wanted_cols.contains(c) {
+                    format!("COALESCE(\"{c}\", '')")
+                } else {
+                    "''".to_owned()
+                }
+            };
+            let sel_int = |c: &str| {
+                if wanted_cols.contains(c) {
+                    format!("COALESCE(\"{c}\", 0)")
+                } else {
+                    "0".to_owned()
+                }
+            };
+            let sql = sqlx::AssertSqlSafe(format!(
+                "SELECT id, {}, {}, {}, {}, {} FROM subscription_wanted_items",
+                sel_text("selection_state_json"),
+                sel_text("current_quality_json"),
+                sel_text("locked_series_key"),
+                sel_int("active_attempt_id"),
+                sel_int("pipeline_job_id"),
+            ));
+            if let Ok(rows) = sqlx::query(sql).fetch_all(&self.pool).await {
+                for row in rows {
+                    let Ok(wid) = row.try_get::<i64, _>(0) else {
+                        continue;
+                    };
+                    let state_json: String = row.try_get(1).unwrap_or_default();
+                    let quality_json: String = row.try_get(2).unwrap_or_default();
+                    let locked_sk: String = row.try_get(3).unwrap_or_default();
+                    let active_att_id: i64 = row.try_get(4).unwrap_or(0);
+                    let pipe_job_id: i64 = row.try_get(5).unwrap_or(0);
+
+                    let mut obj = match serde_json::from_str::<serde_json::Value>(state_json.trim())
+                    {
+                        Ok(serde_json::Value::Object(m)) => m,
+                        _ => serde_json::Map::new(),
+                    };
+                    if !quality_json.trim().is_empty()
+                        && quality_json.trim() != "{}"
+                        && quality_json.trim() != "null"
+                        && !obj.contains_key("current_quality")
+                        && let Ok(qv) = serde_json::from_str::<serde_json::Value>(quality_json.trim())
+                    {
+                        obj.insert("current_quality".into(), qv);
+                    }
+                    if !locked_sk.trim().is_empty() && !obj.contains_key("locked_series_key") {
+                        obj.insert(
+                            "locked_series_key".into(),
+                            serde_json::Value::String(locked_sk.trim().to_owned()),
+                        );
+                    }
+                    if active_att_id > 0 && !obj.contains_key("active_attempt_id") {
+                        obj.insert(
+                            "active_attempt_id".into(),
+                            serde_json::Value::Number(active_att_id.into()),
+                        );
+                    }
+                    if pipe_job_id > 0 && !obj.contains_key("pipeline_job_id") {
+                        obj.insert(
+                            "pipeline_job_id".into(),
+                            serde_json::Value::Number(pipe_job_id.into()),
+                        );
+                    }
+                    if !obj.is_empty()
+                        && let Ok(encoded) = serde_json::to_string(&serde_json::Value::Object(obj))
+                    {
+                        let _ = sqlx::query(
+                            "INSERT OR IGNORE INTO user_preferences (user_key, pref_key, value_json, updated_at) VALUES ('__subscription_meta__', ?, ?, ?)",
+                        )
+                        .bind(format!("wanted:{wid}:state"))
+                        .bind(&encoded)
+                        .bind(&now)
+                        .execute(&self.pool)
+                        .await;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

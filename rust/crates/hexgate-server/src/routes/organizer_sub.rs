@@ -1752,16 +1752,56 @@ async fn run_organizer(
         Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
     };
 
+    let cfg = state.config_snapshot();
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut cancel_rx = handle.cancel_token().subscribe();
+    let cancel_flag_bg = cancel_flag.clone();
+    let cancel_bridge = tokio::spawn(async move {
+        while cancel_rx.changed().await.is_ok() {
+            if *cancel_rx.borrow() {
+                cancel_flag_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+        }
+    });
+
     let engine = build_organizer_engine(&state);
+    let opts = OrganizeRunOptions {
+        cancel: Some(cancel_flag),
+        ..Default::default()
+    };
     let res = engine
-        .organize_directory(driver, "manual", &req.source_dir, req.dry_run)
+        .organize_with_options(driver, "manual", &req.source_dir, req.dry_run, opts)
         .await;
+    cancel_bridge.abort();
     match res {
         Ok(rep) => {
-            handle.complete(format!(
-                "整理完成：成功 {}，失败 {}，待复核 {}",
-                rep.succeeded, rep.failed, rep.needs_review
-            ));
+            if rep.cancelled {
+                handle.mark_cancelled("手动整理任务已取消");
+            } else {
+                handle.complete(format!(
+                    "整理完成：成功 {}，失败 {}，待复核 {}",
+                    rep.succeeded, rep.failed, rep.needs_review
+                ));
+                if !req.dry_run && rep.succeeded > 0 {
+                    let manual_task = OrganizerTaskConfig {
+                        name: "manual".into(),
+                        source_path: req.source_dir.clone(),
+                        dry_run: false,
+                        auto_generate_strm: true,
+                        ..Default::default()
+                    };
+                    let _ = run_post_organize_hooks(
+                        &state,
+                        &cfg,
+                        &manual_task,
+                        false,
+                        &req.storage,
+                        &rep.strm_paths,
+                    )
+                    .await;
+                }
+            }
             state.emit_topic_event(
                 "downloads",
                 json!({ "action": "organizer_completed", "succeeded": rep.succeeded, "failed": rep.failed }),
@@ -1777,7 +1817,7 @@ async fn run_organizer(
 
 /// Post-organize automatic STRM, Emby/Lux notification, and HexPool sync hooks (P2-09),
 /// consistent with scheduled organizer runs in `scheduler.rs` and Go `runOrganizerAutoStrm`.
-async fn run_post_organize_hooks(
+pub(crate) async fn run_post_organize_hooks(
     state: &AppState,
     cfg: &HexgateConfig,
     task: &OrganizerTaskConfig,
@@ -1817,11 +1857,12 @@ async fn run_post_organize_hooks(
             let effective_strm_task =
                 resolve_effective_task_for_driver(&strm_task, strm_drv.as_ref());
             let scope = binding_scope_for_strm_task(strm_idx);
-            let binding_gen = state
+            let scoped_gen = state
                 .store
                 .get_binding_generation(&scope)
                 .await
                 .unwrap_or(1);
+            let binding_gen = state.strm.resolve_binding_generation(scoped_gen).await;
             let acct_key = crate::state::resolve_strm_account_key(
                 state,
                 cfg,
@@ -2023,11 +2064,17 @@ async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
                 }
             }
         } else {
-            let drv_name = if task.driver_name.trim().is_empty() {
+            let raw_drv_name = task.driver_name.trim();
+            let drv_name = if raw_drv_name.is_empty() {
                 "115"
             } else {
-                task.driver_name.trim()
+                raw_drv_name
             };
+            let is_generic_115 = raw_drv_name.is_empty()
+                || matches!(
+                    drv_name.to_ascii_lowercase().as_str(),
+                    "115" | "p115" | "dual115" | "115open"
+                );
             let Some(driver) = st
                 .drivers
                 .get(drv_name)
@@ -2036,7 +2083,7 @@ async fn run_organizer_task_inner(state: &AppState, index: usize) -> Response {
                         .driver_by_name(drv_name)
                         .map(|d| d as Arc<dyn StorageDriver>)
                 })
-                .or_else(|| st.drivers.default_115())
+                .or_else(|| is_generic_115.then(|| st.drivers.default_115()).flatten())
             else {
                 handle.fail(format!("未找到存储驱动: {drv_name}"));
                 return;
@@ -2214,19 +2261,89 @@ async fn run_local_organizer(
         (0, t)
     };
 
+    let task_id = req
+        .task_index
+        .map(|i| format!("organize:{i}"))
+        .unwrap_or_else(|| "organize:manual:local".to_owned());
+    let task_label = if task.name.trim().is_empty() {
+        format!("local:#{idx}")
+    } else {
+        task.name.clone()
+    };
+    let handle = match state.runtime_tasks.start(
+        &task_id,
+        TaskKind::Organize,
+        task_label,
+        req.task_index,
+    ) {
+        Ok(h) => h,
+        Err(e) => return api_err(StatusCode::CONFLICT, e.to_string()),
+    };
+
+    let (cancel_flag, _cancel_guard) = if let Some(i) = req.task_index {
+        (
+            state.start_organizer_cancel_token(i),
+            Some(OrganizerCancelGuard {
+                state: state.clone(),
+                task_index: i,
+            }),
+        )
+    } else {
+        (
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        )
+    };
+    let mut cancel_rx = handle.cancel_token().subscribe();
+    let cancel_flag_bg = cancel_flag.clone();
+    let cancel_bridge = tokio::spawn(async move {
+        while cancel_rx.changed().await.is_ok() {
+            if *cancel_rx.borrow() {
+                cancel_flag_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+        }
+    });
+
     let local_org = build_local_organizer(&state);
     let opts = LocalOrganizerOptions {
         clean_empty_source_dirs: req.clean_empty_source_dirs,
         follow_sidecars: true,
         overwrite_existing: req.overwrite_existing,
+        cancel: Some(cancel_flag),
         ..Default::default()
     };
-    match local_org
+    let res = local_org
         .run_task(idx, &task, &cfg.movie, &cfg.tv, None, &opts)
-        .await
-    {
-        Ok(report) => api_ok(json!({ "ok": true, "report": report, "data": report })),
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        .await;
+    cancel_bridge.abort();
+    match res {
+        Ok(report) => {
+            if report.cancelled {
+                handle.mark_cancelled("本地整理任务已取消");
+            } else {
+                handle.complete(format!(
+                    "本地整理完成：成功 {}，跳过 {}，失败 {}",
+                    report.succeeded, report.skipped, report.failed
+                ));
+                if !task.dry_run && report.succeeded > 0 {
+                    let _ = run_post_organize_hooks(
+                        &state,
+                        &cfg,
+                        &task,
+                        true,
+                        "local",
+                        &report.strm_paths,
+                    )
+                    .await;
+                }
+            }
+            api_ok(json!({ "ok": true, "report": report, "data": report }))
+        }
+        Err(e) => {
+            handle.fail(e.to_string());
+            api_err(StatusCode::BAD_REQUEST, e.to_string())
+        }
     }
 }
 
@@ -2320,17 +2437,29 @@ async fn remove_old_strm_files_for_path(
         if !crate::state::strm_task_matches_organizer_driver(state, strm_task, driver_name) {
             continue;
         }
-        let out_dir = cfg.strm.effective_output_dir(strm_task);
+        let strm_drv_name = if !strm_task.storage_name.trim().is_empty() {
+            strm_task.storage_name.trim()
+        } else if !strm_task.storage_type.trim().is_empty() {
+            strm_task.storage_type.trim()
+        } else if !driver_name.trim().is_empty() {
+            driver_name.trim()
+        } else {
+            "115"
+        };
+        let effective_strm_task = resolve_strm_driver_for_org(state, strm_drv_name)
+            .map(|drv| resolve_effective_task_for_driver(strm_task, drv.as_ref()))
+            .unwrap_or_else(|| strm_task.clone());
+        let out_dir = cfg.strm.effective_output_dir(&effective_strm_task);
         if out_dir.trim().is_empty() {
             continue;
         }
         let output_root = PathBuf::from(&out_dir);
-        let task_root = normalize_cloud_path(&strm_task.path);
+        let task_root = normalize_cloud_path(&effective_strm_task.path);
         if let Ok(Some((_, local_p))) = resolve_strm_output_path(
             &output_root,
             &norm_old,
             &task_root,
-            strm_task.strip_prefix,
+            effective_strm_task.strip_prefix,
         ) {
             let s = local_p.to_string_lossy().into_owned();
             if seen.insert(s.clone()) && tokio::fs::remove_file(&local_p).await.is_ok() {
@@ -2485,11 +2614,14 @@ async fn reorganize_record_inner(
     }
 
     // 2. Delete old .strm file(s) corresponding to old_path & clean stale caches
-    let removed_strm_paths = if !old_path.is_empty() && old_path != new_path {
+    let mut removed_strm_paths = if !old_path.is_empty() && old_path != new_path {
         remove_old_strm_files_for_path(state, &cfg, &storage_name, &old_path).await
     } else {
         Vec::new()
     };
+    if is_local && !old_path.is_empty() && old_path != new_path {
+        removed_strm_paths.push(old_path.clone());
+    }
 
     // 3. Trigger targeted incremental STRM for new_path (cloud) with system_host
     let mut added_strm_paths = Vec::new();
@@ -3106,52 +3238,142 @@ async fn direct_plan_execute(
     let mut executed = 0usize;
     let mut skipped = 0usize;
     let mut errors = Vec::new();
-    let mut rename_map: HashMap<String, String> = HashMap::new();
+    let path_keyed = driver.kind().is_path_keyed();
+    let mut mutated_paths: Vec<String> = Vec::new();
+    let mut opaque_renames: Vec<(String, String)> = Vec::new();
+    let mut opaque_moves: Vec<(String, String, String, String)> = Vec::new();
 
     for item in &plan.files {
         if item.skip || item.remote_target_path.trim().is_empty() {
             skipped += 1;
             continue;
         }
-        let src_path = item.source_path.trim();
-        if src_path.is_empty() {
+        let src_path = normalize_cloud_path(item.source_path.trim());
+        if src_path == "/" {
             skipped += 1;
             continue;
         }
-        let Ok(src_file) = driver.get_dir_by_path(src_path).await else {
+        let src_parent = std::path::Path::new(&src_path)
+            .parent()
+            .map(|p| normalize_cloud_path(&p.to_string_lossy()))
+            .unwrap_or_else(|| "/".to_owned());
+        let src_file_name = std::path::Path::new(&src_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if src_file_name.is_empty() {
+            errors.push(format!("无效源文件路径: {src_path}"));
+            continue;
+        }
+        let Ok(src_parent_dir) = driver.get_dir_by_path(&src_parent).await else {
+            errors.push(format!("未找到源文件目录: {src_parent}"));
+            continue;
+        };
+        let resolved_src = match driver.search_file_in_dir(&src_parent_dir.id, src_file_name).await {
+            Ok(Some(f)) if !f.is_dir => Some(f),
+            _ => driver
+                .list_dir(&src_parent_dir.id)
+                .await
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .into_iter()
+                        .find(|e| !e.is_dir && e.name == src_file_name)
+                }),
+        };
+        let Some(src_file) = resolved_src else {
             errors.push(format!("未找到源文件: {src_path}"));
             continue;
         };
-        let target_dir = match driver.get_dir_by_path(&item.remote_dir).await {
+
+        let target_dir_norm = normalize_cloud_path(&item.remote_dir);
+        let target_dir = match driver.get_dir_by_path(&target_dir_norm).await {
             Ok(d) => d.id,
-            Err(_) => {
-                // Ensure target directory chain best-effort via root/mkdir
-                match ensure_cloud_dir_chain(driver.as_ref(), &item.remote_dir).await {
-                    Ok(id) => id,
-                    Err(e) => {
-                        errors.push(format!("创建目标目录 {} 失败: {e}", item.remote_dir));
-                        continue;
-                    }
+            Err(_) => match ensure_cloud_dir_chain(driver.as_ref(), &target_dir_norm).await {
+                Ok(id) => id,
+                Err(e) => {
+                    errors.push(format!("创建目标目录 {} 失败: {e}", item.remote_dir));
+                    continue;
                 }
-            }
+            },
         };
-        if let Err(e) = driver
-            .move_files(&target_dir, std::slice::from_ref(&src_file.id))
-            .await
+        let target_name = if !item.remote_file_name.trim().is_empty() {
+            item.remote_file_name.trim().to_owned()
+        } else {
+            src_file.name.clone()
+        };
+
+        // Check target conflict before mutating remote files.
+        if let Ok(Some(existing)) = driver.search_file_in_dir(&target_dir, &target_name).await
+            && !existing.is_dir
+            && existing.id != src_file.id
         {
-            errors.push(format!("移动 {src_path} 失败: {e}"));
+            errors.push(format!("目标路径已存在不同文件: {}/{}", target_dir_norm, target_name));
             continue;
         }
-        if !item.remote_file_name.is_empty() && item.remote_file_name != src_file.name {
-            rename_map.insert(src_file.id.clone(), item.remote_file_name.clone());
+
+        if path_keyed {
+            let mut cur_id = src_file.id.clone();
+            if src_parent != target_dir_norm {
+                if let Err(e) = driver
+                    .move_files(&target_dir, std::slice::from_ref(&cur_id))
+                    .await
+                {
+                    errors.push(format!("移动 {src_path} 失败: {e}"));
+                    continue;
+                }
+                cur_id = normalize_cloud_path(&format!("{target_dir_norm}/{}", src_file.name));
+            }
+            if target_name != src_file.name {
+                let mut single = HashMap::new();
+                single.insert(cur_id, target_name);
+                if let Err(e) = driver.batch_rename(&single).await {
+                    errors.push(format!("重命名 {src_path} 失败: {e}"));
+                    continue;
+                }
+            }
+            mutated_paths.push(src_path);
+            executed += 1;
+        } else {
+            if target_name != src_file.name {
+                opaque_renames.push((src_file.id.clone(), target_name));
+            }
+            opaque_moves.push((src_file.id.clone(), src_parent_dir.id.clone(), target_dir, src_path));
         }
-        executed += 1;
     }
 
-    if !rename_map.is_empty()
-        && let Err(e) = driver.batch_rename(&rename_map).await
-    {
-        errors.push(format!("批量重命名失败: {e}"));
+    if !path_keyed {
+        let mut failed_rename_ids: HashSet<String> = HashSet::new();
+        for chunk in opaque_renames.chunks(100) {
+            let chunk_map: HashMap<String, String> = chunk.iter().cloned().collect();
+            if let Err(e) = driver.batch_rename(&chunk_map).await {
+                errors.push(format!("批量重命名失败: {e}"));
+                for (fid, _) in chunk {
+                    failed_rename_ids.insert(fid.clone());
+                }
+            }
+        }
+        for (fid, src_parent_id, target_dir, src_path) in opaque_moves {
+            if failed_rename_ids.contains(&fid) {
+                continue;
+            }
+            if src_parent_id != target_dir
+                && let Err(e) = driver
+                    .move_files(&target_dir, std::slice::from_ref(&fid))
+                    .await
+            {
+                errors.push(format!("移动 {src_path} 失败: {e}"));
+                continue;
+            }
+            mutated_paths.push(src_path);
+            executed += 1;
+        }
+    }
+
+    if !mutated_paths.is_empty() {
+        state
+            .organizer_inbox_cache
+            .evict_paths_any_root(driver.account_name(), &mutated_paths);
     }
 
     api_ok(json!({
@@ -5085,51 +5307,111 @@ async fn submit_links(
     let mut sub_warning = String::new();
     if req.create_subscription && hint.tmdb_id > 0 {
         let sub_kind = if hint.media_type == "movie" { "movie" } else { "tv" };
-        let seasons_eps = if sub_kind == "tv" {
-            let s = hint.season_number.unwrap_or(1).max(1);
-            vec![(s, 1)]
-        } else {
-            vec![]
-        };
-        let media_row = MediaItemRow {
-            id: 0,
-            kind: sub_kind.to_owned(),
-            tmdb_id: hint.tmdb_id,
-            imdb_id: String::new(),
-            douban_id: String::new(),
-            title: if hint.title.is_empty() {
-                format!("TMDB #{}", hint.tmdb_id)
-            } else {
-                hint.title.clone()
-            },
-            original_title: hint.original_title.clone(),
-            year: hint.year,
-            status: String::new(),
-            release_date: String::new(),
-            poster_path: String::new(),
-            backdrop_path: String::new(),
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let target_st = if req.storage.trim().is_empty() {
-            "115"
-        } else {
-            req.storage.trim()
-        };
-        match state
-            .subscription
-            .subscribe_media(&media_row, &seasons_eps, target_st)
-            .await
+        // Reuse existing subscription for `(kind, tmdb_id)` instead of duplicating or clobbering
+        // rich `media_seasons` with a 1-episode stub.
+        if let Ok(Some(existing_sid)) = sqlx::query_scalar::<_, i64>(
+            r#"SELECT s.id FROM subscriptions s
+               JOIN media_items m ON m.id = s.media_item_id
+               WHERE LOWER(m.kind) = LOWER(?) AND m.tmdb_id = ?
+               ORDER BY s.id DESC LIMIT 1"#,
+        )
+        .bind(sub_kind)
+        .bind(hint.tmdb_id)
+        .fetch_optional(state.store.pool())
+        .await
         {
-            Ok(sid) => {
-                created_sub_id = sid;
-                let meta = build_identity_meta_for_media(&state, &media_row, None).await;
-                let _ = state
-                    .subscription
-                    .save_subscription_identity_meta(sid, &meta)
-                    .await;
+            created_sub_id = existing_sid;
+        } else {
+            let pre_existing_media_id: Option<i64> = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM media_items WHERE LOWER(kind) = LOWER(?) AND tmdb_id = ? LIMIT 1",
+            )
+            .bind(sub_kind)
+            .bind(hint.tmdb_id)
+            .fetch_optional(state.store.pool())
+            .await
+            .ok()
+            .flatten();
+            let pre_existing_seasons: Vec<MediaSeasonRow> = if let Some(mid) = pre_existing_media_id {
+                state
+                    .store
+                    .list_media_seasons(mid)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let seasons_eps = if sub_kind == "tv" {
+                if !pre_existing_seasons.is_empty() {
+                    pre_existing_seasons
+                        .iter()
+                        .filter(|s| s.season_number > 0)
+                        .map(|s| (s.season_number, s.episode_count.max(1)))
+                        .collect()
+                } else {
+                    let s = hint.season_number.unwrap_or(1).max(1);
+                    vec![(s, 1)]
+                }
+            } else {
+                vec![]
+            };
+            let media_row = MediaItemRow {
+                id: 0,
+                kind: sub_kind.to_owned(),
+                tmdb_id: hint.tmdb_id,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: if hint.title.is_empty() {
+                    format!("TMDB #{}", hint.tmdb_id)
+                } else {
+                    hint.title.clone()
+                },
+                original_title: hint.original_title.clone(),
+                year: hint.year,
+                status: String::new(),
+                release_date: String::new(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            let target_st = if !req.storage.trim().is_empty() {
+                req.storage.trim().to_owned()
+            } else if !cfg.subscription.default_storage_id.trim().is_empty() {
+                cfg.subscription.default_storage_id.trim().to_owned()
+            } else {
+                "115".to_owned()
+            };
+            match state
+                .subscription
+                .subscribe_media(&media_row, &seasons_eps, &target_st)
+                .await
+            {
+                Ok(sid) => {
+                    created_sub_id = sid;
+                    if !pre_existing_seasons.is_empty()
+                        && let Ok(Some(sub_row)) = state.store.get_subscription(sid).await
+                    {
+                        let mut restored = pre_existing_seasons;
+                        for ms in &mut restored {
+                            ms.media_item_id = sub_row.media_item_id;
+                        }
+                        let _ = state
+                            .store
+                            .upsert_media_seasons(sub_row.media_item_id, &restored)
+                            .await;
+                    }
+                    let meta = build_identity_meta_for_media(&state, &media_row, None).await;
+                    let _ = state
+                        .subscription
+                        .save_subscription_identity_meta(sid, &meta)
+                        .await;
+                    let _ = state
+                        .subscription
+                        .reconcile_subscription_with_shadow(sid)
+                        .await;
+                }
+                Err(e) => sub_warning = format!("自动创建订阅失败: {e}"),
             }
-            Err(e) => sub_warning = format!("自动创建订阅失败: {e}"),
         }
     }
 
@@ -5140,21 +5422,10 @@ async fn submit_links(
 
     let (submitted, dispatch_msg) = match effective_target.as_str() {
         "downloader" => {
-            let dl_id = if !req.downloader_id.trim().is_empty() {
-                req.downloader_id.trim().to_owned()
-            } else if !cfg.subscription.default_downloader_id.trim().is_empty() {
-                cfg.subscription.default_downloader_id.trim().to_owned()
-            } else {
-                state
-                    .downloaders
-                    .iter()
-                    .next()
-                    .map(|e| e.key().clone())
-                    .unwrap_or_default()
-            };
-            let Some(dl) = state.downloaders.get(&dl_id).map(|e| e.value().clone()) else {
+            let Some(dl) = crate::scheduler::resolve_downloader(&state, &req.downloader_id) else {
                 return api_err(StatusCode::BAD_REQUEST, "尚未配置并启用任何下载器");
             };
+            let dl_id = dl.id().to_owned();
             let dl_url = links
                 .iter()
                 .find(|l| l.kind == "magnet")
@@ -5246,7 +5517,7 @@ async fn submit_links(
                                 canonical_title: hint.title.clone(),
                                 original_title: hint.original_title.clone(),
                                 media_year: hint.year,
-                                season_number: hint.season_number.filter(|&s| s > 0),
+                                season_number: hint.season_number.filter(|&s| s >= 0),
                                 origin: "link_submit".into(),
                                 recorded_at: Utc::now().timestamp(),
                             },
@@ -5337,6 +5608,7 @@ async fn submit_links(
                             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("queued"))
                             .map(str::to_owned)
                             .or_else(|| extract_magnet_info_hash(url))
+                            .or_else(|| extract_ed2k_info_hash(url))
                             .unwrap_or_else(|| url.clone());
                         if first_tid.is_empty() {
                             first_tid = raw_tid.clone();
@@ -6603,7 +6875,7 @@ async fn search_sources(
         tmdb_id: req.tmdb_id.filter(|&id| id > 0),
         imdb_id: req.imdb_id.clone().filter(|s| !s.trim().is_empty()),
         media_type: req.kind.clone(),
-        season: req.season.filter(|&s| s > 0),
+        season: req.season.filter(|&s| s >= 0),
         episode: req.episode.filter(|&e| e > 0),
     };
 
@@ -7402,15 +7674,57 @@ async fn submit_cloud_offline_batch_idempotent(
         Ok(ids) => Ok(ids),
         Err(e) if urls.len() == 1 && hexgate_p115::sdk::is_offline_task_existed_error(&e) => {
             let single = urls[0].trim();
-            let resolved = extract_magnet_info_hash(single)
+            // Match Go `subscription_runtime.go:979-982`: only treat errcode=10008 as idempotent
+            // success when a concrete info_hash can be extracted from the URL.
+            let Some(resolved) = extract_magnet_info_hash(single)
                 .or_else(|| extract_ed2k_info_hash(single))
-                .unwrap_or_else(|| "queued".to_owned());
+            else {
+                return Err(e);
+            };
             tracing::info!(
                 storage = %storage,
                 resolved_hash = %resolved,
                 "115 offline task already exists; treating submission as idempotent success"
             );
             Ok(vec![resolved])
+        }
+        Err(_batch_err) if urls.len() > 1 => {
+            // Fall back to per-URL submission so multi-URL batches handle per-item `10008`
+            // idempotently without index misalignment or failing the whole batch on one duplicate.
+            let mut out = Vec::with_capacity(urls.len());
+            for u in urls {
+                let single_res = state
+                    .services
+                    .filemanager
+                    .add_offline_batch(storage, std::slice::from_ref(u), dir_id)
+                    .await;
+                match single_res {
+                    Ok(mut ids) => {
+                        let resolved = ids
+                            .pop()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| extract_magnet_info_hash(u))
+                            .or_else(|| extract_ed2k_info_hash(u))
+                            .unwrap_or_default();
+                        out.push(resolved);
+                    }
+                    Err(se) if hexgate_p115::sdk::is_offline_task_existed_error(&se) => {
+                        let Some(resolved) = extract_magnet_info_hash(u)
+                            .or_else(|| extract_ed2k_info_hash(u))
+                        else {
+                            return Err(se);
+                        };
+                        tracing::info!(
+                            storage = %storage,
+                            resolved_hash = %resolved,
+                            "115 offline task already exists in multi-URL fallback; treating as idempotent success"
+                        );
+                        out.push(resolved);
+                    }
+                    Err(se) => return Err(se),
+                }
+            }
+            Ok(out)
         }
         Err(e) => Err(e),
     }
@@ -7783,21 +8097,10 @@ async fn dispatch_source_item(
             }
         }
         "downloader_submit" => {
-            let dl_id = if !req.downloader_id.trim().is_empty() {
-                req.downloader_id.trim().to_owned()
-            } else if !cfg.subscription.default_downloader_id.trim().is_empty() {
-                cfg.subscription.default_downloader_id.trim().to_owned()
-            } else {
-                state
-                    .downloaders
-                    .iter()
-                    .next()
-                    .map(|e| e.key().clone())
-                    .unwrap_or_default()
-            };
-            let Some(dl) = state.downloaders.get(&dl_id).map(|e| e.value().clone()) else {
+            let Some(dl) = crate::scheduler::resolve_downloader(&state, &req.downloader_id) else {
                 return api_err(StatusCode::BAD_REQUEST, "尚未配置下载器");
             };
+            let dl_id = dl.id().to_owned();
             if resolved_url.to_ascii_lowercase().starts_with("ed2k://") {
                 return api_err(
                     StatusCode::BAD_REQUEST,
@@ -7879,7 +8182,7 @@ async fn dispatch_source_item(
                                 canonical_title: hint.title.clone(),
                                 original_title: hint.original_title.clone(),
                                 media_year: hint.year,
-                                season_number: hint.season_number.filter(|&s| s > 0),
+                                season_number: hint.season_number.filter(|&s| s >= 0),
                                 origin: "active_search".into(),
                                 recorded_at: Utc::now().timestamp(),
                             },
@@ -9076,10 +9379,16 @@ struct CreateSubReq {
     douban_id: String,
     #[serde(default)]
     title: String,
-    #[serde(default = "default_storage_115")]
+    #[serde(default)]
     target_storage_id: String,
     #[serde(default)]
+    playback_storage_id: String,
+    #[serde(default)]
     downloader_id: String,
+    #[serde(default)]
+    organizer_task_index: Option<i64>,
+    #[serde(default)]
+    strm_task_indexes: Option<Vec<i64>>,
     #[serde(default)]
     selection_mode: Option<String>,
     #[serde(default)]
@@ -9090,6 +9399,8 @@ struct CreateSubReq {
     seasons: Vec<i64>,
     #[serde(default)]
     seasons_episodes: Vec<(i64, i64)>,
+    #[serde(default)]
+    episode_caps: BTreeMap<i64, EpisodeCap>,
     #[serde(default)]
     follow_future: Option<bool>,
     #[serde(default)]
@@ -9395,6 +9706,49 @@ async fn create_subscription(
         final_seasons.clear();
     }
 
+    // Validate / auto-bind rule_set_id before inserting when selection_mode == "rule"
+    let create_mode_trimmed = req
+        .selection_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("smart");
+    let create_is_rule = create_mode_trimmed.eq_ignore_ascii_case("rule");
+    let create_is_smart = create_mode_trimmed.eq_ignore_ascii_case("smart");
+    let resolved_create_rule_set_id: Option<i64> = if create_is_smart {
+        None
+    } else if create_is_rule {
+        if let Some(rs_id) = req.rule_set_id.filter(|&v| v > 0) {
+            Some(rs_id)
+        } else {
+            let rules = hexgate_subscription::load_rule_sets(&state.store)
+                .await
+                .unwrap_or_default();
+            let pick_identity = hexgate_subscription::MediaIdentity {
+                kind: media.kind.clone(),
+                tmdb_id: media.tmdb_id,
+                title: media.title.clone(),
+                original_title: media.original_title.clone(),
+                year: media.year as i32,
+                original_language: req.original_language.trim().to_owned(),
+                origin_countries: req.origin_countries.clone(),
+                genre_ids: req.genre_ids.iter().map(|&g| g as i32).collect(),
+                ..Default::default()
+            };
+            match hexgate_subscription::pick_rule_set(&pick_identity, &rules) {
+                Some((picked, _)) => Some(picked.id),
+                None => {
+                    return api_err(
+                        StatusCode::BAD_REQUEST,
+                        "规则模式需要绑定规则组，当前尚未配置可用规则组",
+                    );
+                }
+            }
+        }
+    } else {
+        req.rule_set_id.filter(|&v| v > 0)
+    };
+
     match state
         .subscription
         .subscribe_media(&media, &seasons_episodes, &target_storage)
@@ -9492,20 +9846,29 @@ async fn create_subscription(
             } else {
                 Some(serde_json::to_string(&req.source_ids).unwrap_or_else(|_| "[]".into()))
             };
-            let create_is_smart = req
-                .selection_mode
-                .as_deref()
-                .is_some_and(|m| m.trim().eq_ignore_ascii_case("smart"));
-            let effective_create_rule_set_id = if create_is_smart {
-                None
-            } else {
-                req.rule_set_id.filter(|&v| v > 0)
+            let effective_create_rule_set_id = resolved_create_rule_set_id;
+            // Bidirectionally sync `upgrade_enabled` and `smart_policy.allow_upgrade` on create.
+            let mut synced_smart_policy = req.smart_policy.clone();
+            let effective_upgrade_enabled = match (req.upgrade_enabled, &mut synced_smart_policy) {
+                (Some(u), Some(pol)) => {
+                    pol.allow_upgrade = u;
+                    Some(u)
+                }
+                (None, Some(pol)) => Some(pol.allow_upgrade),
+                (u, None) => u,
             };
+            let create_strm_indexes_json = req
+                .strm_task_indexes
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()));
             let _ = sqlx::query(
                 r#"UPDATE subscriptions
                    SET rule_set_id = CASE WHEN ? THEN NULL ELSE COALESCE(?, rule_set_id) END,
                        selection_mode = COALESCE(?, selection_mode),
+                       playback_storage_id = CASE WHEN ? <> '' THEN ? ELSE playback_storage_id END,
                        downloader_id = CASE WHEN ? <> '' THEN ? ELSE downloader_id END,
+                       organizer_task_index = COALESCE(?, organizer_task_index),
+                       strm_task_indexes_json = COALESCE(?, strm_task_indexes_json),
                        seasons_json = ?,
                        follow_future = COALESCE(?, follow_future),
                        upgrade_enabled = COALESCE(?, upgrade_enabled),
@@ -9521,18 +9884,32 @@ async fn create_subscription(
                     .map(str::trim)
                     .filter(|s| !s.is_empty()),
             )
+            .bind(req.playback_storage_id.trim())
+            .bind(req.playback_storage_id.trim())
             .bind(req.downloader_id.trim())
             .bind(req.downloader_id.trim())
+            .bind(req.organizer_task_index)
+            .bind(create_strm_indexes_json)
             .bind(&seasons_json_str)
             .bind(effective_follow_future)
-            .bind(req.upgrade_enabled)
+            .bind(effective_upgrade_enabled)
             .bind(src_json)
             .bind(&now)
             .bind(id)
             .execute(state.store.pool())
             .await;
 
-            if let Some(ref pol) = req.smart_policy
+            if !req.episode_caps.is_empty() {
+                let mut gap_meta = state
+                    .subscription
+                    .load_gap_meta(id)
+                    .await
+                    .unwrap_or_default();
+                gap_meta.episode_caps = req.episode_caps.clone();
+                let _ = state.subscription.save_gap_meta(id, &gap_meta).await;
+            }
+
+            if let Some(ref pol) = synced_smart_policy
                 && let Ok(pol_json) = serde_json::to_string(pol)
             {
                 let _ = state
@@ -9616,6 +9993,10 @@ struct UpdateSubReq {
     playback_storage_id: Option<String>,
     #[serde(default)]
     downloader_id: Option<String>,
+    #[serde(default)]
+    organizer_task_index: Option<i64>,
+    #[serde(default)]
+    strm_task_indexes: Option<Vec<i64>>,
     #[serde(default)]
     follow_future: Option<bool>,
     #[serde(default)]
@@ -9839,21 +10220,109 @@ async fn update_subscription(
         .as_deref()
         .is_some_and(|m| m.trim().eq_ignore_ascii_case("smart"));
     let clear_rule_set_id = switching_to_smart || req.rule_set_id.is_some_and(|v| v <= 0);
-    let next_rule_set_id = if clear_rule_set_id {
+    let effective_next_mode = req
+        .selection_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&prev_mode)
+        .to_owned();
+    let mut next_rule_set_id = if clear_rule_set_id {
         None
     } else {
         req.rule_set_id.filter(|&v| v > 0)
     };
-    let effective_next_mode = req
-        .selection_mode
-        .as_deref()
-        .unwrap_or(&prev_mode)
-        .to_owned();
-    let effective_next_rule_set_id = if clear_rule_set_id {
+    let mut effective_next_rule_set_id = if clear_rule_set_id {
         None
     } else {
         next_rule_set_id.or(prev_rule_set_id)
     };
+    let explicitly_cleared_rule_set = req.rule_set_id.is_some_and(|v| v <= 0)
+        && !req
+            .selection_mode
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("rule"));
+    // Auto-bind a matching rule set when switching to / staying in "rule" mode with no bound rule set,
+    // unless the caller explicitly cleared `rule_set_id` (e.g. `rule_set_id: 0`).
+    if effective_next_mode.eq_ignore_ascii_case("rule")
+        && effective_next_rule_set_id.is_none()
+        && !explicitly_cleared_rule_set
+    {
+        let rules = hexgate_subscription::load_rule_sets(&state.store)
+            .await
+            .unwrap_or_default();
+        let media_for_pick = state.store.get_media_item(sub.media_item_id).await.ok().flatten();
+        let meta_for_pick = state
+            .subscription
+            .load_subscription_identity_meta(id)
+            .await
+            .unwrap_or_default();
+        let pick_identity = hexgate_subscription::MediaIdentity {
+            kind: media_for_pick
+                .as_ref()
+                .map(|m| m.kind.clone())
+                .unwrap_or_else(|| "tv".into()),
+            tmdb_id: media_for_pick.as_ref().map(|m| m.tmdb_id).unwrap_or(0),
+            title: media_for_pick
+                .as_ref()
+                .map(|m| m.title.clone())
+                .unwrap_or_default(),
+            original_title: media_for_pick
+                .as_ref()
+                .map(|m| m.original_title.clone())
+                .unwrap_or_default(),
+            year: media_for_pick.as_ref().map(|m| m.year as i32).unwrap_or(0),
+            original_language: meta_for_pick.original_language,
+            origin_countries: meta_for_pick.origin_countries,
+            genre_ids: meta_for_pick.genre_ids.iter().map(|&g| g as i32).collect(),
+            ..Default::default()
+        };
+        match hexgate_subscription::pick_rule_set(&pick_identity, &rules) {
+            Some((picked, _)) => {
+                next_rule_set_id = Some(picked.id);
+                effective_next_rule_set_id = Some(picked.id);
+            }
+            None => {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    "规则模式需要绑定规则组，当前尚未配置可用规则组",
+                );
+            }
+        }
+    }
+    // Bidirectionally sync `upgrade_enabled` and `sub_smart_memory.allow_upgrade` on update.
+    let mut synced_smart_policy = req.smart_policy.clone();
+    let effective_upgrade_enabled = match (req.upgrade_enabled, &mut synced_smart_policy) {
+        (Some(u), Some(pol)) => {
+            pol.allow_upgrade = u;
+            Some(u)
+        }
+        (None, Some(pol)) => Some(pol.allow_upgrade),
+        (Some(u), None) => {
+            if let Ok(mut existing_pol) = serde_json::from_str::<SmartPolicy>(&prev_smart_json) {
+                existing_pol.allow_upgrade = u;
+                synced_smart_policy = Some(existing_pol);
+            }
+            Some(u)
+        }
+        (None, None) => None,
+    };
+    let clean_selection_mode = req
+        .selection_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let clean_target_storage = req
+        .target_storage_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let update_strm_indexes_json = req
+        .strm_task_indexes
+        .as_ref()
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()));
     if let Err(e) = sqlx::query(
         r#"UPDATE subscriptions
            SET rule_set_id = CASE WHEN ? THEN NULL ELSE COALESCE(?, rule_set_id) END,
@@ -9861,6 +10330,8 @@ async fn update_subscription(
                target_storage_id = COALESCE(?, target_storage_id),
                playback_storage_id = COALESCE(?, playback_storage_id),
                downloader_id = COALESCE(?, downloader_id),
+               organizer_task_index = COALESCE(?, organizer_task_index),
+               strm_task_indexes_json = COALESCE(?, strm_task_indexes_json),
                follow_future = COALESCE(?, follow_future),
                upgrade_enabled = COALESCE(?, upgrade_enabled),
                seasons_json = COALESCE(?, seasons_json),
@@ -9868,14 +10339,16 @@ async fn update_subscription(
                updated_at = ?
            WHERE id = ?"#,
     )
-    .bind(clear_rule_set_id)
+    .bind(clear_rule_set_id && next_rule_set_id.is_none())
     .bind(next_rule_set_id)
-    .bind(req.selection_mode)
-    .bind(req.target_storage_id)
+    .bind(clean_selection_mode)
+    .bind(clean_target_storage.as_deref())
     .bind(req.playback_storage_id)
     .bind(req.downloader_id)
+    .bind(req.organizer_task_index)
+    .bind(update_strm_indexes_json)
     .bind(req.follow_future)
-    .bind(req.upgrade_enabled)
+    .bind(effective_upgrade_enabled)
     .bind(seasons_json)
     .bind(source_ids_json)
     .bind(&now)
@@ -9885,8 +10358,26 @@ async fn update_subscription(
     {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    // Propagate target_storage_id changes to in-flight PT attempts so completed downloads
+    // upload to the newly selected cloud storage.
+    if let Some(ref next_storage) = clean_target_storage
+        && next_storage != &sub.target_storage_id
+    {
+        let _ = sqlx::query(
+            r#"UPDATE subscription_attempts
+               SET target_storage_id = ?, updated_at = ?
+               WHERE subscription_id = ?
+                 AND delivery_method = 'pt_upload'
+                 AND status IN ('submitting', 'active', 'trial', 'replacement_pending')"#,
+        )
+        .bind(next_storage)
+        .bind(&now)
+        .bind(id)
+        .execute(state.store.pool())
+        .await;
+    }
     let mut next_smart_json = prev_smart_json.clone();
-    if let Some(ref pol) = req.smart_policy
+    if let Some(ref pol) = synced_smart_policy
         && let Ok(pol_json) = serde_json::to_string(pol)
     {
         next_smart_json = pol_json.clone();
@@ -10072,8 +10563,20 @@ async fn pause_subscription(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
+    if state.store.get_subscription(id).await.ok().flatten().is_none() {
+        return api_err(StatusCode::NOT_FOUND, "subscription not found");
+    }
     match state.subscription.pause_subscription(id).await {
         Ok(()) => {
+            let _ = state
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: id,
+                    event_type: "paused".into(),
+                    summary: "已暂停订阅".into(),
+                    ..Default::default()
+                })
+                .await;
             let detail = hydrate_subscription_detail(&state, id).await;
             api_ok(json!({ "status": "paused", "subscription": detail }))
         }
@@ -10086,10 +10589,27 @@ async fn resume_subscription(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
+    if state.store.get_subscription(id).await.ok().flatten().is_none() {
+        return api_err(StatusCode::NOT_FOUND, "subscription not found");
+    }
     match state.subscription.resume_subscription(id).await {
         Ok(()) => {
+            let final_status = state
+                .subscription
+                .recompute_subscription_status(id)
+                .await
+                .unwrap_or_else(|_| "active".into());
+            let _ = state
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: id,
+                    event_type: "resumed".into(),
+                    summary: format!("已恢复订阅（当前状态：{final_status}）"),
+                    ..Default::default()
+                })
+                .await;
             let detail = hydrate_subscription_detail(&state, id).await;
-            api_ok(json!({ "status": "active", "subscription": detail }))
+            api_ok(json!({ "status": final_status, "subscription": detail }))
         }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -10270,14 +10790,31 @@ async fn delete_subscription(
     if q.delete_torrents {
         for (dl_id, hashes) in candidate_hashes_by_dl {
             let protected = protected_hashes_by_dl.get(&dl_id);
-            let safe_hashes: Vec<String> = hashes
-                .into_iter()
-                .filter(|h| protected.is_none_or(|set| !set.contains(&h.to_ascii_lowercase())))
-                .collect();
+            let mut safe_hashes: Vec<String> = Vec::new();
+            for h in hashes {
+                if protected.is_some_and(|set| set.contains(&h.to_ascii_lowercase())) {
+                    continue;
+                }
+                if state
+                    .store
+                    .has_other_subscription_pt_attempt_for_hash(&dl_id, &h, id)
+                    .await
+                    .unwrap_or(true)
+                {
+                    tracing::warn!(
+                        subscription_id = id,
+                        downloader_id = %dl_id,
+                        info_hash = %h,
+                        "delete_subscription: skipping torrent deletion because another subscription references the same info_hash"
+                    );
+                    continue;
+                }
+                safe_hashes.push(h);
+            }
             if safe_hashes.is_empty() {
                 continue;
             }
-            if let Some(dl) = state.downloaders.get(&dl_id).map(|e| e.value().clone())
+            if let Some(dl) = crate::scheduler::resolve_downloader(&state, &dl_id)
                 && dl.delete(&safe_hashes, q.delete_files).await.is_ok()
             {
                 deleted_torrents += safe_hashes.len();
@@ -10630,14 +11167,57 @@ async fn put_sub_smart_memory(
     Path(id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    match state
+    let Some(sub) = state.store.get_subscription(id).await.ok().flatten() else {
+        return api_err(StatusCode::NOT_FOUND, "subscription not found");
+    };
+    let pol: SmartPolicy = match serde_json::from_value(payload) {
+        Ok(p) => p,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("无效的智能策略配置: {e}")),
+    };
+    let prev_smart_json = state
         .store
-        .put_user_preference("sub_smart_memory", &id.to_string(), &payload.to_string())
+        .get_user_preference("sub_smart_memory", &id.to_string())
+        .await
+        .ok()
+        .flatten()
+        .map(|r| r.value_json)
+        .unwrap_or_default();
+    let next_smart_json = match serde_json::to_string(&pol) {
+        Ok(s) => s,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = state
+        .store
+        .put_user_preference("sub_smart_memory", &id.to_string(), &next_smart_json)
         .await
     {
-        Ok(()) => api_ok(json!({ "ok": true, "subscription_id": id, "override": payload })),
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
+    let now_dt = Utc::now();
+    let _ = sqlx::query(
+        "UPDATE subscriptions SET upgrade_enabled = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(pol.allow_upgrade)
+    .bind(now_dt.to_rfc3339())
+    .bind(id)
+    .execute(state.store.pool())
+    .await;
+    if let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await {
+        let _ = refresh_waiting_units_on_policy_change(
+            &state,
+            id,
+            &media.kind,
+            &sub.selection_mode,
+            &sub.selection_mode,
+            sub.rule_set_id,
+            sub.rule_set_id,
+            &prev_smart_json,
+            &next_smart_json,
+            now_dt,
+        )
+        .await;
+    }
+    api_ok(json!({ "ok": true, "subscription_id": id, "override": pol }))
 }
 
 // --- Per-subscription Pinned Shares ---
@@ -11085,6 +11665,9 @@ async fn ingest_subscription_candidates(
         let subs = state.store.list_subscriptions().await.unwrap_or_default();
         let pref = QualityPreference::default();
         for sub in subs {
+            if sub.status.trim().eq_ignore_ascii_case("paused") {
+                continue;
+            }
             if !sub.status.trim().eq_ignore_ascii_case("active") && !sub.upgrade_enabled {
                 continue;
             }
@@ -11147,28 +11730,41 @@ fn source_allowed_for_sub(allowed: &HashSet<String>, source_id: &str) -> bool {
 }
 
 fn source_item_to_candidate_row(src_id: &str, it: &SourceItem) -> hexgate_db::ResourceCandidateRow {
-    let fp = hexgate_sources::make_fingerprint(
-        if it.provider.is_empty() {
-            src_id
-        } else {
-            &it.provider
-        },
-        if !it.download_url.is_empty() {
-            &it.download_url
-        } else if !it.external_id.is_empty() {
-            &it.external_id
-        } else {
-            &it.title
-        },
-    );
+    let source_kind = if it.source_kind.trim().is_empty() {
+        "cloud_share".to_owned()
+    } else {
+        it.source_kind.trim().to_owned()
+    };
+    let fp = hexgate_sources::canonical_source_item_fingerprint(it, &source_kind);
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let expires_at = (now + chrono::Duration::days(30)).to_rfc3339();
+    let parsed = hexgate_subscription::parse_candidate(&hexgate_subscription::CandidateIdentityInput {
+        fingerprint: fp.clone(),
+        source_kind: source_kind.clone(),
+        provider: it.provider.clone(),
+        category: it.category.clone(),
+        title: it.title.clone(),
+        subtitle: it.subtitle.clone(),
+        download_url: it.download_url.clone(),
+        ed2k: it.ed2k.clone(),
+        imdb_id: it.imdb_id.clone(),
+        douban_id: it.douban_id.clone(),
+        tmdb_id: it.tmdb_id,
+        season_hint: it.season,
+        episode_hint: it.episode,
+        size_bytes: it.size_bytes,
+        seeders: it.seeders,
+        download_factor: it.download_factor,
+        hit_and_run: it.hit_and_run,
+        files_hint: it.files_hint.clone(),
+        ..Default::default()
+    });
+    let parsed_json = serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".into());
     hexgate_db::ResourceCandidateRow {
         fingerprint: fp,
         source_instance_id: src_id.to_owned(),
-        source_kind: if it.source_kind.is_empty() {
-            "cloud_share".into()
-        } else {
-            it.source_kind.clone()
-        },
+        source_kind,
         provider: it.provider.clone(),
         category: it.category.clone(),
         external_id: it.external_id.clone(),
@@ -11192,6 +11788,11 @@ fn source_item_to_candidate_row(src_id: &str, it: &SourceItem) -> hexgate_db::Re
         published_at: (it.published_at > 0)
             .then(|| DateTime::from_timestamp(it.published_at, 0).map(|dt| dt.to_rfc3339()))
             .flatten(),
+        observed_at: now_str.clone(),
+        parsed_json,
+        parse_version: 1,
+        last_seen_at: now_str,
+        expires_at: Some(expires_at),
         ..Default::default()
     }
 }
@@ -11556,6 +12157,15 @@ async fn poll_sources_and_match_active_subscriptions(
                     "warnings": resp.warnings,
                 }));
             }
+            Ok(Err(HexError::Unsupported(_))) => {
+                source_results.push(json!({
+                    "source_id": src_id,
+                    "plugin_type": src_kind,
+                    "ok": true,
+                    "skipped": true,
+                    "fetched": 0,
+                }));
+            }
             Ok(Err(e)) => {
                 source_results.push(json!({
                     "source_id": src_id,
@@ -11630,11 +12240,11 @@ async fn poll_subscription_feeds(
         "1" | "true"
     ) || matches!(q.force.trim().to_ascii_lowercase().as_str(), "0" | "false");
 
-    // Non-PT sources only (`poll-pt` handles PT download attempt polling)
+    // Include all enabled sources (including PT/Torznab sites that expose RSS via `fetch_feed`;
+    // sources without feed support return `HexError::Unsupported` and are silently skipped).
     let sources: Vec<(String, Arc<dyn hexgate_sources::ResourceSource>)> = state
         .sources
         .iter()
-        .filter(|e| !matches!(e.value().kind().to_ascii_lowercase().as_str(), "pt" | "torznab"))
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
 
@@ -11790,23 +12400,36 @@ async fn get_subscription_schedule(
             .list_schedule_obligations_by_subscription(sub.id)
             .await
             .unwrap_or_default();
-        let mut ob_air_dates: HashMap<(i64, i64), String> = HashMap::new();
+        let mut ob_map: HashMap<(i64, i64), hexgate_db::SubscriptionScheduleObligationRow> =
+            HashMap::new();
         for ob in obligations {
-            if !ob.air_date.trim().is_empty() {
-                ob_air_dates.insert((ob.season_number, ob.episode_number), ob.air_date);
-            }
+            ob_map.insert((ob.season_number, ob.episode_number), ob);
         }
+        let movie_sched = if media.kind.eq_ignore_ascii_case("movie") {
+            state
+                .store
+                .list_movie_search_schedules(&[sub.id])
+                .await
+                .ok()
+                .and_then(|mut v| v.pop())
+        } else {
+            None
+        };
 
         let wanted = state.store.list_wanted_items(sub.id).await.unwrap_or_default();
         for w in wanted {
+            if !w.in_scope {
+                continue;
+            }
             let (ep_name, season_ep_air) = ep_meta_map
                 .get(&(w.season_number, w.episode_number))
                 .cloned()
                 .unwrap_or_default();
+            let ob = ob_map.get(&(w.season_number, w.episode_number));
             let air_date = if !w.air_date.trim().is_empty() {
                 w.air_date.trim().to_owned()
-            } else if let Some(oa) = ob_air_dates.get(&(w.season_number, w.episode_number)) {
-                oa.trim().to_owned()
+            } else if let Some(oa) = ob.map(|o| o.air_date.trim()).filter(|s| !s.is_empty()) {
+                oa.to_owned()
             } else if !season_ep_air.trim().is_empty() {
                 season_ep_air.trim().to_owned()
             } else if media.kind.eq_ignore_ascii_case("movie")
@@ -11840,6 +12463,17 @@ async fn get_subscription_schedule(
                 "in_scope": w.in_scope,
                 "emby_synced": w.emby_synced,
                 "selection_state": selection_state,
+                "obligation_status": ob.map(|o| o.status.as_str()).unwrap_or(""),
+                "previous_air_date": ob.map(|o| o.previous_air_date.as_str()).unwrap_or(""),
+                "rescheduled_count": ob.map(|o| o.rescheduled_count).unwrap_or(0),
+                "last_rescheduled_at": ob.and_then(|o| o.last_rescheduled_at.clone()),
+                "movie_schedule": movie_sched.as_ref().map(|ms| json!({
+                    "phase": ms.phase,
+                    "release_date": ms.release_date,
+                    "previous_release_date": ms.previous_release_date,
+                    "next_search_at": ms.next_search_at,
+                    "rescheduled_count": ms.rescheduled_count,
+                })),
             }));
         }
     }
@@ -11890,11 +12524,17 @@ async fn get_subscription_schedule_reschedules(
 
 async fn refresh_subscription_metadata(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let Some(tmdb) = state.shared_tmdb_client() else {
-        return api_ok(json!({ "refreshed": 0, "warning": "TMDB API key 未配置" }));
+        return api_ok(json!({ "refreshed": 0, "warning": "TMDB API key 未配置", "errors": [] }));
     };
     let subs = state.store.list_subscriptions().await.unwrap_or_default();
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339();
     let mut refreshed = 0usize;
+    let mut errors: Vec<String> = Vec::new();
     for sub in subs {
+        if sub.status == "paused" {
+            continue;
+        }
         let Some(media) = state
             .store
             .get_media_item(sub.media_item_id)
@@ -11907,41 +12547,140 @@ async fn refresh_subscription_metadata(_auth: AdminAuth, State(state): State<App
         if media.tmdb_id <= 0 {
             continue;
         }
-        if let Ok(det) = tmdb.fetch_subscription_details(&media.kind, media.tmdb_id).await {
-            let seasons: Vec<MediaSeasonRow> = det
-                .seasons
-                .iter()
-                .map(|s| MediaSeasonRow {
-                    id: 0,
-                    media_item_id: media.id,
-                    season_number: s.season_number as i64,
-                    name: s.name.clone(),
-                    air_date: s.air_date.clone(),
-                    episode_count: s.episode_count.max(s.episodes.len() as i32) as i64,
-                    episodes_json: serde_json::to_string(&s.episodes)
-                        .unwrap_or_else(|_| "[]".into()),
-                    created_at: String::new(),
-                    updated_at: String::new(),
-                })
-                .collect();
-            let _ = state.store.upsert_media_seasons(media.id, &seasons).await;
-            let mut meta = MediaIdentityMeta::from_tmdb_subscription_details(&det);
-            if media.kind.trim().eq_ignore_ascii_case("movie") {
-                meta.identity_twins =
-                    discover_movie_identity_twins(&tmdb, &media, &seasons).await;
+        match tmdb.fetch_subscription_details(&media.kind, media.tmdb_id).await {
+            Ok(det) => {
+                let updated_media = MediaItemRow {
+                    id: media.id,
+                    kind: media.kind.clone(),
+                    tmdb_id: media.tmdb_id,
+                    imdb_id: if !det.imdb_id.trim().is_empty() {
+                        det.imdb_id.clone()
+                    } else {
+                        media.imdb_id.clone()
+                    },
+                    douban_id: media.douban_id.clone(),
+                    title: if !det.title.trim().is_empty() {
+                        det.title.clone()
+                    } else {
+                        media.title.clone()
+                    },
+                    original_title: if !det.original_title.trim().is_empty() {
+                        det.original_title.clone()
+                    } else {
+                        media.original_title.clone()
+                    },
+                    year: det
+                        .year
+                        .map(i64::from)
+                        .filter(|&y| y > 0)
+                        .unwrap_or(media.year),
+                    status: if !det.status.trim().is_empty() {
+                        det.status.clone()
+                    } else {
+                        media.status.clone()
+                    },
+                    release_date: if !det.release_date.trim().is_empty() {
+                        det.release_date.clone()
+                    } else {
+                        media.release_date.clone()
+                    },
+                    poster_path: if !det.poster_path.trim().is_empty() {
+                        det.poster_path.clone()
+                    } else {
+                        media.poster_path.clone()
+                    },
+                    backdrop_path: if !det.backdrop_path.trim().is_empty() {
+                        det.backdrop_path.clone()
+                    } else {
+                        media.backdrop_path.clone()
+                    },
+                    created_at: media.created_at.clone(),
+                    updated_at: now_iso.clone(),
+                };
+                let _ = state.store.upsert_media_item(&updated_media).await;
+                let _ = sqlx::query(
+                    "UPDATE media_items SET metadata_refreshed_at = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(&now_iso)
+                .bind(&now_iso)
+                .bind(media.id)
+                .execute(state.store.pool())
+                .await;
+
+                let seasons: Vec<MediaSeasonRow> = det
+                    .seasons
+                    .iter()
+                    .map(|s| MediaSeasonRow {
+                        id: 0,
+                        media_item_id: media.id,
+                        season_number: s.season_number as i64,
+                        name: s.name.clone(),
+                        air_date: s.air_date.clone(),
+                        episode_count: s.episode_count.max(s.episodes.len() as i32) as i64,
+                        episodes_json: serde_json::to_string(&s.episodes)
+                            .unwrap_or_else(|_| "[]".into()),
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    })
+                    .collect();
+                let _ = state.store.upsert_media_seasons(media.id, &seasons).await;
+
+                // Merge with existing MediaIdentityMeta instead of clobbering user aliases / imdb_id.
+                let prev_meta = state
+                    .subscription
+                    .load_subscription_identity_meta(sub.id)
+                    .await
+                    .unwrap_or_default();
+                let mut meta = MediaIdentityMeta::from_tmdb_subscription_details(&det);
+                if meta.imdb_id.trim().is_empty() && !prev_meta.imdb_id.trim().is_empty() {
+                    meta.imdb_id = prev_meta.imdb_id;
+                }
+                if meta.original_language.trim().is_empty() {
+                    meta.original_language = prev_meta.original_language;
+                }
+                if meta.origin_countries.is_empty() {
+                    meta.origin_countries = prev_meta.origin_countries;
+                }
+                if meta.genre_ids.is_empty() {
+                    meta.genre_ids = prev_meta.genre_ids;
+                }
+                let mut alias_seen: HashSet<String> = meta
+                    .aliases
+                    .iter()
+                    .map(|a| a.trim().to_ascii_lowercase())
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                for a in prev_meta.aliases {
+                    let trimmed = a.trim();
+                    if !trimmed.is_empty() && alias_seen.insert(trimmed.to_ascii_lowercase()) {
+                        meta.aliases.push(trimmed.to_owned());
+                    }
+                }
+                if media.kind.trim().eq_ignore_ascii_case("movie") {
+                    meta.identity_twins =
+                        discover_movie_identity_twins(&tmdb, &updated_media, &seasons).await;
+                }
+                let _ = state
+                    .subscription
+                    .save_subscription_identity_meta(sub.id, &meta)
+                    .await;
+                let _ = state
+                    .subscription
+                    .reconcile_subscription_with_shadow(sub.id)
+                    .await;
+                refreshed += 1;
             }
-            let _ = state
-                .subscription
-                .save_subscription_identity_meta(sub.id, &meta)
-                .await;
-            let _ = state
-                .subscription
-                .reconcile_subscription_with_shadow(sub.id)
-                .await;
-            refreshed += 1;
+            Err(e) => {
+                errors.push(format!("{} (TMDB #{}): {e}", media.title, media.tmdb_id));
+            }
         }
     }
-    api_ok(json!({ "refreshed": refreshed, "warning": "" }))
+    let warning = if errors.is_empty() {
+        String::new()
+    } else {
+        format!("部分订阅元数据刷新失败 ({} 项): {}", errors.len(), errors.join("; "))
+    };
+    api_ok(json!({ "refreshed": refreshed, "warning": warning, "errors": errors }))
 }
 
 #[derive(Deserialize, Default)]
@@ -11958,7 +12697,7 @@ struct GrabSubscriptionReq {
     source_ids: Vec<String>,
 }
 
-async fn run_targeted_subscription_grab(
+pub(crate) async fn run_targeted_subscription_grab(
     state: &AppState,
     sub_id: i64,
     season_hint: Option<i32>,
@@ -12625,7 +13364,7 @@ pub(crate) struct DeliveryAttemptOutcome {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub(crate) struct SubscriptionDispatchOutcome {
     pub subscription_id: i64,
     pub gaps_found: usize,
@@ -13278,15 +14017,34 @@ async fn apply_pt_file_selection_with_retry(
     }
 
     if selection_succeeded {
-        if paused_for_selection
-            && let Err(e) = dl.resume(std::slice::from_ref(&hash)).await
-        {
-            tracing::warn!(
-                downloader_id = %dl.id(),
-                info_hash = %hash,
-                error = %e,
-                "failed to resume torrent after selective file selection"
-            );
+        if paused_for_selection {
+            let mut resume_err: Option<String> = None;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                match dl.resume(std::slice::from_ref(&hash)).await {
+                    Ok(()) => {
+                        resume_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        resume_err = Some(e.to_string());
+                    }
+                }
+            }
+            if let Some(err) = resume_err {
+                tracing::warn!(
+                    downloader_id = %dl.id(),
+                    info_hash = %hash,
+                    error = %err,
+                    "failed to resume torrent after selective file selection"
+                );
+                if !already_exists {
+                    let _ = dl.delete(std::slice::from_ref(&hash), true).await;
+                }
+                return Err(format!("PT 种子挑集成功但恢复下载失败: {err}"));
+            }
         }
         Ok(())
     } else {
@@ -13330,6 +14088,12 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         .ok_or_else(|| {
             hexgate_core::HexError::NotFound(format!("subscription {sub_id} not found"))
         })?;
+    if sub.status.trim().eq_ignore_ascii_case("paused") && target_wanted_id.is_none() {
+        return Ok(SubscriptionDispatchOutcome {
+            subscription_id: sub_id,
+            ..Default::default()
+        });
+    }
 
     let media_opt = state.store.get_media_item(sub.media_item_id).await?;
     let seasons = state
@@ -13338,11 +14102,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         .await
         .unwrap_or_default();
     let all_wanted_rows = state.store.list_wanted_items(sub_id).await.unwrap_or_default();
-    let effective_tmdb_id = if tmdb_id > 0 {
-        tmdb_id
-    } else {
-        media_opt.as_ref().map(|m| m.tmdb_id).unwrap_or(0)
-    };
+    let _ = tmdb_id;
 
     let cfg = state.config_snapshot();
     let target_storage = if !sub.target_storage_id.trim().is_empty() {
@@ -13383,23 +14143,29 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         None
     };
 
-    // P1-18: Resolve concrete storage capabilities (supporting named 115 accounts, blocking
-    // mismatched external shares & OtherHttps) and effective `delivery_order`.
+    // P1-18 + Open115 isolation: Resolve concrete storage capabilities. Never fall back to a
+    // Cookie 115 driver (`default_115` / `primary_driver`) when an explicit Open115 / non-cookie
+    // storage was selected; Open115 does NOT support 115 share transfer, cloud offline, or HexPool.
+    let target_lower = target_storage.to_ascii_lowercase();
+    let target_looks_open115 = target_lower.contains("open115") || target_lower.contains("115open");
+    let pool115_driver = state.pool115.driver_by_name(target_storage);
     let resolved_storage_driver: Option<Arc<dyn StorageDriver>> = state
         .drivers
         .get(target_storage)
+        .or_else(|| pool115_driver.clone().map(|d| d as Arc<dyn StorageDriver>))
         .or_else(|| {
-            state
-                .pool115
-                .driver_by_name(target_storage)
-                .map(|d| d as Arc<dyn StorageDriver>)
-        })
-        .or_else(|| {
-            is_115_storage_provider(target_storage)
+            (!target_looks_open115 && is_115_storage_provider(target_storage))
                 .then(|| state.drivers.default_115())
                 .flatten()
         });
-    let explicit_provider: Option<&str> = if state.pool115.driver_by_name(target_storage).is_some()
+    let is_open115_target = pool115_driver.is_none()
+        && (resolved_storage_driver
+            .as_ref()
+            .is_some_and(|d| d.kind() == VfsKind::P115Open)
+            || target_looks_open115);
+    let explicit_provider: Option<&str> = if is_open115_target {
+        Some("open115")
+    } else if pool115_driver.is_some()
         || resolved_storage_driver
             .as_ref()
             .is_some_and(|d| d.kind() == VfsKind::P115)
@@ -13408,43 +14174,46 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
     } else {
         None
     };
-    let is_115_target = explicit_provider == Some("115") || is_115_storage_provider(target_storage);
+    let is_115_target = !is_open115_target
+        && (explicit_provider == Some("115") || is_115_storage_provider(target_storage));
     let has_target_driver = resolved_storage_driver.is_some();
-    let supports_share = has_target_driver && (is_115_target || normalize_storage_provider(target_storage) != "local");
-    let supports_offline = has_target_driver && is_115_target;
-    let supports_hexpool = has_target_driver
+    let supports_share = !is_open115_target
+        && has_target_driver
+        && (is_115_target || normalize_storage_provider(target_storage) != "local");
+    let supports_offline = !is_open115_target && has_target_driver && is_115_target;
+    let supports_hexpool = !is_open115_target
+        && has_target_driver
         && is_115_target
         && cfg.hexpool.enabled
         && !cfg.hexpool.pool_url.trim().is_empty()
         && !cfg.hexpool.node_token.trim().is_empty();
     let has_downloader = explicit_dl.is_some() || fallback_dl.is_some();
 
-    let enabled_dian115_instances: Vec<_> = cfg
+    let enabled_plugin_count = cfg.plugins.instances.iter().filter(|i| i.enabled).count();
+    let paid_unlock_allowed_instances: HashSet<String> = cfg
         .plugins
         .instances
         .iter()
         .filter(|i| {
             i.enabled
-                && matches!(
-                    i.plugin_type.trim().to_ascii_lowercase().as_str(),
-                    "dian115" | "nullbr"
-                )
+                && (yaml_extra_bool(&i.extra, "auto_unlock_paid")
+                    || yaml_extra_bool(&i.extra, "allow_paid_unlock"))
         })
+        .map(|i| i.id.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
         .collect();
-    let any_source_auto_unlock_paid = cfg.plugins.instances.iter().any(|i| {
-        i.enabled
-            && (yaml_extra_bool(&i.extra, "auto_unlock_paid")
-                || yaml_extra_bool(&i.extra, "allow_paid_unlock"))
-    });
     let allow_paid_lazy_unlock =
-        enabled_dian115_instances.is_empty() || any_source_auto_unlock_paid;
+        enabled_plugin_count == 0 || !paid_unlock_allowed_instances.is_empty();
 
     let delivery_caps = DeliveryCapabilities::for_storage(target_storage, explicit_provider)
         .with_share_transfer(supports_share)
         .with_offline_download(supports_offline)
         .with_hexpool_rapid(supports_hexpool)
         .with_downloader(has_downloader)
-        .with_paid_lazy_unlock(allow_paid_lazy_unlock);
+        .with_paid_lazy_unlock(allow_paid_lazy_unlock)
+        .with_paid_unlock_allowed_instances(
+            (enabled_plugin_count > 0).then_some(paid_unlock_allowed_instances),
+        );
     let sub_delivery_order = load_sub_delivery_order_override(state, sub_id).await;
     let delivery_order =
         effective_delivery_order(&sub_delivery_order, &cfg.subscription.delivery_order);
@@ -13505,7 +14274,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         let Some(ref scored) = decision.selected_candidate else {
             continue;
         };
-        let scope_key = format!("tmdb:{effective_tmdb_id}:s{}", decision.season_number);
+        let scope_key = hexgate_subscription::episode_claim_scope_key(sub_id, decision.season_number);
         let claim_ep = i32::try_from(decision.episode_number).unwrap_or(0);
         let claim_wanted_id = (decision.wanted_id > 0)
             .then_some(decision.wanted_id)
@@ -13548,6 +14317,61 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
             delivered_count: 0,
             failed_count: 0,
             deliveries: Vec::new(),
+        });
+    }
+
+    // P0-6: Honor `cfg.subscription.dry_run` before any lazy unlock, cloud transfer, offline
+    // submission, or PT push mutates external state or consumes user points.
+    if cfg.subscription.dry_run {
+        let mut dry_deliveries = Vec::with_capacity(actionable_decisions.len());
+        for decision in &actionable_decisions {
+            let scope_key =
+                hexgate_subscription::episode_claim_scope_key(sub_id, decision.season_number);
+            let _ = state
+                .store
+                .release_episode_claim(&scope_key, decision.episode_number)
+                .await;
+            let cand_title = decision
+                .selected_candidate
+                .as_ref()
+                .map(|c| c.input.title.clone())
+                .unwrap_or_default();
+            let method = decision
+                .delivery_route
+                .as_ref()
+                .map(|r| r.method_name().to_owned())
+                .unwrap_or_else(|| "dry_run".to_owned());
+            let _ = state
+                .store
+                .record_subscription_activity(&SubscriptionActivityRow {
+                    subscription_id: sub_id,
+                    wanted_item_id: (decision.wanted_id > 0).then_some(decision.wanted_id),
+                    event_type: "dry_run_dispatch".into(),
+                    summary: format!(
+                        "[试运行] 计划通过 {} 投递 S{:02}E{:02}: {}",
+                        method, decision.season_number, decision.episode_number, cand_title
+                    ),
+                    ..Default::default()
+                })
+                .await;
+            dry_deliveries.push(DeliveryAttemptOutcome {
+                season: decision.season_number,
+                episode: decision.episode_number,
+                title: cand_title,
+                method,
+                status: "dry_run".into(),
+                detail: "subscription.dry_run 已开启，已跳过实际解锁与投递".into(),
+            });
+        }
+        return Ok(SubscriptionDispatchOutcome {
+            subscription_id: sub_id,
+            gaps_found,
+            claimed_episodes,
+            skipped_already_claimed,
+            best_candidates,
+            delivered_count: 0,
+            failed_count: 0,
+            deliveries: dry_deliveries,
         });
     }
 
@@ -13904,6 +14728,22 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                             && routed_input.ed2k.trim().is_empty()
                         {
                             routed_input.ed2k = out.url;
+                        }
+                        // Persist unlocked link back to `resource_candidates` so retries and
+                        // future season-pack episodes reuse it without re-invoking paid unlock.
+                        if !scored.input.fingerprint.trim().is_empty()
+                            && !routed_input.download_url.trim().is_empty()
+                        {
+                            let _ = state
+                                .store
+                                .update_resource_candidate_unlocked_payload(
+                                    &scored.input.fingerprint,
+                                    &routed_input.download_url,
+                                    &routed_input.receive_code,
+                                    &routed_input.ed2k,
+                                    &routed_input.info_hash,
+                                )
+                                .await;
                         }
                     }
                     Err(e) => {
@@ -14625,6 +15465,54 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     PlannedDelivery::Downloader { dl, url, is_pt } => {
                         let dl_id = dl.id().to_owned();
                         let m = format!("downloader:{dl_id}");
+                        let mut landing_brake_reason: Option<String> = None;
+                        if let Ok(notices) = state
+                            .store
+                            .list_active_subscription_notices(Some("landing_brake"))
+                            .await
+                        {
+                            for notice in notices {
+                                if !notice.target_id.eq_ignore_ascii_case(&dl_id) {
+                                    continue;
+                                }
+                                let payload: Value =
+                                    serde_json::from_str(&notice.payload_json).unwrap_or(Value::Null);
+                                let local_dir = payload
+                                    .get("local_dir")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if !local_dir.is_empty()
+                                    && std::fs::read_dir(local_dir).is_ok()
+                                {
+                                    let _ = state
+                                        .store
+                                        .resolve_subscription_notice(&notice.dedupe_key)
+                                        .await;
+                                    continue;
+                                }
+                                let reason = payload
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| {
+                                        format!("下载器 {dl_id} 处于目录落地刹车状态，暂停投递")
+                                    });
+                                landing_brake_reason = Some(reason);
+                                break;
+                            }
+                        }
+                        if let Some(brake_reason) = landing_brake_reason {
+                            tracing::warn!(
+                                subscription_id = sub_id,
+                                downloader_id = %dl_id,
+                                reason = %brake_reason,
+                                "skipping downloader dispatch while landing brake is active"
+                            );
+                            (m, DispatchUnitResult::Skipped(brake_reason))
+                        } else {
                         let candidate_info_hash = normalize_non_queued_hash(&routed_input.info_hash)
                             .or_else(|| normalize_non_queued_hash(&scored.input.info_hash));
                         let effective_url = if url.trim().is_empty() {
@@ -14779,6 +15667,83 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                 "pt_file_mismatch: 种子内视频文件与当前缺失剧集不匹配，已拦截禁止全包下载".into(),
                                             )
                                         } else {
+                                            // Cross-site same-root-name guard: refuse submitting a different
+                                            // info_hash into the same downloader save dir when another active
+                                            // PT attempt already owns that exact top-level folder/file name.
+                                            let meta_root_name = meta.name.trim();
+                                            let meta_hash_lower = meta.info_hash.trim().to_ascii_lowercase();
+                                            let mut root_name_conflict: Option<String> = None;
+                                            if !meta_root_name.is_empty()
+                                                && !meta_hash_lower.is_empty()
+                                                && let Ok(active_pt) = state
+                                                    .store
+                                                    .list_attempts_by_statuses(
+                                                        Some("pt_upload"),
+                                                        &[
+                                                            "submitting",
+                                                            "active",
+                                                            "trial",
+                                                            "replacement_pending",
+                                                            "uploading",
+                                                        ],
+                                                    )
+                                                    .await
+                                            {
+                                                let norm_save = dl_save_dir_opt
+                                                    .unwrap_or("")
+                                                    .trim()
+                                                    .replace('\\', "/")
+                                                    .trim_end_matches('/')
+                                                    .to_owned();
+                                                for att in active_pt {
+                                                    if !att.downloader_id.eq_ignore_ascii_case(&dl_id) {
+                                                        continue;
+                                                    }
+                                                    let att_hash =
+                                                        att.info_hash.trim().to_ascii_lowercase();
+                                                    if att_hash.is_empty()
+                                                        || att_hash == meta_hash_lower
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let att_save = att
+                                                        .save_path
+                                                        .trim()
+                                                        .replace('\\', "/")
+                                                        .trim_end_matches('/')
+                                                        .to_owned();
+                                                    if !norm_save.is_empty()
+                                                        && !att_save.is_empty()
+                                                        && att_save != norm_save
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if let Ok(Some(existing)) = dl
+                                                        .get_task_detail(&att_hash, false, false, false)
+                                                        .await
+                                                        && existing
+                                                            .root_name
+                                                            .trim()
+                                                            .eq_ignore_ascii_case(meta_root_name)
+                                                    {
+                                                        root_name_conflict = Some(format!(
+                                                            "跨站同名目录保护：下载器 {dl_id} 已有不同种子({})占用同名目录「{meta_root_name}」，已跳过以防文件覆盖",
+                                                            att_hash
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if let Some(conflict_msg) = root_name_conflict {
+                                                tracing::warn!(
+                                                    subscription_id = sub_id,
+                                                    downloader_id = %dl_id,
+                                                    root_name = %meta_root_name,
+                                                    reason = %conflict_msg,
+                                                    "cross-site same-root-name guard blocked conflicting torrent"
+                                                );
+                                                PtExecResult::Skipped(conflict_msg)
+                                            } else {
                                             // D3-P1-1: Pause on submit ONLY when partial file selection is required.
                                             let paused_for_selection = !selected_i64.is_empty()
                                                 && (total_files == 0
@@ -14847,6 +15812,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                                     }
                                                 }
                                                 Err(e) => PtExecResult::Err(e),
+                                            }
                                             }
                                         }
                                     }
@@ -15066,6 +16032,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                 },
                             },
                         )
+                        }
                     }
                     PlannedDelivery::ImmediateErr { method, err } => {
                         let attempt_channel = method.clone();
@@ -15266,7 +16233,17 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                     && !err_low.contains("unauthorized")
                                     && !err_msg.contains("无效"))));
                     let is_unlock_policy_block =
-                        attempt_channel == "dian115_unlock" && is_transient;
+                        matches!(attempt_channel.as_str(), "dian115_unlock" | "source_unlock")
+                            && (is_transient
+                                || err_low.contains("auto_unlock")
+                                || err_low.contains("paid_unlock")
+                                || err_low.contains("budget")
+                                || err_low.contains("points")
+                                || err_low.contains("quota")
+                                || err_msg.contains("自动解锁")
+                                || err_msg.contains("预算")
+                                || err_msg.contains("积分")
+                                || err_msg.contains("限额"));
                     let should_blacklist = !is_unlock_policy_block
                         && (force_blacklist || (!is_transient && !is_infra_err))
                         && !scored.input.fingerprint.trim().is_empty();
@@ -15325,7 +16302,7 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
         }
 
         if !unit_delivered {
-            let scope_key = format!("tmdb:{effective_tmdb_id}:s{season}");
+            let scope_key = hexgate_subscription::episode_claim_scope_key(sub_id, season);
             let _ = state.store.release_episode_claim(&scope_key, episode).await;
             if unit_had_failure {
                 failed_count += 1;
@@ -15483,7 +16460,23 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                     let _ = state.store.save_subscription_attempt(&att).await;
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                tracing::warn!(
+                    subscription_id = sub_id,
+                    fingerprint = %batch.fingerprint,
+                    delivery_method = %batch.channel,
+                    error = %e,
+                    "record_delivery_dispatch failed; falling back to mark_wanted_item_grabbed"
+                );
+                state.emit_system_log(
+                    "warn",
+                    "subscription",
+                    format!(
+                        "订阅 #{sub_id} 投递记账失败（{}），已降级标记 grabbed: {e}",
+                        batch.channel
+                    ),
+                    None,
+                );
                 for (s, e) in &batch.units {
                     let _ = state
                         .store
@@ -15543,11 +16536,19 @@ async fn update_smart_memory(
     State(state): State<AppState>,
     Json(raw): Json<Value>,
 ) -> Response {
-    if let Ok(view) = serde_json::from_value::<SmartMemoryView>(raw.clone())
-        && (raw.get("watchable_languages").is_some()
-            || raw.get("defaults").is_some()
-            || raw.get("habits").is_some())
-    {
+    let has_view_keys = raw.get("watchable_languages").is_some()
+        || raw.get("defaults").is_some()
+        || raw.get("habits").is_some();
+    if has_view_keys {
+        let view = match serde_json::from_value::<SmartMemoryView>(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("智能记忆参数格式无效: {e}"),
+                );
+            }
+        };
         return match save_smart_memory_optimistic(&state.store, &view).await {
             Ok(updated) => api_ok(updated),
             Err(e) if hexgate_db::is_smart_memory_conflict(&e) => {
@@ -15557,18 +16558,44 @@ async fn update_smart_memory(
         };
     }
 
+    let has_legacy_keys = raw.get("watchable_languages_json").is_some()
+        || raw.get("defaults_json").is_some()
+        || raw.get("habits_json").is_some();
+    if !has_legacy_keys {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "缺少有效的智能记忆字段（watchable_languages / defaults / habits）",
+        );
+    }
+
+    let existing = state.store.get_smart_memory().await.ok();
     let wl = raw
         .get("watchable_languages_json")
         .and_then(Value::as_str)
-        .unwrap_or("[]");
+        .unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|e| e.watchable_languages_json.as_str())
+                .unwrap_or("[]")
+        });
     let def = raw
         .get("defaults_json")
         .and_then(Value::as_str)
-        .unwrap_or("{}");
+        .unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|e| e.defaults_json.as_str())
+                .unwrap_or("{}")
+        });
     let hab = raw
         .get("habits_json")
         .and_then(Value::as_str)
-        .unwrap_or("{}");
+        .unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|e| e.habits_json.as_str())
+                .unwrap_or("{}")
+        });
     match state.store.update_smart_memory(wl, def, hab).await {
         Ok(mem) => api_ok(mem),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -21207,7 +22234,14 @@ mod tests {
         // E02 can now be re-claimed immediately within 24h!
         let reclaimed = state
             .store
-            .try_claim_episode_for_wanted("tmdb:210301:s1", 2, sub_id, Some(wid2), None, 24 * 3600)
+            .try_claim_episode_for_wanted(
+                &hexgate_subscription::episode_claim_scope_key(sub_id, 1),
+                2,
+                sub_id,
+                Some(wid2),
+                None,
+                24 * 3600,
+            )
             .await
             .unwrap();
         assert!(reclaimed, "E02 must be re-claimable immediately after release_episode_claims_by_wanted_ids");
@@ -23888,7 +24922,7 @@ mod tests {
             state
                 .store
                 .try_claim_episode_for_wanted(
-                    "tmdb:942702:s1",
+                    &hexgate_subscription::episode_claim_scope_key(sub_id, 1),
                     ep,
                     sub_id,
                     Some(wid),
@@ -24235,12 +25269,18 @@ mod tests {
         {
             let mut next = state.config.read().clone();
             next.organizer.share_transfer.save_path = "/CloudInbox".into();
+            let mut hdhive_extra = std::collections::BTreeMap::new();
+            hdhive_extra.insert(
+                "auto_unlock_paid".into(),
+                serde_yaml_ng::Value::Bool(true),
+            );
             next.plugins.instances.push(PluginInstanceConfig {
                 id: "hdhive-re0-hdhive".into(),
                 plugin_type: "hdhive".into(),
                 category: "source".into(),
                 name: "影巢".into(),
                 enabled: true,
+                extra: hdhive_extra,
                 ..Default::default()
             });
             state.persist_config(None, next).unwrap();

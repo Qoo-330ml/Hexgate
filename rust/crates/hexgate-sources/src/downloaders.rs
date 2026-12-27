@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -488,6 +488,49 @@ pub struct QBittorrentClient {
     auth_epoch: AtomicU64,
     auth_mu: AsyncMutex<()>,
     use_legacy_pause_resume: AtomicBool,
+    sync_rid: AtomicI64,
+    cached_free_space: AtomicI64,
+    sync_mu: AsyncMutex<()>,
+}
+
+/// Read an HTTP response body with a strict upper bound in bytes to prevent OOM on
+/// huge upstream payloads (e.g. qBittorrent `sync/maindata` or Transmission RPC responses).
+async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(HexError::Parse(format!(
+            "响应体过大 ({len} bytes > {max_bytes} bytes)"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| HexError::Network(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HexError::Parse(format!(
+                "响应体超过上限 ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn check_qb_http_status(status: u16, context: &str) -> Result<()> {
+    if status == 401 || status == 403 {
+        return Err(HexError::Auth(format!(
+            "qBittorrent {context} 认证失败: HTTP {status}"
+        )));
+    }
+    if status >= 400 {
+        return Err(HexError::upstream(format!(
+            "qBittorrent {context} failed: HTTP {status}"
+        )));
+    }
+    Ok(())
 }
 
 /// Alias matching camelCase spelling requested in stage spec.
@@ -501,7 +544,8 @@ impl QBittorrentClient {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        let http = crate::configure_http_client(25, None, false, None, true).unwrap_or_default();
+        let http = crate::configure_http_client(25, Some("direct"), false, None, true)
+            .unwrap_or_default();
         Self {
             id: id.into(),
             base_url: base_url.into().trim().trim_end_matches('/').to_owned(),
@@ -515,18 +559,29 @@ impl QBittorrentClient {
             auth_epoch: AtomicU64::new(0),
             auth_mu: AsyncMutex::new(()),
             use_legacy_pause_resume: AtomicBool::new(false),
+            sync_rid: AtomicI64::new(0),
+            cached_free_space: AtomicI64::new(0),
+            sync_mu: AsyncMutex::new(()),
         }
     }
 
     fn rebuild_http(&mut self) {
-        if let Ok(c) = crate::configure_http_client(
-            25,
-            self.proxy_url.as_deref(),
-            self.insecure_tls,
-            None,
-            true,
-        ) {
-            self.http = c;
+        let eff_proxy = self.proxy_url.as_deref().or(Some("direct"));
+        match crate::configure_http_client(25, eff_proxy, self.insecure_tls, None, true) {
+            Ok(c) => self.http = c,
+            Err(e) => {
+                tracing::warn!(
+                    downloader = %self.id,
+                    proxy = ?self.proxy_url,
+                    error = %e,
+                    "qBittorrent 代理配置无效，回退直连并保留 TLS/Cookie 设置"
+                );
+                if let Ok(fallback) =
+                    crate::configure_http_client(25, Some("direct"), self.insecure_tls, None, true)
+                {
+                    self.http = fallback;
+                }
+            }
         }
     }
 
@@ -626,7 +681,13 @@ impl QBittorrentClient {
             .send_authed(|c| c.post(&url).form(&pairs))
             .await?;
         let status = resp.status();
-        if status.as_u16() >= 400 {
+        let code = status.as_u16();
+        if code == 401 || code == 403 {
+            return Err(HexError::Auth(format!(
+                "qBittorrent {path} 认证失败: HTTP {status}"
+            )));
+        }
+        if code >= 400 {
             let body = resp.text().await.unwrap_or_default();
             return Err(HexError::upstream(format!(
                 "qBittorrent {path} failed: HTTP {status} {}",
@@ -655,11 +716,7 @@ impl QBittorrentClient {
             if status == 404 {
                 continue;
             }
-            if status >= 400 {
-                return Err(HexError::upstream(format!(
-                    "qBittorrent {ep} failed: HTTP {status}"
-                )));
-            }
+            check_qb_http_status(status, ep)?;
             return Ok(idx);
         }
         Err(HexError::NotFound("qBittorrent 接口或任务不存在".into()))
@@ -672,12 +729,12 @@ impl QBittorrentClient {
             urlencoding::encode(hash)
         );
         let resp = self.send_authed(|c| c.get(&url)).await?;
-        if resp.status().as_u16() == 404 {
+        let code = resp.status().as_u16();
+        if code == 404 {
             return Ok(Vec::new());
         }
+        check_qb_http_status(code, "/api/v2/torrents/files")?;
         let arr: Vec<Value> = resp
-            .error_for_status()
-            .map_err(|e| HexError::upstream(e.to_string()))?
             .json()
             .await
             .map_err(|e| HexError::Parse(e.to_string()))?;
@@ -706,12 +763,12 @@ impl QBittorrentClient {
             urlencoding::encode(hash)
         );
         let resp = self.send_authed(|c| c.get(&url)).await?;
-        if resp.status().as_u16() == 404 {
+        let code = resp.status().as_u16();
+        if code == 404 {
             return Ok(Vec::new());
         }
+        check_qb_http_status(code, "/api/v2/torrents/trackers")?;
         let arr: Vec<Value> = resp
-            .error_for_status()
-            .map_err(|e| HexError::upstream(e.to_string()))?
             .json()
             .await
             .map_err(|e| HexError::Parse(e.to_string()))?;
@@ -745,12 +802,12 @@ impl QBittorrentClient {
             urlencoding::encode(hash)
         );
         let resp = self.send_authed(|c| c.get(&url)).await?;
-        if resp.status().as_u16() == 404 {
+        let code = resp.status().as_u16();
+        if code == 404 {
             return Ok(Vec::new());
         }
+        check_qb_http_status(code, "/api/v2/sync/torrentPeers")?;
         let val: Value = resp
-            .error_for_status()
-            .map_err(|e| HexError::upstream(e.to_string()))?
             .json()
             .await
             .map_err(|e| HexError::Parse(e.to_string()))?;
@@ -794,13 +851,18 @@ impl QBittorrentClient {
     async fn get_alt_speed_mode(&self) -> Result<bool> {
         let url = format!("{}/api/v2/transfer/speedLimitsMode", self.base_url);
         let resp = self.send_authed(|c| c.get(&url)).await?;
+        check_qb_http_status(resp.status().as_u16(), "/api/v2/transfer/speedLimitsMode")?;
         let text = resp
-            .error_for_status()
-            .map_err(|e| HexError::upstream(e.to_string()))?
             .text()
             .await
             .map_err(|e| HexError::Network(e.to_string()))?;
-        Ok(text.trim() == "1")
+        match text.trim() {
+            "1" => Ok(true),
+            "0" => Ok(false),
+            other => Err(HexError::Parse(format!(
+                "qBittorrent speedLimitsMode 返回异常: {other}"
+            ))),
+        }
     }
 
     async fn list_tasks_filtered(&self, hashes: Option<&[String]>) -> Result<Vec<DownloaderTask>> {
@@ -812,9 +874,8 @@ impl QBittorrentClient {
             }
         }
         let resp = self.send_authed(|c| c.get(&url)).await?;
+        check_qb_http_status(resp.status().as_u16(), "/api/v2/torrents/info")?;
         let val: Value = resp
-            .error_for_status()
-            .map_err(|e| HexError::upstream(e.to_string()))?
             .json()
             .await
             .map_err(|e| HexError::Parse(e.to_string()))?;
@@ -937,8 +998,14 @@ impl QBittorrentClient {
             .await?;
 
         let status = resp.status();
+        let code = status.as_u16();
+        if code == 401 || code == 403 {
+            return Err(HexError::Auth(format!(
+                "qBittorrent 添加任务认证失败: HTTP {status}"
+            )));
+        }
         let body = resp.text().await.unwrap_or_default();
-        if status.as_u16() >= 400 || body.to_ascii_lowercase().contains("fails") {
+        if code >= 400 || body.to_ascii_lowercase().contains("fails") {
             return Err(HexError::upstream(format!(
                 "qBittorrent 添加任务失败: HTTP {status} {}",
                 body.trim()
@@ -946,15 +1013,20 @@ impl QBittorrentClient {
         }
 
         let mut name = parsed_name;
-        if (magnet_url.is_some() || name.is_empty()) && !info_hash.is_empty() {
+        // Always confirm session registration in qBittorrent whenever `info_hash` is known
+        // (both `.torrent` uploads and magnets). `/api/v2/torrents/add` returns `200 Ok.`
+        // asynchronously before libtorrent registers the torrent, so immediate follow-up calls
+        // like `recheck` or `set_file_selection` would otherwise be silently ignored.
+        if !info_hash.is_empty() {
             for attempt in 0..5 {
                 if let Ok(tasks) = self
                     .list_tasks_filtered(Some(std::slice::from_ref(&info_hash)))
                     .await
                     && let Some(task) = tasks.into_iter().next()
-                    && !task.name.is_empty()
                 {
-                    name = task.name;
+                    if !task.name.is_empty() {
+                        name = task.name;
+                    }
                     break;
                 }
                 if attempt < 4 {
@@ -973,7 +1045,7 @@ impl QBittorrentClient {
 
 pub fn normalize_qb_state(raw: &str, progress: f64) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "downloading" | "forceddl" | "metadl" | "allocating" => "downloading",
+        "downloading" | "forceddl" | "metadl" | "forcedmetadl" | "allocating" => "downloading",
         "stalleddl" => "stalled",
         "uploading" | "forcedup" | "stalledup" | "queuedup" => "seeding",
         "pauseddl" | "stoppeddl" | "pausedup" | "stoppedup" => {
@@ -1180,9 +1252,8 @@ impl DownloaderClient for QBittorrentClient {
     async fn get_limits(&self) -> Result<DownloaderLimits> {
         let url = format!("{}/api/v2/app/preferences", self.base_url);
         let resp = self.send_authed(|c| c.get(&url)).await?;
+        check_qb_http_status(resp.status().as_u16(), "/api/v2/app/preferences")?;
         let pref: Value = resp
-            .error_for_status()
-            .map_err(|e| HexError::upstream(e.to_string()))?
             .json()
             .await
             .map_err(|e| HexError::Parse(e.to_string()))?;
@@ -1273,17 +1344,32 @@ impl DownloaderClient for QBittorrentClient {
             }
         }
 
-        let mut free_space_bytes = 0i64;
-        let sync_url = format!("{}/api/v2/sync/maindata?rid=0", self.base_url);
-        if let Ok(sr) = self.send_authed(|c| c.get(&sync_url)).await
-            && sr.status().is_success()
-            && let Ok(val) = sr.json::<Value>().await
-        {
-            free_space_bytes = val
-                .pointer("/server_state/free_space_on_disk")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-        }
+        let free_space_bytes = {
+            let _sync_guard = self.sync_mu.lock().await;
+            let rid = self.sync_rid.load(Ordering::Acquire).max(0);
+            let sync_url = format!("{}/api/v2/sync/maindata?rid={rid}", self.base_url);
+            let mut updated = false;
+            if let Ok(sr) = self.send_authed(|c| c.get(&sync_url)).await
+                && sr.status().is_success()
+                && let Ok(bytes) = read_bounded_bytes(sr, 64 * 1024 * 1024).await
+                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            {
+                if let Some(next_rid) = val.get("rid").and_then(Value::as_i64) {
+                    self.sync_rid.store(next_rid.max(0), Ordering::Release);
+                }
+                if let Some(fs) = val
+                    .pointer("/server_state/free_space_on_disk")
+                    .and_then(Value::as_i64)
+                {
+                    self.cached_free_space.store(fs, Ordering::Release);
+                }
+                updated = true;
+            }
+            if !updated {
+                self.sync_rid.store(0, Ordering::Release);
+            }
+            self.cached_free_space.load(Ordering::Acquire)
+        };
 
         Ok(DownloaderStatus {
             ok: true,
@@ -1354,6 +1440,9 @@ impl DownloaderClient for QBittorrentClient {
 
     async fn set_file_selection(&self, hash: &str, selected_indices: &[usize]) -> Result<bool> {
         let h = hash.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return Err(HexError::InvalidInput("info_hash 不能为空".into()));
+        }
         let files = self.fetch_files(&h).await?;
         if files.is_empty() {
             return Ok(false);
@@ -1426,6 +1515,9 @@ impl DownloaderClient for QBittorrentClient {
                 })
                 .await?;
             status = resp2.status().as_u16();
+        }
+        if status == 401 || status == 403 {
+            return Err(HexError::Auth(format!("修改分类认证失败: HTTP {status}")));
         }
         if status >= 400 {
             return Err(HexError::upstream(format!("修改分类失败: HTTP {status}")));
@@ -1644,6 +1736,9 @@ impl DownloaderClient for QBittorrentClient {
         match action {
             TrackerAction::Add { urls } => {
                 let clean: Vec<&str> = urls.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                if clean.is_empty() {
+                    return Err(HexError::InvalidInput("tracker URL 列表不能为空".into()));
+                }
                 self.post_form_owned(
                     "/api/v2/torrents/addTrackers",
                     vec![("hash".into(), h), ("urls".into(), clean.join("\n"))],
@@ -1652,6 +1747,9 @@ impl DownloaderClient for QBittorrentClient {
             }
             TrackerAction::Remove { urls } => {
                 let clean: Vec<&str> = urls.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                if clean.is_empty() {
+                    return Err(HexError::InvalidInput("tracker URL 列表不能为空".into()));
+                }
                 self.post_form_owned(
                     "/api/v2/torrents/removeTrackers",
                     vec![("hash".into(), h), ("urls".into(), clean.join("|"))],
@@ -1659,12 +1757,17 @@ impl DownloaderClient for QBittorrentClient {
                 .await
             }
             TrackerAction::Edit { old_url, new_url } => {
+                let old_u = old_url.trim();
+                let new_u = new_url.trim();
+                if old_u.is_empty() || new_u.is_empty() {
+                    return Err(HexError::InvalidInput("原 Tracker URL 和新 URL 均不能为空".into()));
+                }
                 self.post_form_owned(
                     "/api/v2/torrents/editTracker",
                     vec![
                         ("hash".into(), h),
-                        ("origUrl".into(), old_url.trim().to_owned()),
-                        ("newUrl".into(), new_url.trim().to_owned()),
+                        ("origUrl".into(), old_u.to_owned()),
+                        ("newUrl".into(), new_u.to_owned()),
                     ],
                 )
                 .await
@@ -1739,9 +1842,13 @@ pub fn normalize_transmission_rpc_url(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.ends_with("/transmission") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("/transmission/web") {
+        let prefix = &trimmed[..trimmed.len() - "/web".len()];
+        format!("{prefix}/rpc")
+    } else if lower.ends_with("/transmission") {
         format!("{trimmed}/rpc")
-    } else if !trimmed.ends_with("/rpc") {
+    } else if !lower.ends_with("/rpc") {
         format!("{trimmed}/transmission/rpc")
     } else {
         trimmed.to_owned()
@@ -1793,7 +1900,8 @@ impl TransmissionClient {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        let http = crate::configure_http_client(25, None, false, None, false).unwrap_or_default();
+        let http = crate::configure_http_client(25, Some("direct"), false, None, false)
+            .unwrap_or_default();
         let raw_url = rpc_url.into();
         Self {
             id: id.into(),
@@ -1813,14 +1921,22 @@ impl TransmissionClient {
     }
 
     fn rebuild_http(&mut self) {
-        if let Ok(c) = crate::configure_http_client(
-            25,
-            self.proxy_url.as_deref(),
-            self.insecure_tls,
-            None,
-            false,
-        ) {
-            self.http = c;
+        let eff_proxy = self.proxy_url.as_deref().or(Some("direct"));
+        match crate::configure_http_client(25, eff_proxy, self.insecure_tls, None, false) {
+            Ok(c) => self.http = c,
+            Err(e) => {
+                tracing::warn!(
+                    downloader = %self.id,
+                    proxy = ?self.proxy_url,
+                    error = %e,
+                    "Transmission 代理配置无效，回退直连并保留 TLS 设置"
+                );
+                if let Ok(fallback) =
+                    crate::configure_http_client(25, Some("direct"), self.insecure_tls, None, false)
+                {
+                    self.http = fallback;
+                }
+            }
         }
     }
 
@@ -1870,29 +1986,35 @@ impl TransmissionClient {
                 .send()
                 .await
                 .map_err(|e| HexError::Network(e.to_string()))?;
-            if resp.status().as_u16() == 409
-                && let Some(new_sid) = resp
+            let status = resp.status().as_u16();
+            if status == 409 {
+                let new_sid = resp
                     .headers()
                     .get("X-Transmission-Session-Id")
                     .and_then(|v| v.to_str().ok())
-            {
+                    .map(str::trim)
+                    .unwrap_or("");
+                if new_sid.is_empty() {
+                    return Err(HexError::upstream(
+                        "Transmission 409 响应缺少 X-Transmission-Session-Id",
+                    ));
+                }
                 if let Ok(mut w) = self.session_id.write() {
-                    *w = new_sid.trim().to_owned();
+                    *w = new_sid.to_owned();
                 }
                 continue;
             }
-            let status = resp.status().as_u16();
             if status == 401 || status == 403 {
                 return Err(HexError::Auth(format!(
                     "Transmission 认证失败: HTTP {status}"
                 )));
             }
-            let val: Value = resp
+            let resp = resp
                 .error_for_status()
-                .map_err(|e| HexError::upstream(e.to_string()))?
-                .json()
-                .await
-                .map_err(|e| HexError::Parse(e.to_string()))?;
+                .map_err(|e| HexError::upstream(e.to_string()))?;
+            let bytes = read_bounded_bytes(resp, 16 * 1024 * 1024).await?;
+            let val: Value =
+                serde_json::from_slice(&bytes).map_err(|e| HexError::Parse(e.to_string()))?;
             let rpc_res = val.get("result").and_then(Value::as_str).unwrap_or("");
             if rpc_res != "success" {
                 return Err(HexError::upstream(format!(
@@ -1946,6 +2068,7 @@ impl TransmissionClient {
             "labels",
             "addedDate",
             "doneDate",
+            "error",
             "errorString",
             "trackers",
         ];
@@ -2101,11 +2224,21 @@ fn parse_tr_task(
     let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
     let status_int = t.get("status").and_then(Value::as_i64).unwrap_or(0);
     let progress = t.get("percentDone").and_then(Value::as_f64).unwrap_or(0.0);
+    let err_code = t.get("error").and_then(Value::as_i64);
     let err_str = t
         .get("errorString")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    // Transmission error codes: 0=OK, 1=TRACKER_WARNING, 2=TRACKER_ERROR, 3=LOCAL_ERROR.
+    // Only local errors (3) — or payloads omitting `error` with non-empty `errorString` —
+    // should override the task state to `"error"`; transient tracker warnings/errors keep
+    // `error_message` for UI visibility without aborting active downloading/seeding state.
+    let fatal_err = if err_code == Some(3) || (err_code.is_none() && !err_str.trim().is_empty()) {
+        err_str.as_str()
+    } else {
+        ""
+    };
     let download_dir = t
         .get("downloadDir")
         .and_then(Value::as_str)
@@ -2155,7 +2288,13 @@ fn parse_tr_task(
     let content_path = if download_dir.is_empty() {
         name.clone()
     } else {
-        format!("{}/{}", download_dir.trim_end_matches('/'), name)
+        let base = download_dir.trim_end_matches(['/', '\\']);
+        let sep = if download_dir.contains('\\') && !download_dir.contains('/') {
+            '\\'
+        } else {
+            '/'
+        };
+        format!("{base}{sep}{name}")
     };
     let ratio_limit = match t.get("seedRatioMode").and_then(Value::as_i64).unwrap_or(0) {
         1 => t.get("seedRatioLimit").and_then(Value::as_f64),
@@ -2267,6 +2406,11 @@ fn parse_tr_task(
                 ..Default::default()
             });
         }
+        peers.sort_by(|a, b| {
+            (b.download_speed + b.upload_speed)
+                .cmp(&(a.download_speed + a.upload_speed))
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
     }
 
     DownloaderTask {
@@ -2274,7 +2418,7 @@ fn parse_tr_task(
         info_hash: hash,
         name: name.clone(),
         root_name: name,
-        state: normalize_tr_state(status_int, progress, &err_str),
+        state: normalize_tr_state(status_int, progress, fatal_err),
         progress,
         total_size: t.get("totalSize").and_then(Value::as_i64).unwrap_or(0),
         downloaded,
@@ -2418,18 +2562,27 @@ impl DownloaderClient for TransmissionClient {
         } else {
             0
         };
+        let max_active_downloads = match args.get("download-queue-enabled").and_then(Value::as_bool)
+        {
+            Some(false) => Some(0),
+            _ => args
+                .get("download-queue-size")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32),
+        };
+        let max_active_uploads = match args.get("seed-queue-enabled").and_then(Value::as_bool) {
+            Some(false) => Some(0),
+            _ => args
+                .get("seed-queue-size")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32),
+        };
         Ok(DownloaderLimits {
             download_bps: Some(dl_bps),
             upload_bps: Some(up_bps),
             alt_speed: args.get("alt-speed-enabled").and_then(Value::as_bool),
-            max_active_downloads: args
-                .get("download-queue-size")
-                .and_then(Value::as_i64)
-                .map(|v| v as i32),
-            max_active_uploads: args
-                .get("seed-queue-size")
-                .and_then(Value::as_i64)
-                .map(|v| v as i32),
+            max_active_downloads,
+            max_active_uploads,
             max_active_torrents: None,
         })
     }
@@ -2457,11 +2610,15 @@ impl DownloaderClient for TransmissionClient {
         }
         if let Some(max_dl) = limits.max_active_downloads {
             args.insert("download-queue-enabled".into(), json!(max_dl > 0));
-            args.insert("download-queue-size".into(), json!(max_dl));
+            if max_dl > 0 {
+                args.insert("download-queue-size".into(), json!(max_dl));
+            }
         }
         if let Some(max_up) = limits.max_active_uploads {
             args.insert("seed-queue-enabled".into(), json!(max_up > 0));
-            args.insert("seed-queue-size".into(), json!(max_up));
+            if max_up > 0 {
+                args.insert("seed-queue-size".into(), json!(max_up));
+            }
         }
         if !args.is_empty() {
             self.rpc("session-set", Value::Object(args)).await?;
@@ -2765,18 +2922,27 @@ impl DownloaderClient for TransmissionClient {
 
     async fn manage_trackers(&self, hash: &str, action: &TrackerAction) -> Result<()> {
         let h = hash.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return Err(HexError::InvalidInput("info_hash 不能为空".into()));
+        }
         match action {
             TrackerAction::Add { urls } => {
                 let clean: Vec<&str> = urls.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                if clean.is_empty() {
+                    return Err(HexError::InvalidInput("tracker URL 列表不能为空".into()));
+                }
                 self.rpc("torrent-set", json!({ "ids": [h], "trackerAdd": clean }))
                     .await?;
                 Ok(())
             }
             TrackerAction::Remove { urls } => {
+                let want: HashSet<&str> = urls.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                if want.is_empty() {
+                    return Err(HexError::InvalidInput("tracker URL 列表不能为空".into()));
+                }
                 let val = self
                     .rpc("torrent-get", json!({ "ids": [h], "fields": ["trackers"] }))
                     .await?;
-                let want: HashSet<&str> = urls.iter().map(|s| s.trim()).collect();
                 let mut remove_ids = Vec::new();
                 if let Some(trs) = val
                     .pointer("/arguments/torrents/0/trackers")
@@ -2802,6 +2968,11 @@ impl DownloaderClient for TransmissionClient {
                 Ok(())
             }
             TrackerAction::Edit { old_url, new_url } => {
+                let old_u = old_url.trim();
+                let new_u = new_url.trim();
+                if old_u.is_empty() || new_u.is_empty() {
+                    return Err(HexError::InvalidInput("原 Tracker URL 和新 URL 均不能为空".into()));
+                }
                 let val = self
                     .rpc("torrent-get", json!({ "ids": [h], "fields": ["trackers"] }))
                     .await?;
@@ -2812,11 +2983,11 @@ impl DownloaderClient for TransmissionClient {
                 {
                     for tr in trs {
                         let ann = tr.get("announce").and_then(Value::as_str).unwrap_or("").trim();
-                        if ann == old_url.trim()
+                        if ann == old_u
                             && let Some(id) = tr.get("id").and_then(Value::as_i64)
                         {
                             pairs.push(json!(id));
-                            pairs.push(json!(new_url.trim()));
+                            pairs.push(json!(new_u));
                         }
                     }
                 }
@@ -3145,7 +3316,12 @@ async fn detect_by_fingerprints(
     if completed.is_empty() {
         return None;
     }
-    completed.sort_by_key(|a| std::cmp::Reverse(a.completed_at));
+    completed.sort_by_key(|a| {
+        std::cmp::Reverse((
+            save_path_affinity(remote_save_path, &a.save_path),
+            a.completed_at,
+        ))
+    });
 
     let mut search_roots = Vec::new();
     if dir_exists(remote_save_path) {
@@ -3291,7 +3467,7 @@ fn find_local_save_dir_for_task(
             for ent in entries.flatten() {
                 let p = ent.path();
                 let name = ent.file_name().to_string_lossy().into_owned();
-                if p.is_dir() {
+                if ent.file_type().is_ok_and(|ft| ft.is_dir()) {
                     if !should_skip_scan_dir(&name) && depth < max_depth {
                         stack.push((p, depth + 1));
                     }
@@ -3328,6 +3504,16 @@ fn find_local_save_dir_for_task(
     (!best_dir.is_empty()).then_some((best_dir, best_hits))
 }
 
+struct ProbeDirsCleanupGuard(Vec<PathBuf>);
+
+impl Drop for ProbeDirsCleanupGuard {
+    fn drop(&mut self) {
+        for pdir in &self.0 {
+            let _ = std::fs::remove_dir_all(pdir);
+        }
+    }
+}
+
 async fn run_single_reverse_hash_probe(
     dl: &dyn DownloaderClient,
     remote_save_path: &str,
@@ -3340,26 +3526,33 @@ async fn run_single_reverse_hash_probe(
     let token = hex::encode(token_bytes);
     let probe_root = format!(".hexgate-probe-{token}");
 
+    let mut cleanup_guard = ProbeDirsCleanupGuard(Vec::new());
     let mut written: Vec<(String, PathBuf, String, Vec<u8>)> = Vec::new();
     for (i, dir) in candidate_dirs.iter().enumerate() {
         let pdir = Path::new(dir).join(&probe_root);
         if std::fs::create_dir_all(&pdir).is_err() {
             continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&pdir, std::fs::Permissions::from_mode(0o755));
+        }
         let fname = format!("p{i}.bin");
         let payload = build_probe_file_payload(&token, i, PROBE_PIECE_LENGTH);
-        if std::fs::write(pdir.join(&fname), &payload).is_err() {
+        let fpath = pdir.join(&fname);
+        if std::fs::write(&fpath, &payload).is_err() {
             let _ = std::fs::remove_dir_all(&pdir);
             continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&fpath, std::fs::Permissions::from_mode(0o644));
+        }
+        cleanup_guard.0.push(pdir.clone());
         written.push((dir.clone(), pdir, fname, payload));
     }
-
-    let cleanup_dirs = |items: &[(String, PathBuf, String, Vec<u8>)]| {
-        for (_, pdir, _, _) in items {
-            let _ = std::fs::remove_dir_all(pdir);
-        }
-    };
 
     if written.is_empty() {
         return Ok(None);
@@ -3380,7 +3573,7 @@ async fn run_single_reverse_hash_probe(
     let (torrent_bytes, mut info_hash) =
         build_probe_torrent(&probe_root, PROBE_PIECE_LENGTH, &probe_files);
 
-    let sub_res = dl
+    let sub = dl
         .add_torrent_bytes(
             &torrent_bytes,
             &AddTorrentOptions {
@@ -3394,11 +3587,7 @@ async fn run_single_reverse_hash_probe(
                 download_limit: None,
             },
         )
-        .await;
-    let Ok(sub) = sub_res else {
-        cleanup_dirs(&written);
-        return Err(sub_res.unwrap_err());
-    };
+        .await?;
     if !sub.info_hash.trim().is_empty() {
         info_hash = sub.info_hash.trim().to_ascii_lowercase();
     }
@@ -3442,7 +3631,7 @@ async fn run_single_reverse_hash_probe(
     }
 
     let _ = dl.delete(std::slice::from_ref(&info_hash), false).await;
-    cleanup_dirs(&written);
+    drop(cleanup_guard);
     recheck_res?;
     Ok(matched_dir)
 }
@@ -3590,6 +3779,26 @@ pub fn derive_prefix_pair(
     (format!("/{}", r_segs.join("/")), format!("/{}", l_segs.join("/")))
 }
 
+fn save_path_affinity(target_remote: &str, task_save: &str) -> u8 {
+    let tr = clean_posix_dir(target_remote);
+    let sr = clean_posix_dir(task_save);
+    if tr.is_empty() || sr.is_empty() {
+        return 0;
+    }
+    if tr == sr {
+        return 3;
+    }
+    if sr.starts_with(&format!("{tr}/")) || tr.starts_with(&format!("{sr}/")) {
+        return 2;
+    }
+    let tr_first = tr.trim_matches('/').split('/').next().unwrap_or("");
+    let sr_first = sr.trim_matches('/').split('/').next().unwrap_or("");
+    if !tr_first.is_empty() && tr_first == sr_first {
+        return 1;
+    }
+    0
+}
+
 fn map_target_remote_using_sample(
     target_remote: &str,
     sample_remote: &str,
@@ -3612,6 +3821,33 @@ fn map_target_remote_using_sample(
     }
     if let Some(rel) = tr.strip_prefix(&format!("{sr}/")) {
         return Some(format!("{sl}/{rel}"));
+    }
+    // Sibling subdirectories sharing a non-root remote ancestor, e.g.
+    // target="/downloads/hexgate", sample_remote="/downloads/movies",
+    // sample_local="/mnt/nas/downloads/movies" => "/mnt/nas/downloads/hexgate".
+    let tr_segs: Vec<&str> = tr
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sr_segs: Vec<&str> = sr
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let common_len = tr_segs
+        .iter()
+        .zip(sr_segs.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common_len > 0 && common_len < sr_segs.len() && common_len < tr_segs.len() {
+        let sr_tail = sr_segs[common_len..].join("/");
+        if let Some(local_ancestor) = sl.strip_suffix(&format!("/{sr_tail}"))
+            && !local_ancestor.is_empty()
+        {
+            let tr_tail = tr_segs[common_len..].join("/");
+            return Some(clean_posix_dir(&format!("{local_ancestor}/{tr_tail}")));
+        }
     }
     None
 }
@@ -3664,10 +3900,10 @@ fn collect_probe_candidate_dirs(
                 continue;
             };
             for ent in entries.flatten() {
-                let p = ent.path();
-                if !p.is_dir() {
+                if !ent.file_type().is_ok_and(|ft| ft.is_dir()) {
                     continue;
                 }
+                let p = ent.path();
                 let name = ent.file_name().to_string_lossy().into_owned();
                 if should_skip_scan_dir(&name) {
                     continue;
@@ -3708,7 +3944,7 @@ fn build_fallback_candidates(
     remote_save_path: &str,
     mount_roots: &[String],
     hint_dirs: &[String],
-    _max_depth: usize,
+    max_depth: usize,
 ) -> Vec<DownloaderPathCandidate> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -3728,6 +3964,58 @@ fn build_fallback_candidates(
     for r in mount_roots {
         push(r, "外部挂载卷根目录");
     }
+    let last_seg = remote_save_path
+        .trim_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let depth_limit = max_depth.clamp(1, 2);
+    let mut visited = 0usize;
+    let mut same_name_hits = Vec::new();
+    let mut subdir_hits = Vec::new();
+    for root in dedupe_clean_dirs(mount_roots) {
+        if !dir_exists(&root) {
+            continue;
+        }
+        let mut stack = vec![(PathBuf::from(&root), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            visited += 1;
+            if visited > 500 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in entries.flatten() {
+                if !ent.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if should_skip_scan_dir(&name) {
+                    continue;
+                }
+                let next_depth = depth + 1;
+                if next_depth > depth_limit {
+                    continue;
+                }
+                let p = ent.path();
+                let ps = p.to_string_lossy().into_owned();
+                if !last_seg.is_empty() && name.eq_ignore_ascii_case(&last_seg) {
+                    same_name_hits.push(ps);
+                } else if next_depth == 1 {
+                    subdir_hits.push(ps);
+                }
+                stack.push((p, next_depth));
+            }
+        }
+    }
+    for p in same_name_hits {
+        push(&p, "挂载卷同名子目录");
+    }
+    for p in subdir_hits.into_iter().take(10) {
+        push(&p, "挂载卷一级子目录");
+    }
     out.truncate(10);
     out
 }
@@ -3737,15 +4025,29 @@ fn clean_posix_dir(p: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let trimmed = if s == "/" {
-        "/".to_owned()
+    let is_abs = s.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if !parts.is_empty() && parts.last().copied() != Some("..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
     } else {
-        s.trim_end_matches('/').to_owned()
-    };
-    if trimmed == "." {
-        String::new()
-    } else {
-        trimmed
+        parts.join("/")
     }
 }
 
@@ -4383,5 +4685,126 @@ mod tests {
         assert_eq!(sub.name, "Dune.Part.Two.2024.2160p.REMUX");
         assert!(!sub.already_exists);
         qb_srv.abort();
+    }
+
+    #[test]
+    fn downloader_wave_audit_regression_helpers() {
+        // 1. qBittorrent state normalization includes forcedMetaDL
+        assert_eq!(normalize_qb_state("forcedMetaDL", 0.0), "downloading");
+        assert_eq!(normalize_qb_state("checkingUP", 1.0), "checking");
+
+        // 2. Transmission RPC URL strips /transmission/web suffix
+        assert_eq!(
+            normalize_transmission_rpc_url("http://127.0.0.1:9091/transmission/web/"),
+            "http://127.0.0.1:9091/transmission/rpc"
+        );
+        assert_eq!(
+            normalize_transmission_rpc_url("http://127.0.0.1:9091/transmission/web"),
+            "http://127.0.0.1:9091/transmission/rpc"
+        );
+        assert_eq!(
+            normalize_transmission_rpc_url("http://127.0.0.1:9091/tr/rpc"),
+            "http://127.0.0.1:9091/tr/rpc"
+        );
+
+        // 3. Transmission error code 1/2 (tracker warning/error) must NOT mark task as error state,
+        //    whereas code 3 (local error) MUST mark state as "error".
+        let tr_tracker_warn = parse_tr_task(
+            &json!({
+                "hashString": "aaaa",
+                "name": "Movie.mkv",
+                "status": 6,
+                "percentDone": 1.0,
+                "error": 2,
+                "errorString": "Tracker gave HTTP response code 502"
+            }),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(tr_tracker_warn.state, "seeding");
+        assert_eq!(
+            tr_tracker_warn.error_message,
+            "Tracker gave HTTP response code 502"
+        );
+
+        let tr_local_err = parse_tr_task(
+            &json!({
+                "hashString": "bbbb",
+                "name": "Movie.mkv",
+                "status": 4,
+                "percentDone": 0.5,
+                "error": 3,
+                "errorString": "No space left on device"
+            }),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(tr_local_err.state, "error");
+
+        // 4. Lexical clean_posix_dir normalizes //, ., .. and preserves root "/"
+        assert_eq!(clean_posix_dir("/"), "/");
+        assert_eq!(clean_posix_dir("///"), "/");
+        assert_eq!(clean_posix_dir("/data/./media/../downloads//"), "/data/downloads");
+
+        // 5. Sibling directory mapping via longest common non-root ancestor
+        assert_eq!(
+            map_target_remote_using_sample(
+                "/downloads/tv",
+                "/downloads/movies",
+                "/mnt/disk/downloads/movies",
+            ),
+            Some("/mnt/disk/downloads/tv".to_owned())
+        );
+        assert_eq!(
+            map_target_remote_using_sample("/other/tv", "/downloads/movies", "/mnt/disk/downloads/movies"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn transmission_get_limits_honors_queue_enabled_flags() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = read_full_http_request(&mut sock).await;
+                    let body = json!({
+                        "result": "success",
+                        "arguments": {
+                            "speed-limit-down": 200,
+                            "speed-limit-down-enabled": true,
+                            "speed-limit-up": 100,
+                            "speed-limit-up-enabled": false,
+                            "alt-speed-enabled": false,
+                            "download-queue-size": 5,
+                            "download-queue-enabled": false,
+                            "seed-queue-size": 8,
+                            "seed-queue-enabled": true
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tr = TransmissionClient::new("tr-lim", format!("http://{addr}/transmission/rpc"), "", "");
+        let lim = tr.get_limits().await.unwrap();
+        assert_eq!(lim.download_bps, Some(200 * 1000));
+        assert_eq!(lim.upload_bps, Some(0));
+        assert_eq!(lim.max_active_downloads, Some(0));
+        assert_eq!(lim.max_active_uploads, Some(8));
+        srv.abort();
     }
 }

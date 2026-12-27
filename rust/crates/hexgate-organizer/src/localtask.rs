@@ -468,6 +468,7 @@ impl LocalOrganizer {
             LocalSkipIndex::load(&self.store, task_index as i64).await.ok()
         };
 
+        let mut claimed_targets: HashSet<String> = HashSet::new();
         let mut discovered_videos = Vec::new();
         let scan_cancelled = collect_local_videos(
             &src_root,
@@ -790,6 +791,52 @@ impl LocalOrganizer {
                 category_dest_path(&task.movie_dest_path, tmdb_match.as_ref(), movie_policy);
             let dest_dir = PathBuf::from(cat_dir).join(movie_base_name(title, year));
             let dest_path = dest_dir.join(&new_name);
+            let dest_claim_key = normalize_local_target_claim_key(&dest_path);
+
+            if claimed_targets.contains(&dest_claim_key) {
+                let msg = format!(
+                    "同批次已有其他源文件映射到相同目标路径，已跳过避免互相覆盖: {}",
+                    dest_path.display()
+                );
+                report.skipped += 1;
+                if !task.dry_run {
+                    let _ = self
+                        .record_local_result(
+                            task_index as i64,
+                            task,
+                            "movie",
+                            &file_name,
+                            &video_path,
+                            &dest_path,
+                            file_size,
+                            &parsed,
+                            tmdb_match.as_ref(),
+                            &new_name,
+                            "skipped",
+                            &msg,
+                            pipeline_job_id,
+                        )
+                        .await;
+                    mark_episode_plan_status(
+                        &self.store,
+                        &ep_plan_index,
+                        episode_plan_id,
+                        "skipped",
+                        &dest_path.to_string_lossy(),
+                        &msg,
+                    )
+                    .await;
+                }
+                report.items.push(LocalOrganizeItemResult {
+                    source_path: video_path,
+                    target_path: dest_path,
+                    media_type: "movie".into(),
+                    status: "skipped".into(),
+                    sidecars_followed: 0,
+                    message: msg,
+                });
+                continue;
+            }
 
             if !effective_overwrite
                 && dest_path.exists()
@@ -840,6 +887,7 @@ impl LocalOrganizer {
             }
 
             if task.dry_run {
+                claimed_targets.insert(dest_claim_key);
                 report.succeeded += 1;
                 report.movie_count += 1;
                 report.items.push(LocalOrganizeItemResult {
@@ -853,20 +901,19 @@ impl LocalOrganizer {
                 continue;
             }
 
-            match transfer_local_file(&video_path, &dest_path, mode, opts.cross_device_policy) {
-                Ok(()) => {
-                    let sidecars = if opts.follow_sidecars {
-                        follow_sidecar_files_with_exts(
-                            &video_path,
-                            &dest_path,
-                            mode,
-                            opts.cross_device_policy,
-                            &custom_subtitle_ext_set,
-                            effective_overwrite,
-                        )
-                    } else {
-                        0
-                    };
+            match transfer_local_file_and_sidecars_async(
+                video_path.clone(),
+                dest_path.clone(),
+                mode,
+                opts.cross_device_policy,
+                opts.follow_sidecars,
+                custom_subtitle_ext_set.clone(),
+                effective_overwrite,
+            )
+            .await
+            {
+                Ok(sidecars) => {
+                    claimed_targets.insert(dest_claim_key);
                     report.succeeded += 1;
                     report.movie_count += 1;
                     report.sidecars_followed += sidecars;
@@ -1190,6 +1237,52 @@ impl LocalOrganizer {
                     )
                 };
                 let dest_path = dest_dir.join(&new_name);
+                let dest_claim_key = normalize_local_target_claim_key(&dest_path);
+
+                if claimed_targets.contains(&dest_claim_key) {
+                    let msg = format!(
+                        "同批次已有其他源文件映射到相同目标路径，已跳过避免互相覆盖: {}",
+                        dest_path.display()
+                    );
+                    report.skipped += 1;
+                    if !task.dry_run {
+                        let _ = self
+                            .record_local_result(
+                                task_index as i64,
+                                task,
+                                "tv",
+                                &file_name,
+                                &video_path,
+                                &dest_path,
+                                file_size,
+                                &ep,
+                                tmdb_match.as_ref(),
+                                &new_name,
+                                "skipped",
+                                &msg,
+                                pipeline_job_id,
+                            )
+                            .await;
+                        mark_episode_plan_status(
+                            &self.store,
+                            &ep_plan_index,
+                            episode_plan_id,
+                            "skipped",
+                            &dest_path.to_string_lossy(),
+                            &msg,
+                        )
+                        .await;
+                    }
+                    report.items.push(LocalOrganizeItemResult {
+                        source_path: video_path,
+                        target_path: dest_path,
+                        media_type: "tv".into(),
+                        status: "skipped".into(),
+                        sidecars_followed: 0,
+                        message: msg,
+                    });
+                    continue;
+                }
 
                 if !effective_overwrite
                     && dest_path.exists()
@@ -1240,6 +1333,7 @@ impl LocalOrganizer {
                 }
 
                 if task.dry_run {
+                    claimed_targets.insert(dest_claim_key);
                     report.succeeded += 1;
                     any_tv_ok = true;
                     report.items.push(LocalOrganizeItemResult {
@@ -1253,20 +1347,19 @@ impl LocalOrganizer {
                     continue;
                 }
 
-                match transfer_local_file(&video_path, &dest_path, mode, opts.cross_device_policy) {
-                    Ok(()) => {
-                        let sidecars = if opts.follow_sidecars {
-                            follow_sidecar_files_with_exts(
-                                &video_path,
-                                &dest_path,
-                                mode,
-                                opts.cross_device_policy,
-                                &custom_subtitle_ext_set,
-                                effective_overwrite,
-                            )
-                        } else {
-                            0
-                        };
+                match transfer_local_file_and_sidecars_async(
+                    video_path.clone(),
+                    dest_path.clone(),
+                    mode,
+                    opts.cross_device_policy,
+                    opts.follow_sidecars,
+                    custom_subtitle_ext_set.clone(),
+                    effective_overwrite,
+                )
+                .await
+                {
+                    Ok(sidecars) => {
+                        claimed_targets.insert(dest_claim_key);
                         report.succeeded += 1;
                         any_tv_ok = true;
                         report.sidecars_followed += sidecars;
@@ -1610,12 +1703,25 @@ impl LocalOrganizer {
             LocalTransferMode::Move
         };
 
-        if let Err(e) = transfer_local_file(
-            &src_path,
-            &dest_path,
+        // Never silently overwrite a different existing library file during manual reorganize.
+        if dest_path.exists() && !is_same_local_file(&src_path, &dest_path) {
+            return Err(HexError::InvalidInput(format!(
+                "目标路径已存在不同文件，拒绝覆盖: {}",
+                dest_path.display()
+            )));
+        }
+
+        let transfer_res = transfer_local_file_and_sidecars_async(
+            src_path.clone(),
+            dest_path.clone(),
             effective_mode,
             CrossDevicePolicy::CopyFallback,
-        ) {
+            true,
+            HashSet::new(),
+            true,
+        )
+        .await;
+        if let Err(e) = transfer_res {
             let msg = format!("手动{}失败: {e}", effective_mode.label());
             let _ = self
                 .store
@@ -1634,13 +1740,6 @@ impl LocalOrganizer {
                 .await;
             return Err(e);
         }
-
-        let _sidecars = follow_sidecar_files(
-            &src_path,
-            &dest_path,
-            effective_mode,
-            CrossDevicePolicy::CopyFallback,
-        );
 
         // If relocating inside the media destination directory, prune empty old media folder cleanly
         if !was_original_only
@@ -1675,15 +1774,21 @@ impl LocalOrganizer {
         let final_year = year.map(|y| y as i64).unwrap_or(rec.tmdb_year);
 
         self.store
-            .update_organizer_record_reorganized(
+            .update_organizer_record_reorganized_full(
                 record_id,
+                &media_type,
                 &new_path_str,
                 &new_name,
                 &new_path_str,
                 req.tmdb_id,
                 &final_title,
+                final_year,
                 season_i64,
                 episode_i64,
+                &rec.remote_file_id,
+                &rec.pick_code,
+                &rec.sha1,
+                rec.file_size,
                 "success",
                 "手动重新整理完成",
             )
@@ -1705,7 +1810,7 @@ impl LocalOrganizer {
                 .store
                 .upsert_organizer_correction(
                     &norm_corr,
-                    rec.tmdb_year,
+                    parsed.year.unwrap_or(0) as i64,
                     &media_type,
                     rec.tmdb_id,
                     req.tmdb_id,
@@ -1873,6 +1978,13 @@ impl LocalOrganizer {
     ) -> i64 {
         let orig_str = clean_local_path(&original_path.to_string_lossy());
         let cur_str = clean_local_path(&current_path.to_string_lossy());
+        // For skipped conflict records, the untouched file still resides at `original_path`
+        // while `target_path` records the intended library destination.
+        let stored_current = if status == "skipped" {
+            orig_str.clone()
+        } else {
+            cur_str.clone()
+        };
         self.store
             .insert_organizer_record(&OrganizerRecordRow {
                 id: 0,
@@ -1883,7 +1995,7 @@ impl LocalOrganizer {
                 status: status.to_owned(),
                 original_name: original_name.to_owned(),
                 original_path: orig_str,
-                current_path: cur_str.clone(),
+                current_path: stored_current,
                 remote_file_id: String::new(),
                 pick_code: String::new(),
                 sha1: String::new(),
@@ -2072,6 +2184,41 @@ pub fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
     })
 }
 
+fn normalize_local_target_claim_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+async fn transfer_local_file_and_sidecars_async(
+    src: PathBuf,
+    dst: PathBuf,
+    mode: LocalTransferMode,
+    cross_device: CrossDevicePolicy,
+    follow_sidecars: bool,
+    extra_exts: HashSet<String>,
+    overwrite_existing: bool,
+) -> Result<usize> {
+    tokio::task::spawn_blocking(move || {
+        transfer_local_file(&src, &dst, mode, cross_device)?;
+        let sidecars = if follow_sidecars {
+            follow_sidecar_files_with_exts(
+                &src,
+                &dst,
+                mode,
+                cross_device,
+                &extra_exts,
+                overwrite_existing,
+            )
+        } else {
+            0
+        };
+        Ok(sidecars)
+    })
+    .await
+    .map_err(|e| HexError::Other(format!("local transfer task join error: {e}")))?
+}
+
 /// Move/hardlink/copy matching sidecar files (subtitles `.zh.srt`/`.chs.ass`, `.nfo`, etc.)
 /// alongside the renamed main video, preserving language/track suffixes.
 pub fn follow_sidecar_files(
@@ -2179,22 +2326,40 @@ fn cleanup_empty_subdirs_inner(dir: &Path, is_root: bool) -> usize {
     };
     let mut removed = 0usize;
     let mut has_remaining = false;
+    let mut ignored_files: Vec<PathBuf> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            has_remaining = true;
+            continue;
+        };
+        // Never follow symlinks during recursive directory cleanup.
+        if ft.is_symlink() {
+            has_remaining = true;
+            continue;
+        }
+        if ft.is_dir() {
             removed += cleanup_empty_subdirs_inner(&path, false);
             if path.exists() {
                 has_remaining = true;
             }
         } else {
             let name = entry.file_name();
-            if !should_ignore_local_entry_name(&name.to_string_lossy()) {
+            if should_ignore_local_entry_name(&name.to_string_lossy()) {
+                ignored_files.push(path);
+            } else {
                 has_remaining = true;
             }
         }
     }
-    if !is_root && !has_remaining && std::fs::remove_dir(dir).is_ok() {
-        removed += 1;
+    if !is_root && !has_remaining {
+        // Remove ignored OS metadata files (e.g. `.DS_Store`, `Thumbs.db`) before rmdir.
+        for f in ignored_files {
+            let _ = std::fs::remove_file(f);
+        }
+        if std::fs::remove_dir(dir).is_ok() {
+            removed += 1;
+        }
     }
     removed
 }
@@ -2369,13 +2534,19 @@ fn collect_local_videos(
         if should_ignore_local_entry_name(&name) {
             continue;
         }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             let _ = is_generic_container_dir(&name); // descend into all dirs recursively
             if collect_local_videos(&path, min_video_size_mb, custom_video_exts, cancel, out)? {
                 return Ok(true);
             }
-        } else if is_video_file_with_exts(&name, custom_video_exts) {
+        } else if ft.is_file() && is_video_file_with_exts(&name, custom_video_exts) {
             let size = entry.metadata().map(|m| m.len() as i64).unwrap_or(0);
             if min_bytes > 0 && size > 0 && size < min_bytes {
                 continue;

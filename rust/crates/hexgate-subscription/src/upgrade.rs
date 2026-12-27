@@ -98,6 +98,10 @@ pub struct UpgradeDecision {
 
 /// Evaluate whether a newly discovered candidate justifies upgrading an already-downloaded file,
 /// honoring both minimum score improvement (`min_delta`) and optional quality cutoff (`cutoff_score`).
+///
+/// Pure media quality comparison: strips channel/delivery bonuses (`instant_cloud`, `FREE`,
+/// `seeders`, `H&R`) from both sides so cloud candidates cannot self-wash identical releases
+/// or downgrade higher-resolution local files.
 pub fn evaluate_upgrade(
     current_title: &str,
     candidate: &CandidateInput,
@@ -117,9 +121,38 @@ pub fn evaluate_upgrade(
         download_factor: None,
         ..Default::default()
     };
+    let cand_quality_input = CandidateInput {
+        fingerprint: candidate.fingerprint.clone(),
+        source_kind: "local".into(),
+        title: candidate.title.clone(),
+        subtitle: candidate.subtitle.clone(),
+        download_url: String::new(),
+        receive_code: String::new(),
+        size_bytes: 0,
+        seeders: None,
+        hit_and_run: None,
+        download_factor: None,
+        ..Default::default()
+    };
     let cur = score_candidate(&cur_input, pref);
-    let cand = score_candidate(candidate, pref);
+    let cand = score_candidate(&cand_quality_input, pref);
     let delta = cand.score - cur.score;
+
+    // Forbid downgrading resolution when current resolution is known and strictly higher.
+    let cur_res_rank = crate::ruleset::resolution_rank(&cur.resolution);
+    let cand_res_rank = crate::ruleset::resolution_rank(&cand.resolution);
+    if cur_res_rank > 0 && cand_res_rank > 0 && cand_res_rank < cur_res_rank {
+        return UpgradeDecision {
+            should_upgrade: false,
+            current_score: cur.score,
+            candidate_score: cand.score,
+            delta,
+            reason: format!(
+                "refused resolution downgrade ({} -> {})",
+                cur.resolution, cand.resolution
+            ),
+        };
+    }
 
     if let Some(cutoff) = cutoff_score
         && cur.score >= cutoff {

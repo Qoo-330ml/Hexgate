@@ -2242,35 +2242,111 @@ async fn open115_account_info(
     State(state): State<AppState>,
     Json(req): Json<OpenAccountInfoReq>,
 ) -> Response {
-    let acct_name = req.account_name.trim().to_owned();
-    let account_lock = open115_account_lock(&acct_name, &req.refresh_token);
-    let _account_guard = account_lock.lock().await;
+    let req_acct_name = req.account_name.trim().to_owned();
+    let req_access_token = req.access_token.trim().to_owned();
+    let req_refresh_token = req.refresh_token.trim().to_owned();
 
-    let mut access_token = req.access_token.trim().to_owned();
-    let mut refresh_token = req.refresh_token.trim().to_owned();
-    let mut expires_in = req.expires_in;
-    let mut token_obtained_at = req.token_obtained_at;
-
-    // Resolve stored tokens when caller passed account_name with masked/empty token fields
-    if access_token.is_empty()
-        || access_token.contains("***")
-        || refresh_token.is_empty()
-        || refresh_token.contains("***")
-    {
+    // Resolve the canonical account lock key BEFORE acquiring the per-account lock so
+    // default/masked calls serialize against the real account name rather than `__default__`.
+    let (lock_acct_name, lock_refresh_token) = {
         let cfg = state.config.read();
-        let matched = if !acct_name.is_empty() {
+        let matched = if !req_acct_name.is_empty() {
             cfg.open_platform
                 .accounts
                 .iter()
-                .find(|a| a.name.trim().eq_ignore_ascii_case(&acct_name))
-        } else {
+                .find(|a| a.name.trim().eq_ignore_ascii_case(&req_acct_name))
+        } else if req_access_token.is_empty()
+            || req_access_token.contains("***")
+            || req_refresh_token.is_empty()
+            || req_refresh_token.contains("***")
+        {
             cfg.open_platform
                 .accounts
                 .iter()
                 .find(|a| a.enabled)
                 .or_else(|| cfg.open_platform.accounts.first())
+        } else {
+            cfg.open_platform.accounts.iter().find(|a| {
+                (!req_refresh_token.is_empty() && a.refresh_token.trim() == req_refresh_token)
+                    || (!req_access_token.is_empty() && a.access_token.trim() == req_access_token)
+            })
+        };
+        let acct = if !req_acct_name.is_empty() {
+            req_acct_name.clone()
+        } else {
+            matched
+                .map(|a| a.name.trim().to_owned())
+                .unwrap_or_default()
+        };
+        let rt = if req_refresh_token.is_empty() || req_refresh_token.contains("***") {
+            matched
+                .map(|a| a.refresh_token.clone())
+                .unwrap_or_default()
+        } else {
+            req_refresh_token.clone()
+        };
+        (acct, rt)
+    };
+
+    let account_lock = open115_account_lock(&lock_acct_name, &lock_refresh_token);
+    let _account_guard = account_lock.lock().await;
+
+    // Re-read config AFTER acquiring the per-account lock so concurrent callers immediately
+    // observe any access_token / refresh_token / user_id rotated by the preceding caller.
+    let mut acct_name = req_acct_name;
+    let mut access_token = req_access_token;
+    let mut refresh_token = req_refresh_token;
+    let mut expires_in = req.expires_in;
+    let mut token_obtained_at = req.token_obtained_at;
+    let mut matched_configured: Option<(
+        hexgate_core::config::OpenPlatformAccount,
+        hexgate_core::config::HexgateConfig,
+    )> = None;
+    {
+        let cfg = state.config.read().clone();
+        let matched = if !acct_name.is_empty() {
+            cfg.open_platform
+                .accounts
+                .iter()
+                .find(|a| a.name.trim().eq_ignore_ascii_case(&acct_name))
+                .cloned()
+        } else if !lock_acct_name.is_empty() {
+            cfg.open_platform
+                .accounts
+                .iter()
+                .find(|a| a.name.trim().eq_ignore_ascii_case(&lock_acct_name))
+                .cloned()
+        } else if access_token.is_empty()
+            || access_token.contains("***")
+            || refresh_token.is_empty()
+            || refresh_token.contains("***")
+        {
+            cfg.open_platform
+                .accounts
+                .iter()
+                .find(|a| a.enabled)
+                .or_else(|| cfg.open_platform.accounts.first())
+                .cloned()
+        } else {
+            cfg.open_platform
+                .accounts
+                .iter()
+                .find(|a| {
+                    (!refresh_token.is_empty() && a.refresh_token.trim() == refresh_token)
+                        || (!access_token.is_empty() && a.access_token.trim() == access_token)
+                })
+                .cloned()
         };
         if let Some(acc) = matched {
+            let uses_stored_access = access_token.is_empty()
+                || access_token.contains("***")
+                || access_token == acc.access_token.trim();
+            let uses_stored_refresh = refresh_token.is_empty()
+                || refresh_token.contains("***")
+                || refresh_token == acc.refresh_token.trim();
+            if acct_name.is_empty() && !acc.name.trim().is_empty() {
+                acct_name = acc.name.trim().to_owned();
+            }
             if access_token.is_empty() || access_token.contains("***") {
                 access_token = acc.access_token.clone();
             }
@@ -2283,6 +2359,9 @@ async fn open115_account_info(
             if token_obtained_at <= 0 {
                 token_obtained_at = acc.token_obtained_at;
             }
+            if uses_stored_access && uses_stored_refresh {
+                matched_configured = Some((acc, cfg));
+            }
         }
     }
 
@@ -2290,16 +2369,23 @@ async fn open115_account_info(
         return api_err(StatusCode::BAD_REQUEST, "缺少 access_token 或 refresh_token");
     }
 
-    let acct_opt = (!acct_name.is_empty()).then_some(acct_name.clone());
-    let client = match build_open115_client_with_hook(
-        &state,
-        &access_token,
-        &refresh_token,
-        acct_opt,
-        None,
-    ) {
-        Ok(c) => c.with_expiry(expires_in, token_obtained_at),
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let client = if let Some((acc, cfg)) = matched_configured {
+        match state.get_or_build_open115_client(&acc, &cfg) {
+            Ok(c) => c,
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    } else {
+        let acct_opt = (!acct_name.is_empty()).then_some(acct_name.clone());
+        match build_open115_client_with_hook(
+            &state,
+            &access_token,
+            &refresh_token,
+            acct_opt,
+            None,
+        ) {
+            Ok(c) => Arc::new(c.with_expiry(expires_in, token_obtained_at)),
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
     };
 
     match client.get_user_info().await {
@@ -3669,10 +3755,12 @@ async fn check_strm_ready_inner(state: &AppState, task_index: Option<usize>) -> 
                 format!("strm task #{idx} not found"),
             );
         };
-        let storage_key = if task.storage_name.trim().is_empty() {
-            "115"
-        } else {
+        let storage_key = if !task.storage_name.trim().is_empty() {
             task.storage_name.trim()
+        } else if !task.storage_type.trim().is_empty() {
+            task.storage_type.trim()
+        } else {
+            "115"
         };
         let Some(driver) = resolve_storage_driver(state, storage_key) else {
             return api_err(
@@ -3962,6 +4050,27 @@ async fn delete_indexed_task(
                 "后续上传任务正在运行中，为避免索引错位请等待运行完成后再删除",
             );
         }
+    } else if let Some(kind) = match task_type.as_str() {
+        "strm" => Some(TaskKind::Strm),
+        "organizer" | "organize" => Some(TaskKind::Organize),
+        _ => None,
+    } {
+        let snapshots = state.runtime_tasks.list(Some(kind));
+        if snapshots
+            .iter()
+            .any(|s| s.status == TaskStatus::Running && s.task_index == Some(index))
+        {
+            return api_err(StatusCode::CONFLICT, "任务正在运行中，无法删除");
+        }
+        if snapshots
+            .iter()
+            .any(|s| s.status == TaskStatus::Running && s.task_index.is_some_and(|i| i > index))
+        {
+            return api_err(
+                StatusCode::CONFLICT,
+                "后续任务正在运行中，为避免索引错位请等待运行完成后再删除",
+            );
+        }
     }
     let old_cfg = state.config.read().clone();
     let mut next = old_cfg.clone();
@@ -4045,15 +4154,27 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
             format!("strm task #{index} not found"),
         );
     };
+    if task.path.trim().is_empty() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("STRM 任务 #{index} 远端目录路径不能为空"),
+        );
+    }
     let strm_cfg = cfg.strm.clone();
     let system_host = cfg.system.host.clone();
-    let lux_cfg = cfg.lux.clone();
-    let emby_cfg = cfg.emby.clone();
+    if strm_cfg.redirect_host.trim().is_empty() && system_host.trim().is_empty() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "请先在系统设置或 STRM 设置中配置公网访问地址 (redirect_host / system.host)",
+        );
+    }
 
-    let storage_key = if task.storage_name.trim().is_empty() {
-        "115"
-    } else {
+    let storage_key = if !task.storage_name.trim().is_empty() {
         task.storage_name.trim()
+    } else if !task.storage_type.trim().is_empty() {
+        task.storage_type.trim()
+    } else {
+        "115"
     };
     let Some(driver) = resolve_storage_driver(&state, storage_key) else {
         return api_err(
@@ -4126,45 +4247,17 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
                 if handle.is_cancelled() {
                     handle.mark_cancelled(format!("STRM 任务「{bg_task_name}」已取消"));
                 } else {
-                    if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
-                        let has_cursor = bg_state
-                            .store
-                            .get_life_event_state(&account_key)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|s| !s.cursor.trim().is_empty());
-                        if !has_cursor {
-                            let seed_cursor = match driver.list_changes(0, 1).await {
-                                Ok(ev) if !ev.is_empty() && ev[0].id > 0 => {
-                                    format!("id:{}", ev[0].id)
-                                }
-                                Ok(ev) if !ev.is_empty() && ev[0].update_time > 0 => {
-                                    ev[0].update_time.to_string()
-                                }
-                                _ => Utc::now().timestamp().to_string(),
-                            };
-                            let _ = bg_state
-                                .store
-                                .upsert_life_event_state(&account_key, bg_gen, &seed_cursor, 0, "")
-                                .await;
-                        }
-                    }
                     handle.set_total(report.total_remote_files, 0);
                     handle.advance(
                         report.strm_written + report.strm_unchanged,
                         0,
                         &effective_output_dir,
                     );
-                    if report.strm_written > 0 || report.orphans_deleted > 0 {
-                        if lux_cfg.enabled {
-                            let _ = bg_state.notifier.notify_lux(&lux_cfg, None).await;
-                        }
-                        if !emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty() {
-                            let paths = vec![effective_output_dir.clone()];
-                            let _ = bg_state.notifier.notify_emby_paths(&emby_cfg, &paths).await;
-                        }
-                    }
+                    crate::scheduler::notify_media_servers_if_changed(
+                        &bg_state,
+                        std::slice::from_ref(&report),
+                    )
+                    .await;
                     spawn_strm_hexpool_ingest_if_enabled(
                         &bg_state,
                         std::slice::from_ref(&report),
@@ -4788,9 +4881,17 @@ fn spawn_strm_hexpool_ingest_entries(
         return;
     }
 
-    let candidates: Vec<HexPoolStmCandidate> = entries
-        .iter()
-        .map(|entry| HexPoolStmCandidate {
+    let mut seen_candidates = std::collections::HashSet::new();
+    let mut candidates: Vec<HexPoolStmCandidate> = Vec::new();
+    for entry in entries {
+        let key = (
+            entry.driver_name.trim().to_ascii_lowercase(),
+            entry.remote_path.trim().to_owned(),
+        );
+        if key.1.is_empty() || !seen_candidates.insert(key) {
+            continue;
+        }
+        candidates.push(HexPoolStmCandidate {
             driver_name: entry.driver_name.clone(),
             file_path: entry.remote_path.clone(),
             file_name: entry.file_name.clone(),
@@ -4800,9 +4901,16 @@ fn spawn_strm_hexpool_ingest_entries(
             media_type: entry.media_type.clone(),
             publish_origin: "strm".to_owned(),
             ..Default::default()
-        })
-        .collect();
-    let removed: Vec<String> = removed_paths.to_vec();
+        });
+    }
+    let mut seen_removed = std::collections::HashSet::new();
+    let mut removed: Vec<String> = Vec::new();
+    for path in removed_paths {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && seen_removed.insert(trimmed.to_owned()) {
+            removed.push(trimmed.to_owned());
+        }
+    }
     if candidates.is_empty() && removed.is_empty() {
         return;
     }
@@ -4898,8 +5006,9 @@ async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncT
                 .get_binding_generation(&binding_scope_for_account(&account_name))
                 .await
                 .ok()
-                .filter(|&g| g > 0)
-                .unwrap_or(high_water);
+                .unwrap_or(0)
+                .max(high_water)
+                .max(1);
             let aliases = crate::scheduler::collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
             targets.push(AccountSyncTarget {
                 account_key,
@@ -4925,8 +5034,9 @@ async fn collect_eligible_115_sync_targets(state: &AppState) -> Vec<AccountSyncT
                 .get_binding_generation(&binding_scope_for_account(&account_name))
                 .await
                 .ok()
-                .filter(|&g| g > 0)
-                .unwrap_or(high_water);
+                .unwrap_or(0)
+                .max(high_water)
+                .max(1);
             let aliases = crate::scheduler::collect_same_uid_115_aliases(&cfg_snapshot, &account_key);
             targets.push(AccountSyncTarget {
                 account_key,
@@ -4977,9 +5087,16 @@ async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Re
     let mut first_report: Option<Value> = None;
 
     for target in &targets {
+        let acct_lock = state
+            .life_events_locks
+            .entry(target.account_key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _acct_guard = acct_lock.lock().await;
+        let idle_tasks = crate::scheduler::filter_idle_strm_tasks(&state, &tasks);
         match state
             .incremental
-            .poll_and_sync_account(target, &strm_cfg, &tasks)
+            .poll_and_sync_account(target, &strm_cfg, &idle_tasks)
             .await
         {
             Ok(rep) => {
@@ -4987,10 +5104,6 @@ async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Re
                 total_new_events += rep.new_events;
                 all_added_entries.extend(rep.added_entries.iter().cloned());
                 all_removed_paths.extend(rep.removed_paths.iter().cloned());
-                for sr in &rep.strm_reports {
-                    all_added_entries.extend(sr.added_entries.iter().cloned());
-                    all_removed_paths.extend(sr.removed_paths.iter().cloned());
-                }
                 all_strm_reports.extend(rep.strm_reports.iter().cloned());
                 let cursor = state
                     .store

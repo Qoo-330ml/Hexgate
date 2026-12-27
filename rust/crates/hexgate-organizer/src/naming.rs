@@ -542,16 +542,18 @@ pub fn render_target_path(
 /// Remove empty brackets (`()`, `[]`, `【】`, `（）`), redundant ` - ` separators, and stray
 /// whitespace per path segment while preserving the trailing extension.
 pub fn cleanup_rendered_path(rendered: &str, ext: &str) -> String {
-    let segs: Vec<String> = rendered
-        .replace('\\', "/")
+    let normalized = rendered.replace('\\', "/");
+    let raw_segs: Vec<&str> = normalized
         .split('/')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
+        .collect();
+    let total = raw_segs.len();
+    let segs: Vec<String> = raw_segs
         .into_iter()
         .enumerate()
         .map(|(idx, seg)| {
-            let is_last = idx + 1 == rendered.split('/').filter(|s| !s.trim().is_empty()).count();
+            let is_last = idx + 1 == total;
             if is_last && !ext.is_empty() && seg.ends_with(ext) {
                 let stem = &seg[..seg.len() - ext.len()];
                 format!("{}{}", cleanup_segment_delimiters(stem), ext)

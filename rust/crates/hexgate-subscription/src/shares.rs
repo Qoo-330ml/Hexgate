@@ -485,8 +485,11 @@ pub fn match_share_files_to_wanted_with_satisfied_parts(
             sn = if single_season > 0 { single_season } else { 1 };
         }
         for &ep in &parsed.episodes {
-            let (mapped_s, mapped_e) =
-                map_absolute_episode(sn, ep, parsed.season_explicit, &season_ep_counts);
+            let (mapped_s, mapped_e) = if parsed.season_explicit && sn == 0 {
+                (0, ep)
+            } else {
+                map_absolute_episode(sn, ep, parsed.season_explicit, &season_ep_counts)
+            };
             let matched = pending_map
                 .get(&(mapped_s, mapped_e))
                 .or_else(|| pending_map.get(&(sn, ep)));
@@ -659,8 +662,15 @@ impl PinnedShareWatcher {
             }
             let unit_keys = wanted_unit_keys(&media.kind, &eligible_pending);
 
-            // 1. Check 7-day skip table before making any remote list call (unless forced).
+            let recheck_due = !sh.last_checked_at.trim().is_empty()
+                && hexgate_db::parse_compat_timestamp(&sh.last_checked_at)
+                    .is_some_and(|t| now - t >= ChronoDuration::hours(STATIC_PINNED_RECHECK_HOURS));
+
+            // 1. Check skip table before making any remote list call (bypassed on force_check
+            //    or once the 12h pinned-share recheck interval elapses so ongoing shows never
+            //    freeze for 7 days).
             if !force_check
+                && !recheck_due
                 && !share_code.is_empty()
                 && self
                     .cache
@@ -673,9 +683,6 @@ impl PinnedShareWatcher {
 
             // 2. Check 7-day share list cache (bypassed on force_check or after 12h static recheck).
             let mut entries_opt: Option<Vec<ShareFileEntry>> = None;
-            let recheck_due = !sh.last_checked_at.trim().is_empty()
-                && hexgate_db::parse_compat_timestamp(&sh.last_checked_at)
-                    .is_some_and(|t| now - t >= ChronoDuration::hours(STATIC_PINNED_RECHECK_HOURS));
             if !force_check && !recheck_due && !share_code.is_empty()
                 && let Some(cached) = self.cache.load_cached_share_list(&share_code).await?
             {
@@ -756,11 +763,16 @@ impl PinnedShareWatcher {
 
             let mut satisfied_parts: HashMap<i64, Vec<i32>> = HashMap::new();
             for w in &eligible_pending {
-                if let Some(st) =
-                    crate::orchestrator::load_wanted_selection_state(&self.store, w.id).await?
-                    && !st.fulfilled_parts.is_empty()
-                {
-                    satisfied_parts.insert(w.id, st.fulfilled_parts);
+                match crate::orchestrator::load_wanted_selection_state(&self.store, w.id).await {
+                    Ok(Some(st)) if !st.fulfilled_parts.is_empty() => {
+                        satisfied_parts.insert(w.id, st.fulfilled_parts);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        report
+                            .warnings
+                            .push(format!("读取单元 #{} 选源状态失败: {err}", w.id));
+                    }
                 }
             }
             let (selected_fids, matched_units) = match_share_files_to_wanted_with_satisfied_parts(
@@ -897,17 +909,26 @@ impl PinnedShareWatcher {
                     pending.retain(|p| !claimed_ids.contains(&p.id));
                 }
                 Err(e) => {
-                    if let Some(mut att) = self.store.get_subscription_attempt(attempt_id).await? {
+                    if let Ok(Some(mut att)) = self.store.get_subscription_attempt(attempt_id).await
+                    {
                         att.status = "failed".into();
                         att.failure_reason = e.to_string();
-                        self.store.save_subscription_attempt(&att).await?;
+                        if let Err(save_err) = self.store.save_subscription_attempt(&att).await {
+                            report
+                                .warnings
+                                .push(format!("保存固定分享失败尝试 #{attempt_id} 失败: {save_err}"));
+                        }
                     }
                     for mut u in matched_units
                         .into_iter()
                         .filter(|u| claimed_ids.contains(&u.id))
                     {
                         u.status = "wanted".into();
-                        self.store.upsert_wanted_item(&u).await?;
+                        if let Err(up_err) = self.store.upsert_wanted_item(&u).await {
+                            report
+                                .warnings
+                                .push(format!("回滚固定分享单元 #{} 失败: {up_err}", u.id));
+                        }
                     }
                     report
                         .warnings
@@ -1254,6 +1275,8 @@ pub fn commit_part_state_on_fulfilled(
         next.fulfilled_parts = merge_unique_parts(&next.fulfilled_parts, &incoming);
         next.active_part_nums.clear();
         next.part_followup_pending = false;
+        next.active_attempt_id = None;
+        next.pipeline_job_id = None;
         next.phase.clear();
         next.anchor_at = None;
         next.wait_until = None;
@@ -1285,13 +1308,27 @@ pub fn commit_part_state_on_fulfilled(
         return Some(next);
     }
 
-    // Full non-part episode delivered: preserve only upgrade/pending-deletion/stickiness metadata.
+    // Full non-part episode delivered: clear transient delivery/wait fields and preserve
+    // only quality/upgrade/pending-deletion/stickiness metadata.
     if let Some(s) = sel {
         let mut next = s.clone();
         next.fulfilled_parts.clear();
         next.active_part_nums.clear();
         next.part_followup_pending = false;
         next.part_window_until = None;
+        next.active_attempt_id = None;
+        next.pipeline_job_id = None;
+        next.phase.clear();
+        next.anchor_at = None;
+        next.wait_until = None;
+        next.expected_import_at = None;
+        next.best_candidate_title.clear();
+        next.best_candidate_quality.clear();
+        next.best_series_key.clear();
+        next.prediction = None;
+        if !next.upgrade_pending && next.pending_deletion_id == 0 {
+            next.reason.clear();
+        }
         if !next.is_effectively_empty() {
             return Some(next);
         }

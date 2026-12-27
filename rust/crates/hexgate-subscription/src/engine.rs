@@ -20,9 +20,10 @@ use crate::identity::{
     prepare_media_identity, CandidateIdentityInput, IdentityTwin, MediaIdentity,
 };
 use crate::orchestrator::{
-    classify_resource_link, effective_delivery_order, is_locked_dian115_reference,
-    load_wanted_selection_state, normalize_storage_provider, route_candidate_input,
-    save_wanted_selection_state, DeliveryCapabilities, DeliveryRoute, ResourceLinkKind,
+    classify_resource_link, effective_delivery_order, episode_claim_scope_key,
+    is_locked_dian115_reference, load_wanted_selection_state, normalize_storage_provider,
+    route_candidate_input, save_wanted_selection_state, DeliveryCapabilities, DeliveryRoute,
+    ResourceLinkKind,
 };
 use crate::ruleset::{
     evaluate_rule_set_for_media, is_rule_upgrade, load_rule_set_by_id,
@@ -1646,10 +1647,12 @@ impl SubscriptionEngine {
                 .unwrap_or(&[]),
             &[],
         );
+        let allowed_source_ids = parse_subscription_source_ids(&sub.source_ids_json);
 
         struct ValidatedCandidate {
             scored: ScoredCandidate,
             matched_coords: HashSet<(i64, i64)>,
+            source_rank: usize,
             tier_rank: usize,
             rank_score: f64,
         }
@@ -1658,6 +1661,21 @@ impl SubscriptionEngine {
         let mut share_skip_cache: HashMap<String, HashSet<String>> = HashMap::new();
         let mut validated = Vec::new();
         for c in candidates {
+            let source_rank = if !allowed_source_ids.is_empty() {
+                let inst = c.source_instance_id.trim();
+                if inst.is_empty() {
+                    allowed_source_ids.len()
+                } else if let Some(idx) = allowed_source_ids
+                    .iter()
+                    .position(|id| id.eq_ignore_ascii_case(inst))
+                {
+                    idx
+                } else {
+                    continue;
+                }
+            } else {
+                0
+            };
             let share_code = extract_115_share_code(&c.download_url);
             if let Some(ref sc) = share_code
                 && is_share_cache_dead(&self.store, sc, &mut share_dead_cache).await?
@@ -1743,19 +1761,23 @@ impl SubscriptionEngine {
             validated.push(ValidatedCandidate {
                 scored,
                 matched_coords: coords,
+                source_rank,
                 tier_rank,
                 rank_score,
             });
         }
 
-        // Delivery-order (Cloud-First) ranking, then descending rule/stickiness score, then scorer tie-break.
+        // Custom subscription source priority (when configured), then Delivery-order (Cloud-First)
+        // ranking, then descending rule/stickiness score, then scorer tie-break.
         validated.sort_by(|a, b| {
-            a.tier_rank
-                .cmp(&b.tier_rank)
+            a.source_rank
+                .cmp(&b.source_rank)
+                .then_with(|| a.tier_rank.cmp(&b.tier_rank))
                 .then_with(|| b.rank_score.total_cmp(&a.rank_score))
                 .then_with(|| b.scored.score.cmp(&a.scored.score))
         });
 
+        let _ = tmdb_id;
         for gap in &gaps {
             let matched = validated
                 .iter()
@@ -1763,7 +1785,7 @@ impl SubscriptionEngine {
             let Some(best) = matched else {
                 continue;
             };
-            let scope_key = format!("tmdb:{tmdb_id}:s{}", gap.season_number);
+            let scope_key = episode_claim_scope_key(subscription_id, gap.season_number);
             let expires_at = (now + ChronoDuration::hours(24)).to_rfc3339();
             let claimed = self
                 .store
@@ -1867,7 +1889,7 @@ impl SubscriptionEngine {
             None
         };
 
-        let smart_policy = if let Some(ref custom) = opts.smart_policy {
+        let mut smart_policy = if let Some(ref custom) = opts.smart_policy {
             custom.clone()
         } else {
             let mem = load_smart_memory(&self.store).await.unwrap_or_default();
@@ -1880,6 +1902,11 @@ impl SubscriptionEngine {
 
         let is_smart_mode = sub.selection_mode.trim().is_empty()
             || sub.selection_mode.trim().eq_ignore_ascii_case("smart");
+        // Align with Go `upgrade.go:418`: per-subscription `upgrade_enabled` enables smart wash
+        // even when the global `smart_policy.allow_upgrade` default is false.
+        if is_smart_mode && sub.upgrade_enabled {
+            smart_policy.allow_upgrade = true;
+        }
         let allow_upgrade = sub.upgrade_enabled
             && if let Some(ref rs) = bound_rule_set {
                 rs.upgrade_enabled
@@ -1967,12 +1994,14 @@ impl SubscriptionEngine {
                 .map(|rs| rs.spec.delivery_order.as_slice())
                 .unwrap_or(&[]),
         );
+        let allowed_source_ids = parse_subscription_source_ids(&sub.source_ids_json);
 
         struct EvalCand {
             cand_in: CandidateIdentityInput,
             parsed: crate::identity::ParsedCandidate,
             scored: ScoredCandidate,
             matched_unit_ids: HashSet<i64>,
+            source_rank: usize,
             tier_rank: usize,
             rank_score: f64,
             delivery_route: Option<DeliveryRoute>,
@@ -1986,6 +2015,21 @@ impl SubscriptionEngine {
             if blacklisted.contains(&c.fingerprint) {
                 continue;
             }
+            let source_rank = if !allowed_source_ids.is_empty() {
+                let inst = c.source_instance_id.trim();
+                if inst.is_empty() {
+                    allowed_source_ids.len()
+                } else if let Some(idx) = allowed_source_ids
+                    .iter()
+                    .position(|id| id.eq_ignore_ascii_case(inst))
+                {
+                    idx
+                } else {
+                    continue;
+                }
+            } else {
+                0
+            };
             let share_code = extract_115_share_code(&c.download_url);
             if let Some(ref sc) = share_code
                 && is_share_cache_dead(&self.store, sc, &mut share_dead_cache).await?
@@ -2077,6 +2121,7 @@ impl SubscriptionEngine {
                 parsed,
                 scored,
                 matched_unit_ids,
+                source_rank,
                 tier_rank,
                 rank_score,
                 delivery_route,
@@ -2084,11 +2129,12 @@ impl SubscriptionEngine {
             });
         }
 
-        // Strict delivery_order (Cloud-First) ranking, then descending RuleSet/Smart + stickiness score,
-        // then scorer tie-break.
+        // Custom subscription source priority (when configured), then strict delivery_order
+        // (Cloud-First) ranking, then descending RuleSet/Smart + stickiness score, then tie-break.
         evaluated.sort_by(|a, b| {
-            a.tier_rank
-                .cmp(&b.tier_rank)
+            a.source_rank
+                .cmp(&b.source_rank)
+                .then_with(|| a.tier_rank.cmp(&b.tier_rank))
                 .then_with(|| b.rank_score.total_cmp(&a.rank_score))
                 .then_with(|| b.scored.score.cmp(&a.scored.score))
         });
@@ -2268,21 +2314,34 @@ impl SubscriptionEngine {
                     }
                 }
             } else {
-                let best = best_watchable.unwrap_or(matching[0]);
-                let fallbacks: Vec<ScoredCandidate> = if best_watchable.is_some() {
-                    watchable_matching
+                // Rule mode owns its own language/subtitle constraints; do NOT let global Smart
+                // `watchable_languages` override RuleSet ranking.
+                let (best, fallbacks) = if bound_rule_set.is_some() {
+                    let best = matching[0];
+                    let fallbacks: Vec<ScoredCandidate> = matching
                         .iter()
                         .skip(1)
-                        .copied()
-                        .chain(matching.iter().copied().filter(|e| !e.is_watchable))
                         .map(|e| e.scored.clone())
-                        .collect()
+                        .collect();
+                    (best, fallbacks)
                 } else {
-                    matching
-                        .iter()
-                        .skip(1)
-                        .map(|e| e.scored.clone())
-                        .collect()
+                    let best = best_watchable.unwrap_or(matching[0]);
+                    let fallbacks: Vec<ScoredCandidate> = if best_watchable.is_some() {
+                        watchable_matching
+                            .iter()
+                            .skip(1)
+                            .copied()
+                            .chain(matching.iter().copied().filter(|e| !e.is_watchable))
+                            .map(|e| e.scored.clone())
+                            .collect()
+                    } else {
+                        matching
+                            .iter()
+                            .skip(1)
+                            .map(|e| e.scored.clone())
+                            .collect()
+                    };
+                    (best, fallbacks)
                 };
                 report.dispatch_count += 1;
                 report.decisions.push(UnitCandidateDecision {
@@ -2309,22 +2368,38 @@ impl SubscriptionEngine {
         for w in upgrade_units {
             let matching: Vec<&EvalCand> = evaluated
                 .iter()
-                .filter(|e| e.matched_unit_ids.contains(&w.id) && e.is_watchable)
+                .filter(|e| {
+                    e.matched_unit_ids.contains(&w.id)
+                        && (bound_rule_set.is_some() || e.is_watchable)
+                })
                 .collect();
             if matching.is_empty() {
                 continue;
             }
 
-            let current_quality = prev_states
+            // P0-1: Match Go `upgrade.go:371-381` — never synthesize a `version = 1` empty-dimension
+            // snapshot from clean organized paths (e.g. `Dune (2021).mkv`), which would otherwise
+            // trick Rule/Smart mode into downgrading & deleting an existing 4K/REMUX file!
+            let persisted_quality = prev_states
                 .get(&w.id)
                 .and_then(|s| s.current_quality.clone())
-                .unwrap_or_else(|| {
-                    let cur_parsed = parse_candidate(&CandidateIdentityInput {
-                        title: w.current_file_path.clone(),
-                        ..Default::default()
-                    });
-                    snapshot_from_parsed(&cur_parsed)
+                .filter(|q| q.version > 0);
+            let current_quality = if let Some(q) = persisted_quality {
+                q
+            } else {
+                let cur_parsed = parse_candidate(&CandidateIdentityInput {
+                    title: w.current_file_path.clone(),
+                    ..Default::default()
                 });
+                let mut inferred = snapshot_from_parsed(&cur_parsed);
+                if inferred.resolution.trim().is_empty() && inferred.source_tier.trim().is_empty() {
+                    inferred.version = 0;
+                }
+                inferred
+            };
+            if (bound_rule_set.is_some() || is_smart_mode) && current_quality.version <= 0 {
+                continue;
+            }
 
             if let Some(ref rs) = bound_rule_set
                 && rs.upgrade_enabled
@@ -2566,6 +2641,29 @@ fn compute_pending_hints(
     }
     hints.sort_by_key(|h| h.season_number);
     hints
+}
+
+fn parse_subscription_source_ids(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Vec::new();
+    }
+    let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let s = item.trim();
+        if s.is_empty()
+            || out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(s))
+        {
+            continue;
+        }
+        out.push(s.to_owned());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4102,6 +4200,7 @@ mod tests {
                         supports_hexpool_rapid: true,
                         has_downloader: true,
                         allow_paid_lazy_unlock: true,
+                        paid_unlock_allowed_instances: None,
                     }),
                     ..Default::default()
                 },
@@ -4255,6 +4354,7 @@ mod tests {
             supports_hexpool_rapid: true,
             has_downloader: true,
             allow_paid_lazy_unlock: true,
+            paid_unlock_allowed_instances: None,
         };
 
         let eval_disabled = engine
@@ -4468,6 +4568,217 @@ mod tests {
         assert_eq!(
             plan.best_candidates[0].input.fingerprint, "fp-good-subbed",
             "plan_dispatch must reject candidate with id_conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_organized_path_never_triggers_downgrade_and_rule_mode_ignores_smart_watchable() {
+        use crate::ruleset::RuleSetSpec;
+        use hexgate_db::SubscriptionRuleSetRow;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let engine = SubscriptionEngine::new(store.clone());
+
+        let rs_spec = RuleSetSpec {
+            resolutions: vec!["2160p".into(), "1080p".into()],
+            ..Default::default()
+        };
+        let rs_id = store
+            .save_subscription_rule_set(&SubscriptionRuleSetRow {
+                id: 0,
+                name: "rule-raw-allowed".into(),
+                is_default: false,
+                priority: 10,
+                match_rules_json: "{}".into(),
+                spec_json: serde_json::to_string(&rs_spec).unwrap(),
+                upgrade_enabled: true,
+                upgrade_ladder_json: r#"["resolution","source"]"#.into(),
+                cutoff_json: "{}".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let movie = MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id: 438631,
+            imdb_id: "tt1160419".into(),
+            douban_id: String::new(),
+            title: "沙丘".into(),
+            original_title: "Dune".into(),
+            year: 2021,
+            status: "Released".into(),
+            release_date: "2021-10-22".into(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let media_id = store.upsert_media_item(&movie).await.unwrap();
+
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "completed".into(),
+                selection_mode: "rule".into(),
+                rule_set_id: Some(rs_id),
+                seasons_json: "[]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: r#"["src-b","src-a"]"#.into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // P0-1: Clean organized path without resolution/source tags must NOT trigger wash!
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2021-10-22".into(),
+                status: "fulfilled".into(),
+                search_attempts: 0,
+                current_file_path: "/Movies/Dune (2021)/Dune (2021).mkv".into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let eval_clean = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_id,
+                &[CandidateInput {
+                    fingerprint: "fp-1080p-raw".into(),
+                    source_kind: "cloud_share".into(),
+                    source_instance_id: "src-b".into(),
+                    title: "Dune.2021.1080p.WEB-DL.H265-RAW.mkv".into(),
+                    download_url: "https://115cdn.com/s/sw_dune1?password=1111".into(),
+                    receive_code: "1111".into(),
+                    size_bytes: 6_000_000_000,
+                    ..Default::default()
+                }],
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            eval_clean.upgrade_wash_count, 0,
+            "P0-1: clean organized path with unknown quality must NEVER trigger wash"
+        );
+
+        // Now mark wanted open and verify:
+        // 1) source_ids_json whitelist rejects "src-unlisted" and prioritizes "src-b" over "src-a"
+        // 2) Rule mode does NOT reorder raw "src-b" behind subbed "src-a" via watchable_languages
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "movie".into(),
+                season_number: 0,
+                episode_number: 0,
+                in_scope: true,
+                air_date: "2021-10-22".into(),
+                status: "wanted".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let eval_rule = engine
+            .evaluate_candidates_with_smart_and_upgrade(
+                sub_id,
+                &[
+                    CandidateInput {
+                        fingerprint: "fp-unlisted".into(),
+                        source_kind: "cloud_share".into(),
+                        source_instance_id: "src-unlisted".into(),
+                        title: "Dune.2021.2160p.BluRay.REMUX.中字-Unlisted.mkv".into(),
+                        download_url: "https://115cdn.com/s/sw_unlisted?password=1111".into(),
+                        receive_code: "1111".into(),
+                        size_bytes: 40_000_000_000,
+                        ..Default::default()
+                    },
+                    CandidateInput {
+                        fingerprint: "fp-src-a-sub".into(),
+                        source_kind: "cloud_share".into(),
+                        source_instance_id: "src-a".into(),
+                        title: "Dune.2021.2160p.WEB-DL.中字-SrcA.mkv".into(),
+                        download_url: "https://115cdn.com/s/sw_srca?password=1111".into(),
+                        receive_code: "1111".into(),
+                        size_bytes: 15_000_000_000,
+                        ..Default::default()
+                    },
+                    CandidateInput {
+                        fingerprint: "fp-src-b-raw".into(),
+                        source_kind: "cloud_share".into(),
+                        source_instance_id: "src-b".into(),
+                        title: "Dune.2021.2160p.BluRay.REMUX.HEVC-SrcB.mkv".into(),
+                        download_url: "https://115cdn.com/s/sw_srcb?password=1111".into(),
+                        receive_code: "1111".into(),
+                        size_bytes: 45_000_000_000,
+                        ..Default::default()
+                    },
+                ],
+                &CandidateEvalOptions {
+                    force_immediate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(eval_rule.dispatch_count, 1);
+        let d = &eval_rule.decisions[0];
+        assert_eq!(
+            d.selected_candidate
+                .as_ref()
+                .map(|c| c.input.fingerprint.as_str()),
+            Some("fp-src-b-raw"),
+            "Rule mode must honor source_ids_json priority & not demote raw release via Smart watchable_languages"
+        );
+        let fallback_fps: Vec<&str> = d
+            .fallback_candidates
+            .iter()
+            .map(|c| c.input.fingerprint.as_str())
+            .collect();
+        assert_eq!(
+            fallback_fps,
+            vec!["fp-src-a-sub"],
+            "unlisted source_instance_id must be excluded by source_ids_json whitelist"
         );
     }
 }

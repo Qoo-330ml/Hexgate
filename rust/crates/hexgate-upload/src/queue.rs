@@ -577,6 +577,7 @@ impl Drop for RetryRecordGuard {
 #[derive(Debug, Clone)]
 struct RemoteFileEntry {
     id: String,
+    #[allow(dead_code)]
     size: i64,
     sha1: String,
     pick_code: String,
@@ -1610,31 +1611,38 @@ impl UploadQueue {
                 };
 
                 if let Some((recorded_sha1, recorded_ed2k)) = db_hit_sha1 {
-                    summary.skipped_existing += 1;
-                    progress_tracker.record_preflight_skipped(
-                        &rel_slash,
-                        &local_file,
-                        file_size as i64,
-                        mtime,
-                        &recorded_sha1,
-                        "上传历史命中跳过",
-                    );
-                    manifest.remember_entry(
-                        &task.name,
-                        &driver_key,
-                        &remote_base,
-                        &rel_slash,
-                        file_size as i64,
-                        mtime_nanos,
-                        &recorded_sha1,
-                        &recorded_ed2k,
-                        "",
-                        "uploaded",
-                    );
-                    if task.delete_after_upload && !recorded_sha1.trim().is_empty() {
-                        if let Ok(local_sha1) = compute_file_sha1_streaming(&local_file).await
-                            && local_sha1.eq_ignore_ascii_case(recorded_sha1.trim())
-                        {
+                    let recorded_sha1 = recorded_sha1.trim();
+                    let verified_sha1 = if !recorded_sha1.is_empty() {
+                        compute_file_sha1_streaming(&local_file)
+                            .await
+                            .ok()
+                            .filter(|local_sha1| local_sha1.eq_ignore_ascii_case(recorded_sha1))
+                    } else {
+                        None
+                    };
+                    if let Some(matched_sha1) = verified_sha1 {
+                        summary.skipped_existing += 1;
+                        progress_tracker.record_preflight_skipped(
+                            &rel_slash,
+                            &local_file,
+                            file_size as i64,
+                            mtime,
+                            &matched_sha1,
+                            "上传历史命中跳过(SHA1匹配)",
+                        );
+                        manifest.remember_entry(
+                            &task.name,
+                            &driver_key,
+                            &remote_base,
+                            &rel_slash,
+                            file_size as i64,
+                            mtime_nanos,
+                            &matched_sha1,
+                            &recorded_ed2k,
+                            "",
+                            "uploaded",
+                        );
+                        if task.delete_after_upload {
                             let _ = safe_delete_unchanged_and_prune(
                                 &local_file,
                                 local_root,
@@ -1642,14 +1650,13 @@ impl UploadQueue {
                                 mtime,
                             )
                             .await;
-                        } else {
-                            warn!(
-                                path = %local_file.display(),
-                                "skipping delete_after_upload on DB dedup hit: SHA-1 mismatch"
-                            );
                         }
+                        continue;
                     }
-                    continue;
+                    warn!(
+                        path = %local_file.display(),
+                        "ignoring DB dedup hit due to local SHA-1 mismatch; falling through to remote check"
+                    );
                 }
             }
 
@@ -1912,6 +1919,30 @@ impl UploadQueue {
             }
         }
 
+        // Dispatch post-upload hooks immediately for Phase 2 completions before entering the
+        // potentially long (30m + 90m) Phase 3 deferred rapid-upload cooldown wait.
+        let mut notified_uploaded_count = 0usize;
+        if !is_ephemeral && !deferred_queue.is_empty() && !summary.uploaded_files.is_empty() {
+            let hooks = self.current_post_hooks();
+            if !hooks.is_empty() {
+                let batch = summary.uploaded_files.clone();
+                notified_uploaded_count = batch.len();
+                let event = PostUploadEvent {
+                    task_index: effective_task_index,
+                    task_name: task.name.clone(),
+                    driver_name: driver.account_name().to_owned(),
+                    remote_dir: remote_base.clone(),
+                    uploaded_files: batch,
+                    generate_strm: task.generate_strm,
+                    strm_task_index: task.strm_task_index,
+                    ephemeral: false,
+                };
+                for hook in hooks {
+                    hook.on_upload_completed(event.clone()).await;
+                }
+            }
+        }
+
         // Phase 3: Process deferred rapid-upload retry queue (two-stage 30m + 90m backoff)
         if !deferred_queue.is_empty()
             && !summary.cancelled
@@ -1967,10 +1998,11 @@ impl UploadQueue {
             }
         }
 
-        // Phase 4: Async post-upload hooks (STRM refresh / Organizer / Notification).
+        // Phase 4: Async post-upload hooks (STRM refresh / Organizer / Notification) for any
+        // remaining files not already dispatched before Phase 3.
         // Ephemeral/ad-hoc runs (e.g. PT Scheme A/B staging) handle their own post-processing
         // and must never invoke configured post-upload hooks with a fabricated `task_index: 0`.
-        if !is_ephemeral && !summary.uploaded_files.is_empty() {
+        if !is_ephemeral && summary.uploaded_files.len() > notified_uploaded_count {
             let hooks = self.current_post_hooks();
             if !hooks.is_empty() {
                 let event = PostUploadEvent {
@@ -1978,7 +2010,7 @@ impl UploadQueue {
                     task_name: task.name.clone(),
                     driver_name: driver.account_name().to_owned(),
                     remote_dir: remote_base,
-                    uploaded_files: summary.uploaded_files.clone(),
+                    uploaded_files: summary.uploaded_files[notified_uploaded_count..].to_vec(),
                     generate_strm: task.generate_strm,
                     strm_task_index: task.strm_task_index,
                     ephemeral: false,
@@ -2247,7 +2279,12 @@ impl UploadQueue {
                     summary.cancelled = true;
                     break;
                 }
-                r = driver.upload_file(&item.local_path, &item.remote_dir_id, &item.remote_name) => r
+                r = driver.upload_file_with_sha1(
+                    &item.local_path,
+                    &item.remote_dir_id,
+                    &item.remote_name,
+                    Some(&item.sha1),
+                ) => r
             };
             match upload_res {
                 Ok(outcome) => {
@@ -2418,26 +2455,23 @@ impl UploadQueue {
                     meta.len() as i64,
                 )
                 .await
+            && !recorded_sha1.trim().is_empty()
+            && let Ok(local_sha1) = compute_file_sha1_streaming(local_file).await
+            && local_sha1.eq_ignore_ascii_case(recorded_sha1.trim())
         {
             progress_tracker.record_preflight_skipped(
                 &rel_path,
                 local_file,
                 meta.len() as i64,
                 mtime,
-                &recorded_sha1,
-                "上传历史命中跳过",
+                &local_sha1,
+                "上传历史命中跳过(SHA1匹配)",
             );
             progress_tracker.finish(false, None);
-            let deleted_local = if task.delete_after_upload && !recorded_sha1.trim().is_empty() {
-                if let Ok(local_sha1) = compute_file_sha1_streaming(local_file).await
-                    && local_sha1.eq_ignore_ascii_case(recorded_sha1.trim())
-                {
-                    safe_delete_unchanged_and_prune(local_file, &local_root, meta.len(), mtime)
-                        .await
-                        .is_ok()
-                } else {
-                    false
-                }
+            let deleted_local = if task.delete_after_upload {
+                safe_delete_unchanged_and_prune(local_file, &local_root, meta.len(), mtime)
+                    .await
+                    .is_ok()
             } else {
                 false
             };
@@ -2448,7 +2482,7 @@ impl UploadQueue {
                 rapid: true,
                 skipped_existing: true,
                 deleted_local,
-                sha1: recorded_sha1,
+                sha1: local_sha1,
                 ed2k: String::new(),
             });
         }
@@ -2479,27 +2513,27 @@ impl UploadQueue {
                 .map(|e| e.name.clone())
                 .collect();
             if let Some(matched) = entries.iter().find(|e| !e.is_dir && e.name == file_name) {
-                let same_content = (!matched.sha1.trim().is_empty()
-                    && matched.sha1.eq_ignore_ascii_case(&local_sha1))
-                    || (conflict_mode == ConflictMode::Skip && matched.size == meta.len() as i64);
-                if same_content || conflict_mode == ConflictMode::Skip {
+                let same_sha1 = !matched.sha1.trim().is_empty()
+                    && matched.sha1.eq_ignore_ascii_case(&local_sha1);
+                if same_sha1 || conflict_mode == ConflictMode::Skip {
                     progress_tracker.record_preflight_skipped(
                         &rel_path,
                         local_file,
                         meta.len() as i64,
                         mtime,
-                        if matched.sha1.is_empty() {
+                        if same_sha1 || matched.sha1.is_empty() {
                             &local_sha1
                         } else {
                             &matched.sha1
                         },
-                        "远程已存在",
+                        if same_sha1 {
+                            "远程已存在(SHA1匹配)"
+                        } else {
+                            "远程同名冲突跳过"
+                        },
                     );
                     progress_tracker.finish(false, None);
-                    let deleted_local = if same_content
-                        && task.delete_after_upload
-                        && !matched.sha1.trim().is_empty()
-                    {
+                    let deleted_local = if same_sha1 && task.delete_after_upload {
                         safe_delete_unchanged_and_prune(local_file, &local_root, meta.len(), mtime)
                             .await
                             .is_ok()
@@ -2593,7 +2627,7 @@ impl UploadQueue {
                     });
                 }
                 Ok(None) => driver
-                    .upload_file(local_file, &remote_dir_id, &effective_name)
+                    .upload_file_with_sha1(local_file, &remote_dir_id, &effective_name, Some(&local_sha1))
                     .await
                     .inspect_err(|e| {
                         progress_tracker.record_worker_outcome(
@@ -2621,7 +2655,7 @@ impl UploadQueue {
             }
         } else {
             driver
-                .upload_file(local_file, &remote_dir_id, &effective_name)
+                .upload_file_with_sha1(local_file, &remote_dir_id, &effective_name, Some(&local_sha1))
                 .await
                 .inspect_err(|e| {
                     progress_tracker.record_worker_outcome(
@@ -2786,11 +2820,6 @@ impl UploadQueue {
                 return Err(e);
             }
         };
-        let remote_norm = normalize_cloud_path(&rec.remote_path);
-        let remote_dir_path = Path::new(&remote_norm)
-            .parent()
-            .map(|p| normalize_cloud_path(&p.to_string_lossy()))
-            .unwrap_or_else(|| "/".into());
         let file_name = if rec.file_name.trim().is_empty() {
             local_path
                 .file_name()
@@ -2799,6 +2828,46 @@ impl UploadQueue {
                 .to_owned()
         } else {
             rec.file_name.clone()
+        };
+        let remote_norm = normalize_cloud_path(&rec.remote_path);
+        // Go-migrated `upload_records` store the task root dir (e.g. "/Uploads") in `remote_path`,
+        // whereas Rust stores the full file path ("/Uploads/Sub/movie.mkv"). Detect Go-style rows
+        // so retry preserves the original task remote dir + relative subdirectory instead of `.parent()`.
+        let file_suffix = format!("/{file_name}");
+        let remote_dir_path = if let Some(task_cfg) = opts.task_config.as_ref() {
+            let task_remote_norm = normalize_cloud_path(&task_cfg.remote_dir);
+            let is_go_root_row = remote_norm == task_remote_norm
+                || !remote_norm.ends_with(&file_suffix);
+            if is_go_root_row {
+                let base_remote = if task_remote_norm != "/" {
+                    task_remote_norm
+                } else {
+                    remote_norm.clone()
+                };
+                let task_local_root = PathBuf::from(task_cfg.local_dir.trim());
+                if !task_cfg.local_dir.trim().is_empty()
+                    && let Ok(rel) = local_path.strip_prefix(&task_local_root)
+                    && let Some(rel_parent) = rel.parent()
+                    && !rel_parent.as_os_str().is_empty()
+                {
+                    let rel_dir = rel_parent.to_string_lossy().replace('\\', "/");
+                    normalize_cloud_path(&format!("{base_remote}/{rel_dir}"))
+                } else {
+                    base_remote
+                }
+            } else {
+                Path::new(&remote_norm)
+                    .parent()
+                    .map(|p| normalize_cloud_path(&p.to_string_lossy()))
+                    .unwrap_or_else(|| "/".into())
+            }
+        } else if remote_norm.ends_with(&file_suffix) {
+            Path::new(&remote_norm)
+                .parent()
+                .map(|p| normalize_cloud_path(&p.to_string_lossy()))
+                .unwrap_or_else(|| "/".into())
+        } else {
+            remote_norm.clone()
         };
 
         let mut dir_cache = HashMap::new();
@@ -2846,14 +2915,14 @@ impl UploadQueue {
                 Ok(None) if rapid_only => Err(HexError::InvalidInput("仅秒传未命中".into())),
                 Ok(None) => {
                     driver
-                        .upload_file(&local_path, &remote_dir_id, &file_name)
+                        .upload_file_with_sha1(&local_path, &remote_dir_id, &file_name, Some(&hashes.sha1))
                         .await
                 }
                 Err(e) => Err(e),
             }
         } else {
             driver
-                .upload_file(&local_path, &remote_dir_id, &file_name)
+                .upload_file_with_sha1(&local_path, &remote_dir_id, &file_name, Some(&hashes.sha1))
                 .await
         };
 
@@ -3098,7 +3167,6 @@ async fn execute_single_upload_job(
         },
         SkipSameContent {
             pick_code: String,
-            same_sha1: bool,
         },
         SkipNameConflict,
     }
@@ -3109,12 +3177,9 @@ async fn execute_single_upload_job(
         if let Some(existing) = dir_entries.get(&job.file_name).cloned() {
             let same_sha1 = !existing.sha1.trim().is_empty()
                 && existing.sha1.eq_ignore_ascii_case(&local_sha1);
-            let same_size_skip =
-                conflict_mode == ConflictMode::Skip && existing.size == job.file_size as i64;
-            if same_sha1 || same_size_skip {
+            if same_sha1 {
                 ConflictDecision::SkipSameContent {
                     pick_code: existing.pick_code,
-                    same_sha1,
                 }
             } else {
                 match conflict_mode {
@@ -3161,10 +3226,7 @@ async fn execute_single_upload_job(
             effective_name,
             overwrite_delete_id,
         } => (effective_name, overwrite_delete_id),
-        ConflictDecision::SkipSameContent {
-            pick_code,
-            same_sha1,
-        } => {
+        ConflictDecision::SkipSameContent { pick_code } => {
             let remote_full = normalize_cloud_path(&format!(
                 "{}/{}",
                 job.remote_dir_path, job.file_name
@@ -3196,12 +3258,12 @@ async fn execute_single_upload_job(
                     ed2k: local_ed2k,
                     status: "skipped".into(),
                     upload_type: String::new(),
-                    message: "remote file already exists".into(),
+                    message: "远程已存在(SHA1匹配)".into(),
                     created_at: String::new(),
                     updated_at: String::new(),
                 })
                 .await;
-            if task.delete_after_upload && same_sha1 {
+            if task.delete_after_upload {
                 let _ = safe_delete_unchanged_and_prune(
                     &job.local_file,
                     local_root,
@@ -3403,7 +3465,7 @@ async fn execute_single_upload_job(
     let upload_res = tokio::select! {
         biased;
         _ = cancel_wait.cancelled() => return WorkerOutcome::Cancelled,
-        r = driver.upload_file(&job.local_file, &job.remote_dir_id, &effective_name) => r
+        r = driver.upload_file_with_sha1(&job.local_file, &job.remote_dir_id, &effective_name, Some(&local_sha1)) => r
     };
 
     match upload_res {
@@ -4618,16 +4680,26 @@ mod tests {
         assert_eq!(summary.uploaded_oss, 1);
         assert_eq!(summary.deferred_retried, 1);
 
-        // PostUploadHook fired ONCE with BOTH rapid & normal uploads, real task_index=2, strm_task_index=-1
+        // P1-5: PostUploadHook fires immediately for Phase 2 normal uploads before Phase 3
+        // deferred cooldown sleep, then fires again for Phase 3 deferred rapid completions
+        // (preserving real task_index=2, strm_task_index=-1, and zero duplicate files).
         let events = hook_events.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].task_index, 2);
-        assert_eq!(events[0].strm_task_index, -1);
-        assert_eq!(events[0].explicit_strm_task_index(), None);
-        assert!(events[0].generate_strm);
-        assert_eq!(events[0].uploaded_files.len(), 2);
-        assert!(events[0].uploaded_files.iter().any(|u| u.rapid));
-        assert!(events[0].uploaded_files.iter().any(|u| !u.rapid));
+        assert_eq!(events.len(), 2);
+        for ev in events.iter() {
+            assert_eq!(ev.task_index, 2);
+            assert_eq!(ev.strm_task_index, -1);
+            assert_eq!(ev.explicit_strm_task_index(), None);
+            assert!(ev.generate_strm);
+        }
+        let all_hook_files: Vec<_> = events
+            .iter()
+            .flat_map(|ev| ev.uploaded_files.iter())
+            .collect();
+        assert_eq!(all_hook_files.len(), 2);
+        assert_eq!(events[0].uploaded_files.len(), 1);
+        assert_eq!(events[1].uploaded_files.len(), 1);
+        assert!(all_hook_files.iter().any(|u| u.rapid));
+        assert!(all_hook_files.iter().any(|u| !u.rapid));
         drop(events);
 
         // Per-task progress map keyed by task_index = 2 matches frontend TaskProgress + telemetry

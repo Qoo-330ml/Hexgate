@@ -2412,7 +2412,7 @@ impl MtprotoManager {
                             all.push(it);
                         }
                     }
-                    if res.message_blocks == 0
+                    if res.message_blocks < (per_page as usize)
                         || res.next_before_id <= 0
                         || (offset_id > 0 && res.next_before_id >= i64::from(offset_id))
                     {
@@ -2505,7 +2505,7 @@ impl MtprotoManager {
                 }
             };
 
-            let (msgs, chats, next_rate) = extract_tl_messages_and_chats(raw_res);
+            let (msgs, chats, users, next_rate) = extract_tl_messages_chats_users(raw_res);
             if msgs.is_empty() {
                 break;
             }
@@ -2513,6 +2513,12 @@ impl MtprotoManager {
             for c in &chats {
                 if let Some(rp) = peer_from_chat(c) {
                     chat_map.insert(rp.channel_id, rp);
+                }
+            }
+            let mut user_map: HashMap<i64, &tl::types::User> = HashMap::with_capacity(users.len());
+            for u in &users {
+                if let tl::enums::User::User(usr) = u {
+                    user_map.insert(usr.id, usr);
                 }
             }
 
@@ -2556,10 +2562,22 @@ impl MtprotoManager {
             let Some(last_msg) = msgs.last() else {
                 break;
             };
-            let Some((last_peer, _)) = peer_info_for_message(last_msg, &chat_map) else {
+            let next_input_peer = if let Some((last_peer, _)) =
+                peer_info_for_message(last_msg, &chat_map)
+            {
+                last_peer.input_peer
+            } else if let tl::enums::Peer::User(pu) = &last_msg.peer_id {
+                match user_map.get(&pu.user_id) {
+                    Some(usr) => tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                        user_id: usr.id,
+                        access_hash: usr.access_hash.unwrap_or(0),
+                    }),
+                    None => break,
+                }
+            } else {
                 break;
             };
-            if matches!(last_peer.input_peer, tl::enums::InputPeer::Empty) {
+            if matches!(next_input_peer, tl::enums::InputPeer::Empty) {
                 break;
             }
             offset_rate = if next_rate > 0 {
@@ -2568,7 +2586,7 @@ impl MtprotoManager {
                 last_msg.date
             };
             offset_id = last_msg.id;
-            offset_peer = last_peer.input_peer;
+            offset_peer = next_input_peer;
         }
 
         Ok(by_channel
@@ -3010,13 +3028,27 @@ fn peer_from_updates(upd: &tl::enums::Updates) -> Option<ResolvedTgPeer> {
 fn extract_tl_messages_and_chats(
     mc: tl::enums::messages::Messages,
 ) -> (Vec<tl::types::Message>, Vec<tl::enums::Chat>, i32) {
-    let (raw_msgs, chats, next_rate) = match mc {
-        tl::enums::messages::Messages::Messages(m) => (m.messages, m.chats, 0),
+    let (msgs, chats, _users, next_rate) = extract_tl_messages_chats_users(mc);
+    (msgs, chats, next_rate)
+}
+
+fn extract_tl_messages_chats_users(
+    mc: tl::enums::messages::Messages,
+) -> (
+    Vec<tl::types::Message>,
+    Vec<tl::enums::Chat>,
+    Vec<tl::enums::User>,
+    i32,
+) {
+    let (raw_msgs, chats, users, next_rate) = match mc {
+        tl::enums::messages::Messages::Messages(m) => (m.messages, m.chats, m.users, 0),
         tl::enums::messages::Messages::Slice(m) => {
-            (m.messages, m.chats, m.next_rate.unwrap_or(0))
+            (m.messages, m.chats, m.users, m.next_rate.unwrap_or(0))
         }
-        tl::enums::messages::Messages::ChannelMessages(m) => (m.messages, m.chats, 0),
-        tl::enums::messages::Messages::NotModified(_) => return (Vec::new(), Vec::new(), 0),
+        tl::enums::messages::Messages::ChannelMessages(m) => (m.messages, m.chats, m.users, 0),
+        tl::enums::messages::Messages::NotModified(_) => {
+            return (Vec::new(), Vec::new(), Vec::new(), 0)
+        }
     };
     let msgs = raw_msgs
         .into_iter()
@@ -3025,7 +3057,7 @@ fn extract_tl_messages_and_chats(
             _ => None,
         })
         .collect();
-    (msgs, chats, next_rate)
+    (msgs, chats, users, next_rate)
 }
 
 fn min_max_msg_id(msgs: &[tl::types::Message]) -> (i64, i64) {

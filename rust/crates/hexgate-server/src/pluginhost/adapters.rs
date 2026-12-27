@@ -89,7 +89,7 @@ fn is_transport_disconnect_error(err: &HexError) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn call_with_retry<T, F, Fut>(
+async fn call_with_retry_opts<T, F, Fut>(
     manager: &PluginHostManager,
     plugin_id: &str,
     instance_id: &str,
@@ -97,6 +97,7 @@ async fn call_with_retry<T, F, Fut>(
     instance_config_json: &Value,
     last_boot_id: &Mutex<String>,
     host_policy: &Option<Arc<HostPolicyRegistry>>,
+    idempotent: bool,
     op: F,
 ) -> Result<T>
 where
@@ -115,7 +116,10 @@ where
     .await?;
     match op(client).await {
         Ok(v) => Ok(v),
-        Err(e) if is_instance_not_configured(&e) || is_transport_disconnect_error(&e) => {
+        Err(e)
+            if is_instance_not_configured(&e)
+                || (idempotent && is_transport_disconnect_error(&e)) =>
+        {
             if is_transport_disconnect_error(&e) {
                 tokio::task::yield_now().await;
             }
@@ -132,6 +136,35 @@ where
         }
         Err(e) => Err(e),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_with_retry<T, F, Fut>(
+    manager: &PluginHostManager,
+    plugin_id: &str,
+    instance_id: &str,
+    account_name: &str,
+    instance_config_json: &Value,
+    last_boot_id: &Mutex<String>,
+    host_policy: &Option<Arc<HostPolicyRegistry>>,
+    op: F,
+) -> Result<T>
+where
+    F: Fn(Arc<UdsPluginClient>) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    call_with_retry_opts(
+        manager,
+        plugin_id,
+        instance_id,
+        account_name,
+        instance_config_json,
+        last_boot_id,
+        host_policy,
+        true,
+        op,
+    )
+    .await
 }
 
 fn extract_account_name(instance_id: &str, cfg: &Value) -> String {
@@ -1042,7 +1075,7 @@ impl RemoteDownloaderClient {
         F: Fn(Arc<UdsPluginClient>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        call_with_retry(
+        call_with_retry_opts(
             &self.manager,
             &self.plugin_id,
             &self.instance_id,
@@ -1050,6 +1083,26 @@ impl RemoteDownloaderClient {
             &self.instance_config_json,
             &self.last_boot_id,
             &self.host_policy,
+            true,
+            op,
+        )
+        .await
+    }
+
+    async fn call_mut<T, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: Fn(Arc<UdsPluginClient>) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        call_with_retry_opts(
+            &self.manager,
+            &self.plugin_id,
+            &self.instance_id,
+            &self.account_name,
+            &self.instance_config_json,
+            &self.last_boot_id,
+            &self.host_policy,
+            false,
             op,
         )
         .await
@@ -1059,6 +1112,18 @@ impl RemoteDownloaderClient {
         let id = self.instance_id.clone();
         let endpoint = endpoint.to_owned();
         self.call(move |c| {
+            let id = id.clone();
+            let endpoint = endpoint.clone();
+            let payload = payload.clone();
+            async move { c.downloader_action(&id, &endpoint, &payload).await }
+        })
+        .await
+    }
+
+    async fn post_action_mut(&self, endpoint: &str, payload: Value) -> Result<Value> {
+        let id = self.instance_id.clone();
+        let endpoint = endpoint.to_owned();
+        self.call_mut(move |c| {
             let id = id.clone();
             let endpoint = endpoint.clone();
             let payload = payload.clone();
@@ -1169,7 +1234,7 @@ impl DownloaderClient for RemoteDownloaderClient {
     {
         Box::pin(async move {
             let _ = self
-                .post_action(
+                .post_action_mut(
                     "delete",
                     json!({ "hashes": hashes, "delete_files": delete_files }),
                 )
@@ -1205,7 +1270,7 @@ impl DownloaderClient for RemoteDownloaderClient {
                 ..Default::default()
             };
             let resp = self
-                .call(move |c| {
+                .call_mut(move |c| {
                     let id = id.clone();
                     let req = req.clone();
                     async move { c.downloader_submit(&id, &req).await }
@@ -1246,7 +1311,7 @@ impl DownloaderClient for RemoteDownloaderClient {
                 ..Default::default()
             };
             let resp = self
-                .call(move |c| {
+                .call_mut(move |c| {
                     let id = id.clone();
                     let req = req.clone();
                     async move { c.downloader_submit(&id, &req).await }
@@ -1289,7 +1354,7 @@ impl DownloaderClient for RemoteDownloaderClient {
         Box::pin(async move {
             let id = self.instance_id.clone();
             let limits = limits.clone();
-            self.call(move |c| {
+            self.call_mut(move |c| {
                 let id = id.clone();
                 let limits = limits.clone();
                 async move { c.downloader_limits_set(&id, &limits).await }
@@ -1404,7 +1469,7 @@ impl DownloaderClient for RemoteDownloaderClient {
         Box::pin(async move {
             for hash in hashes {
                 let _ = self
-                    .post_action("move", json!({ "info_hash": hash, "save_path": save_path }))
+                    .post_action_mut("move", json!({ "info_hash": hash, "save_path": save_path }))
                     .await?;
             }
             Ok(())
@@ -1474,7 +1539,7 @@ impl DownloaderClient for RemoteDownloaderClient {
                 TagUpdateMode::Set => "set",
             };
             let _ = self
-                .post_action(
+                .post_action_mut(
                     "tags",
                     json!({ "hashes": hashes, "tags": tags, "mode": mode_str }),
                 )
@@ -1496,7 +1561,7 @@ impl DownloaderClient for RemoteDownloaderClient {
     {
         Box::pin(async move {
             let _ = self
-                .post_action(
+                .post_action_mut(
                     "task-limits",
                     json!({
                         "hashes": hashes,
@@ -1575,7 +1640,7 @@ impl DownloaderClient for RemoteDownloaderClient {
     {
         Box::pin(async move {
             let _ = self
-                .post_action(
+                .post_action_mut(
                     "share-limits",
                     json!({
                         "hashes": hashes,
@@ -1618,7 +1683,7 @@ impl DownloaderClient for RemoteDownloaderClient {
                     "new_url": new_url,
                 }),
             };
-            let _ = self.post_action("trackers", payload).await?;
+            let _ = self.post_action_mut("trackers", payload).await?;
             Ok(())
         })
     }
@@ -1640,7 +1705,7 @@ impl DownloaderClient for RemoteDownloaderClient {
     {
         Box::pin(async move {
             let resp = self
-                .post_action(
+                .post_action_mut(
                     "trackers-replace",
                     json!({ "hashes": hashes, "find": find, "replace": replace }),
                 )

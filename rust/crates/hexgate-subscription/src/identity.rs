@@ -697,8 +697,16 @@ pub fn is_candidate_sample_or_trailer(title: &str, subtitle: &str, is_season_pac
     if is_hard_sample_or_trailer(&title_check_name) {
         return true;
     }
-    if !is_season_pack && is_ignored_sample_or_extra(&title_check_name) {
-        return true;
+    if !is_season_pack {
+        let stripped_title = RE_INCLUDES_BONUS_PACK.replace_all(trimmed_title, " ");
+        let stripped_check_name = if is_video_file(stripped_title.trim()) {
+            stripped_title.trim().to_owned()
+        } else {
+            format!("{}.mkv", stripped_title.trim().replace(['/', '\\'], " "))
+        };
+        if is_ignored_sample_or_extra(&stripped_check_name) {
+            return true;
+        }
     }
     if !is_season_pack && !subtitle.trim().is_empty() {
         let stripped = RE_INCLUDES_BONUS_PACK.replace_all(subtitle, " ");
@@ -1459,7 +1467,12 @@ pub fn parse_candidate(cand: &CandidateIdentityInput) -> ParsedCandidate {
         }
     }
 
-    let is_sample_or_trailer = is_candidate_sample_or_trailer(&cand.title, &cand.subtitle, is_pack);
+    let allow_explicit_s00_special = season_explicit && season == 0 && !episodes.is_empty();
+    let is_sample_or_trailer = is_candidate_sample_or_trailer(
+        &cand.title,
+        &cand.subtitle,
+        is_pack || allow_explicit_s00_special,
+    );
     let air_date = p
         .air_date
         .clone()
@@ -1990,12 +2003,9 @@ fn media_mentions_live_action(media: &MediaIdentity) -> bool {
 
 fn parse_air_year(air_date: &str) -> i32 {
     let trimmed = air_date.trim();
-    if trimmed.len() < 4 {
-        return 0;
-    }
-    trimmed[..4]
-        .parse::<i32>()
-        .ok()
+    trimmed
+        .get(..4)
+        .and_then(|prefix| prefix.parse::<i32>().ok())
         .filter(|&y| (1900..=2100).contains(&y))
         .unwrap_or(0)
 }
@@ -2003,10 +2013,10 @@ fn parse_air_year(air_date: &str) -> i32 {
 /// Returns `true` if `air_date` (`YYYY-MM-DD`) is strictly more than `lead_days` after `now`.
 pub fn is_far_future_air_date(air_date: &str, now: DateTime<Utc>, lead_days: i64) -> bool {
     let trimmed = air_date.trim();
-    if trimmed.len() < 10 {
+    let Some(date_str) = trimmed.get(..10) else {
         return false;
-    }
-    let Ok(aired) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d") else {
+    };
+    let Ok(aired) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
         return false;
     };
     let cutoff = (now + ChronoDuration::days(lead_days)).date_naive();
@@ -2029,12 +2039,9 @@ pub fn match_candidate_to_pending_units(
     pending: &[SubscriptionWantedItemRow],
 ) -> Vec<SubscriptionWantedItemRow> {
     if media_kind.eq_ignore_ascii_case("movie") {
-        // Guard movies whose theatrical release is > 7 days in the future unless already past guard.
-        return pending
-            .iter()
-            .filter(|w| !is_far_future_air_date(&w.air_date, now, SEASON_PACK_FUTURE_AIR_LEAD_DAYS))
-            .cloned()
-            .collect();
+        // Match Go `pipeline.go:4128`: do not block movie candidates with the 7-day TV season-pack
+        // future air-date guard (streaming/digital leaks often precede regional theatrical dates).
+        return pending.to_vec();
     }
 
     let mut cand_season = parsed.season;
@@ -2080,10 +2087,34 @@ pub fn match_candidate_to_pending_units(
         record_floor(s1_year);
     }
 
-    let is_cloud_share = cand.source_kind.trim().eq_ignore_ascii_case("cloud_share");
-    let is_multi_file_offline = cand.source_kind.trim().eq_ignore_ascii_case("ed2k")
+    let sk_low = cand.source_kind.trim().to_ascii_lowercase();
+    let is_cloud_share = matches!(
+        sk_low.as_str(),
+        "cloud_share" | "115_share" | "tg" | "pansou" | "dian115"
+    );
+    let is_multi_file_offline = sk_low == "ed2k"
         && (cand.download_url.contains('\n') || cand.ed2k.contains('\n'));
     let is_multi_file_pack = is_cloud_share || is_multi_file_offline;
+
+    // Align unmarked later-season single episodes by year before episode-list matching
+    // (e.g. `Severance.2025.EP03` when S1 aired 2022 and S2 aired 2025 -> infer cand_season = 2).
+    if cand_season == 0 && !parsed.season_explicit && parsed.year > 0 {
+        let mut year_matched_seasons: Vec<i32> = season_air_year
+            .iter()
+            .filter_map(|(&s, &y)| {
+                (s > 1
+                    && y > 0
+                    && (parsed.year - y).abs() <= 1
+                    && (s1_year == 0 || parsed.year > s1_year))
+                    .then_some(s)
+            })
+            .collect();
+        year_matched_seasons.sort_unstable();
+        year_matched_seasons.dedup();
+        if year_matched_seasons.len() == 1 {
+            cand_season = year_matched_seasons[0];
+        }
+    }
 
     // Remap absolute episode numbers (e.g. anime ep 25 -> S02E01) using organizer's variety mapper.
     let remapped_coords: Vec<(i32, i32)> = parsed
@@ -2100,12 +2131,9 @@ pub fn match_candidate_to_pending_units(
         let ws = w.season_number as i32;
         let we = w.episode_number as i32;
 
-        // 7-day future air-date guard: never claim episodes airing > 7 days in the future.
-        if is_far_future_air_date(&w.air_date, now, SEASON_PACK_FUTURE_AIR_LEAD_DAYS) {
-            continue;
-        }
-
         // Check absolute-remapped coordinates first when explicit episodes exist.
+        // Match Go `pipeline.go:4236`: do NOT apply the 7-day future air-date guard to explicit
+        // single episodes so early VIP/pre-release episodes (超前点播) can still match.
         if !remapped_coords.is_empty() {
             let direct_hit = if parsed.season_explicit && cand_season == 0 {
                 ws == 0 && parsed.episodes.contains(&we)
@@ -2127,6 +2155,11 @@ pub fn match_candidate_to_pending_units(
                 }
                 out.push(w.clone());
             }
+            continue;
+        }
+
+        // 7-day future air-date guard applies strictly to implicit TV season packs.
+        if is_far_future_air_date(&w.air_date, now, SEASON_PACK_FUTURE_AIR_LEAD_DAYS) {
             continue;
         }
 

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,6 +28,7 @@ struct PendingFileState {
     last_event_at: Instant,
     checking: bool,
     dirty_during_check: bool,
+    zero_size_stable_probes: u8,
 }
 
 async fn collect_regular_files_in_dir(dir: &Path) -> Vec<PathBuf> {
@@ -63,6 +65,7 @@ fn enqueue_pending_file(
     match guard.get_mut(&path) {
         Some(st) => {
             st.last_event_at = now;
+            st.zero_size_stable_probes = 0;
             if st.checking {
                 st.dirty_during_check = true;
             }
@@ -74,6 +77,7 @@ fn enqueue_pending_file(
                     last_event_at: now,
                     checking: false,
                     dirty_during_check: false,
+                    zero_size_stable_probes: 0,
                 },
             );
         }
@@ -131,6 +135,8 @@ impl DirectoryWatcher {
         let (raw_tx, mut raw_rx) = mpsc::channel::<(PathBuf, bool)>(1024);
         let (ready_tx, ready_rx) = mpsc::channel::<PathBuf>(1024);
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        let overflow_dirty = Arc::new(AtomicBool::new(false));
+        let overflow_dirty_cb = overflow_dirty.clone();
 
         let watch_root = dir.as_ref().to_path_buf();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -139,8 +145,11 @@ impl DirectoryWatcher {
             {
                 let expand_dirs = is_dir_expansion_event(&event.kind);
                 for p in event.paths {
-                    if !is_manifest_file(&p) {
-                        let _ = raw_tx.try_send((p, expand_dirs));
+                    if !is_manifest_file(&p)
+                        && let Err(mpsc::error::TrySendError::Full(_)) =
+                            raw_tx.try_send((p, expand_dirs))
+                    {
+                        overflow_dirty_cb.store(true, Ordering::Release);
                     }
                 }
             }
@@ -192,6 +201,21 @@ impl DirectoryWatcher {
                         enqueue_pending_file(&pending, path, Instant::now());
                     }
                     _ = ticker.tick() => {
+                        if overflow_dirty.swap(false, Ordering::AcqRel) {
+                            warn!(
+                                root = %watch_root.display(),
+                                "directory watcher raw event channel overflowed; scheduling full rescan"
+                            );
+                            let root_clone = watch_root.clone();
+                            let pending_ref = pending.clone();
+                            tokio::spawn(async move {
+                                let files = collect_regular_files_in_dir(&root_clone).await;
+                                let now = Instant::now();
+                                for f in files {
+                                    enqueue_pending_file(&pending_ref, f, now);
+                                }
+                            });
+                        }
                         let now = Instant::now();
                         let ready_to_probe: Vec<PathBuf> = {
                             let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,11 +254,36 @@ impl DirectoryWatcher {
                                                 false
                                             }
                                         }
+                                        StabilityOutcome::StableZeroByte => {
+                                            if let Some(st) = guard.get_mut(&path) {
+                                                if st.dirty_during_check {
+                                                    st.checking = false;
+                                                    st.dirty_during_check = false;
+                                                    st.zero_size_stable_probes = 0;
+                                                    st.last_event_at = Instant::now();
+                                                    false
+                                                } else {
+                                                    st.zero_size_stable_probes =
+                                                        st.zero_size_stable_probes.saturating_add(1);
+                                                    if st.zero_size_stable_probes >= 2 {
+                                                        guard.remove(&path);
+                                                        true
+                                                    } else {
+                                                        st.checking = false;
+                                                        st.last_event_at = Instant::now();
+                                                        false
+                                                    }
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
                                         StabilityOutcome::StillChanging => {
                                             // Re-arm rather than dropping the file!
                                             if let Some(st) = guard.get_mut(&path) {
                                                 st.checking = false;
                                                 st.dirty_during_check = false;
+                                                st.zero_size_stable_probes = 0;
                                                 st.last_event_at = Instant::now();
                                             }
                                             false
@@ -278,13 +327,14 @@ impl Drop for DirectoryWatcher {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StabilityOutcome {
     Stable,
+    StableZeroByte,
     StillChanging,
     GoneOrNotFile,
 }
 
 async fn verify_file_stable(path: &Path, probe_delay: Duration) -> StabilityOutcome {
-    let meta1 = match tokio::fs::metadata(path).await {
-        Ok(m) if m.is_file() => m,
+    let meta1 = match tokio::fs::symlink_metadata(path).await {
+        Ok(m) if m.file_type().is_file() => m,
         _ => return StabilityOutcome::GoneOrNotFile,
     };
     let size1 = meta1.len();
@@ -292,15 +342,20 @@ async fn verify_file_stable(path: &Path, probe_delay: Duration) -> StabilityOutc
     if !probe_delay.is_zero() {
         tokio::time::sleep(probe_delay).await;
     }
-    let meta2 = match tokio::fs::metadata(path).await {
-        Ok(m) if m.is_file() => m,
+    let meta2 = match tokio::fs::symlink_metadata(path).await {
+        Ok(m) if m.file_type().is_file() => m,
         _ => return StabilityOutcome::GoneOrNotFile,
     };
     let size2 = meta2.len();
     let mtime2: Option<SystemTime> = meta2.modified().ok();
-    if size1 == size2 && mtime1 == mtime2 && size2 > 0 {
-        debug!(path = %path.display(), size = size2, "watched file stabilized (size & mtime matched)");
-        StabilityOutcome::Stable
+    if size1 == size2 && mtime1 == mtime2 {
+        if size2 > 0 {
+            debug!(path = %path.display(), size = size2, "watched file stabilized (size & mtime matched)");
+            StabilityOutcome::Stable
+        } else {
+            debug!(path = %path.display(), "watched zero-byte file unchanged across probe");
+            StabilityOutcome::StableZeroByte
+        }
     } else {
         debug!(
             path = %path.display(),
@@ -473,6 +528,8 @@ impl UploadWatcherController {
         let (raw_tx, mut raw_rx) = mpsc::channel::<(PathBuf, bool)>(2048);
         let (batch_tx, batch_rx) = mpsc::channel::<WatchTriggerBatch>(256);
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        let overflow_dirty = Arc::new(AtomicBool::new(false));
+        let overflow_dirty_cb = overflow_dirty.clone();
 
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(event) = res
@@ -480,8 +537,11 @@ impl UploadWatcherController {
             {
                 let expand_dirs = is_dir_expansion_event(&event.kind);
                 for p in event.paths {
-                    if !is_manifest_file(&p) {
-                        let _ = raw_tx.try_send((p, expand_dirs));
+                    if !is_manifest_file(&p)
+                        && let Err(mpsc::error::TrySendError::Full(_)) =
+                            raw_tx.try_send((p, expand_dirs))
+                    {
+                        overflow_dirty_cb.store(true, Ordering::Release);
                     }
                 }
             }
@@ -597,6 +657,30 @@ impl UploadWatcherController {
                         }
                     }
                     _ = ticker.tick() => {
+                        if overflow_dirty.swap(false, Ordering::AcqRel) {
+                            let roots: Vec<PathBuf> = watched_dirs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .iter()
+                                .cloned()
+                                .collect();
+                            if !roots.is_empty() {
+                                warn!(
+                                    roots = roots.len(),
+                                    "upload watcher raw event channel overflowed; scheduling full rescan of watched directories"
+                                );
+                                let pending_ref = pending.clone();
+                                tokio::spawn(async move {
+                                    for root in roots {
+                                        let files = collect_regular_files_in_dir(&root).await;
+                                        let now = Instant::now();
+                                        for f in files {
+                                            enqueue_pending_file(&pending_ref, f, now);
+                                        }
+                                    }
+                                });
+                            }
+                        }
                         let now = Instant::now();
                         let ready_to_probe: Vec<PathBuf> = {
                             let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -634,10 +718,35 @@ impl UploadWatcherController {
                                                 false
                                             }
                                         }
+                                        StabilityOutcome::StableZeroByte => {
+                                            if let Some(st) = guard.get_mut(&path) {
+                                                if st.dirty_during_check {
+                                                    st.checking = false;
+                                                    st.dirty_during_check = false;
+                                                    st.zero_size_stable_probes = 0;
+                                                    st.last_event_at = Instant::now();
+                                                    false
+                                                } else {
+                                                    st.zero_size_stable_probes =
+                                                        st.zero_size_stable_probes.saturating_add(1);
+                                                    if st.zero_size_stable_probes >= 2 {
+                                                        guard.remove(&path);
+                                                        true
+                                                    } else {
+                                                        st.checking = false;
+                                                        st.last_event_at = Instant::now();
+                                                        false
+                                                    }
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
                                         StabilityOutcome::StillChanging => {
                                             if let Some(st) = guard.get_mut(&path) {
                                                 st.checking = false;
                                                 st.dirty_during_check = false;
+                                                st.zero_size_stable_probes = 0;
                                                 st.last_event_at = Instant::now();
                                             }
                                             false
@@ -878,12 +987,21 @@ impl UploadWatcherController {
 
             let to_add: Vec<PathBuf> = desired_dirs.difference(&cur).cloned().collect();
             for new_dir in to_add {
-                w.watch(&new_dir, RecursiveMode::Recursive).map_err(|e| {
-                    HexError::Other(format!("watch upload dir {} failed: {e}", new_dir.display()))
-                })?;
-                info!(dir = %new_dir.display(), "registered upload watch directory");
-                cur.insert(new_dir);
+                match w.watch(&new_dir, RecursiveMode::Recursive) {
+                    Ok(()) => {
+                        info!(dir = %new_dir.display(), "registered upload watch directory");
+                        cur.insert(new_dir);
+                    }
+                    Err(e) => {
+                        warn!(
+                            dir = %new_dir.display(),
+                            error = %e,
+                            "failed to watch upload directory; skipping this directory and continuing"
+                        );
+                    }
+                }
             }
+            specs.retain(|spec| cur.contains(&spec.root_dir));
         }
 
         *self.tasks.lock().unwrap_or_else(|e| e.into_inner()) = specs;

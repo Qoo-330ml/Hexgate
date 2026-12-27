@@ -150,6 +150,7 @@ pub struct Open115AccountInfo {
 struct TokenState {
     access_token: String,
     refresh_token: String,
+    previous_refresh_token: String,
     expires_in: i64,
     obtained_at: i64,
     last_refresh_at: Option<Instant>,
@@ -240,6 +241,7 @@ impl Open115Client {
             tokens: Arc::new(RwLock::new(TokenState {
                 access_token: access_token.into(),
                 refresh_token: refresh_token.into(),
+                previous_refresh_token: String::new(),
                 expires_in: 0,
                 obtained_at: 0,
                 last_refresh_at: None,
@@ -575,25 +577,63 @@ impl Open115Client {
         })
     }
 
-    /// Poll QR scan status (`GET /get/status/{uid}/{time}/{sign}`, matching Go `p115open`).
+    /// Returns `true` if this live client currently holds `(access_token, refresh_token)` or
+    /// rotated directly from `refresh_token`, so callers with a slightly older config snapshot
+    /// can reuse the live shared client without regressing rotated tokens.
+    pub fn matches_or_rotated_from(&self, access_token: &str, refresh_token: &str) -> bool {
+        let t = self.tokens.read();
+        let rt = refresh_token.trim();
+        if !rt.is_empty() {
+            return t.refresh_token.trim() == rt
+                || (!t.previous_refresh_token.trim().is_empty()
+                    && t.previous_refresh_token.trim() == rt);
+        }
+        let at = access_token.trim();
+        !at.is_empty() && t.access_token.trim() == at
+    }
+
+    /// Apply externally rotated tokens (e.g. from a one-off refresh call) into this live client
+    /// if its current `refresh_token` matches the pre-rotation token or is empty.
+    pub fn sync_rotated_tokens(&self, snap: &Open115TokenSnapshot) {
+        let mut t = self.tokens.write();
+        let prev = snap.previous_refresh_token.trim();
+        let cur = t.refresh_token.trim().to_owned();
+        if !prev.is_empty() && !cur.is_empty() && cur != prev && cur != snap.refresh_token.trim() {
+            return;
+        }
+        if !snap.access_token.trim().is_empty() {
+            t.access_token = snap.access_token.clone();
+        }
+        if !snap.refresh_token.trim().is_empty() {
+            if !cur.is_empty() && cur != snap.refresh_token.trim() {
+                t.previous_refresh_token = cur;
+            }
+            t.refresh_token = snap.refresh_token.clone();
+        }
+        if snap.expires_at > 0 {
+            let now = chrono::Utc::now().timestamp();
+            t.obtained_at = now;
+            t.expires_in = (snap.expires_at - now).max(0);
+        }
+        t.last_refresh_at = Some(Instant::now());
+        t.token_refreshed = true;
+    }
+
+    /// Poll QR scan status (`GET /get/status/?uid=...&time=...&sign=...`, matching 115 QR API).
     pub async fn qrcode_status(&self, uid: &str, time: i64, sign: &str) -> Result<Value> {
         self.pace_and_charge(RequestPriority::Foreground).await?;
-        let url = format!(
-            "{}/get/status/{}/{}/{}",
-            self.qrcode_base,
-            urlencoding::encode(uid),
-            time,
-            urlencoding::encode(sign),
-        );
+        let url = format!("{}/get/status/", self.qrcode_base.trim_end_matches('/'));
+        let time_str = time.to_string();
         let started = Instant::now();
         let resp = self
             .http
             .get(&url)
+            .query(&[("uid", uid), ("time", time_str.as_str()), ("sign", sign)])
             .header(USER_AGENT, DEFAULT_OPEN_UA)
             .send()
             .await
             .map_err(|e| {
-                self.trace_open_http("GET", "/get/status/{uid}", 0, started, false, e.to_string());
+                self.trace_open_http("GET", "/get/status/", 0, started, false, e.to_string());
                 HexError::Network(e.to_string())
             })?;
         let status = resp.status().as_u16();
@@ -604,7 +644,7 @@ impl Open115Client {
         let parsed = self.observe_upstream_result(parse_open_json(status, &body));
         self.trace_open_http(
             "GET",
-            "/get/status/{uid}",
+            "/get/status/",
             status,
             started,
             parsed.is_ok(),
@@ -899,6 +939,7 @@ impl Open115Client {
         };
         {
             let mut t = self.tokens.write();
+            t.previous_refresh_token = previous_refresh_token.clone();
             t.access_token = access.clone();
             t.refresh_token = refresh.clone();
             t.expires_in = expires_in;
@@ -1733,15 +1774,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn qrcode_status_uses_path_segments_and_checks_waf_and_errors() {
-        use axum::extract::Path as AxumPath;
+    async fn qrcode_status_uses_query_params_and_checks_waf_and_errors() {
+        use axum::extract::Query as AxumQuery;
         use axum::http::StatusCode;
+        use std::collections::HashMap;
 
         let app = Router::new()
             .route(
-                "/get/status/{uid}/{time}/{sign}",
+                "/get/status/",
                 get(
-                    |AxumPath((uid, time, sign)): AxumPath<(String, i64, String)>| async move {
+                    |AxumQuery(params): AxumQuery<HashMap<String, String>>| async move {
+                        let uid = params.get("uid").cloned().unwrap_or_default();
+                        let time = params
+                            .get("time")
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let sign = params.get("sign").cloned().unwrap_or_default();
                         Json(json!({
                             "state": 1,
                             "data": { "uid": uid, "time": time, "sign": sign, "status": 2 }

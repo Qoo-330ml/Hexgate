@@ -674,6 +674,75 @@ fn is_same_or_sub_host(target_host: &str, base_host: &str) -> bool {
     tb == bb || tb.ends_with(&format!(".{bb}")) || bb.ends_with(&format!(".{tb}"))
 }
 
+fn is_cookie_safe_target(target: &reqwest::Url, trusted_base: &reqwest::Url) -> bool {
+    if trusted_base.scheme().eq_ignore_ascii_case("https")
+        && !target.scheme().eq_ignore_ascii_case("https")
+    {
+        return false;
+    }
+    matches!(
+        (target.host_str(), trusted_base.host_str()),
+        (Some(th), Some(bh)) if is_same_or_sub_host(th, bh)
+    )
+}
+
+async fn send_get_following_safe_redirects(
+    client: &reqwest::Client,
+    initial_url: &reqwest::Url,
+    accept: &str,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    trusted_base: Option<&reqwest::Url>,
+) -> Result<reqwest::Response> {
+    let mut cur_url = initial_url.clone();
+    for hop in 0..=10 {
+        let mut req = client.get(cur_url.clone()).header("Accept", accept);
+        let safe_origin = trusted_base
+            .map(|b| is_cookie_safe_target(&cur_url, b))
+            .unwrap_or_else(|| same_url_origin(initial_url, &cur_url));
+        if safe_origin {
+            if let Some(r) = referer {
+                req = req.header("Referer", r);
+            }
+            if let Some(c) = cookie.map(str::trim).filter(|s| !s.is_empty()) {
+                req = req.header("Cookie", c);
+            }
+        }
+        let resp = req.send().await.map_err(|e| {
+            HexError::Network(format!(
+                "请求 PT 端点 ({}) 失败: {}",
+                redact_rss_url_credentials(cur_url.as_str()),
+                e.without_url()
+            ))
+        })?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hop == 10 {
+                return Err(HexError::Network("PT 重定向次数超过上限".into()));
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(resp);
+            };
+            let next = cur_url
+                .join(loc)
+                .map_err(|e| HexError::Network(format!("无效的重定向地址: {e}")))?;
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err(HexError::InvalidInput("PT 重定向目标协议无效".into()));
+            }
+            cur_url = next;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(HexError::Network("PT 重定向次数超过上限".into()))
+}
+
 /// Fetch and parse a PT RSS/Atom feed (RSS 2.0 / Atom / NexusPHP / M-Team).
 /// When `passkey_redacted` is `true`, sensitive URL query params (`passkey`, `sign`, `token`,
 /// `authkey`, `apikey`, `key`) are masked as `***` on the returned items for safe UI/log display.
@@ -715,54 +784,40 @@ pub async fn fetch_pt_rss_feed_with_auth(
     }
     let accept =
         "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8";
-    let origin_referer = trusted_base_url
+    let trusted_base = trusted_base_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|base| reqwest::Url::parse(base).ok())
-        .filter(|base_u| {
-            matches!(
-                (parsed.host_str(), base_u.host_str()),
-                (Some(th), Some(bh)) if is_same_or_sub_host(th, bh)
-            )
-        })
+        .filter(|base_u| is_cookie_safe_target(&parsed, base_u));
+    let origin_referer = trusted_base
+        .as_ref()
         .map(|base_u| format!("{}/", base_u.as_str().trim_end_matches('/')));
 
-    let build_req = |with_cookie: bool| {
-        let mut req = client.get(target).header("Accept", accept);
-        if let Some(ref ref_url) = origin_referer {
-            req = req.header("Referer", ref_url.as_str());
-        }
-        if with_cookie
-            && let Some(c) = cookie.map(str::trim).filter(|s| !s.is_empty())
-        {
-            req = req.header("Cookie", c);
-        }
-        req
-    };
-
-    let mut resp = build_req(false).send().await.map_err(|e| {
-        HexError::Network(format!(
-            "请求 PT RSS ({}) 失败: {}",
-            redact_rss_url_credentials(target),
-            e.without_url()
-        ))
-    })?;
+    let mut resp = send_get_following_safe_redirects(
+        client,
+        &parsed,
+        accept,
+        origin_referer.as_deref(),
+        None,
+        trusted_base.as_ref(),
+    )
+    .await?;
     let mut status = resp.status().as_u16();
+    // Require a non-empty, scheme-safe `trusted_base` before sending Cookie on 401/403 retry
+    // (never downgrade https -> http or leak cookies to arbitrary hosts when base_url is empty).
     let can_retry_cookie = (status == 401 || status == 403)
         && cookie.is_some_and(|c| !c.trim().is_empty())
-        && (trusted_base_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-            || origin_referer.is_some());
+        && trusted_base.is_some();
     if can_retry_cookie {
-        resp = build_req(true).send().await.map_err(|e| {
-            HexError::Network(format!(
-                "请求 PT RSS ({}) 失败: {}",
-                redact_rss_url_credentials(target),
-                e.without_url()
-            ))
-        })?;
+        resp = send_get_following_safe_redirects(
+            client,
+            &parsed,
+            accept,
+            origin_referer.as_deref(),
+            cookie,
+            trusted_base.as_ref(),
+        )
+        .await?;
         status = resp.status().as_u16();
     }
     if status == 401 || status == 403 {
@@ -1694,30 +1749,50 @@ impl PtTorznabSource {
 
     pub async fn search_torznab_items(&self, query: &SearchQuery) -> Result<Vec<SourceItem>> {
         let sep = if self.endpoint.contains('?') { '&' } else { '?' };
+        let imdb_opt = query
+            .imdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let torznab_t = if imdb_opt.is_some() {
+            match query.media_type.trim().to_ascii_lowercase().as_str() {
+                "movie" => "movie",
+                "tv" | "series" | "anime" => "tvsearch",
+                _ => "search",
+            }
+        } else {
+            "search"
+        };
         let mut url = format!(
-            "{}{sep}t=search&q={}",
+            "{}{sep}t={torznab_t}&q={}",
             self.endpoint,
             urlencoding::encode(&query.keyword)
         );
         if !self.api_key.is_empty() {
             url.push_str(&format!("&apikey={}", urlencoding::encode(&self.api_key)));
         }
-        if let Some(imdb) = &query.imdb_id
-            && !imdb.trim().is_empty()
-        {
-            url.push_str(&format!(
-                "&imdbid={}",
-                urlencoding::encode(imdb.trim())
-            ));
+        if let Some(imdb) = imdb_opt {
+            url.push_str(&format!("&imdbid={}", urlencoding::encode(imdb)));
         }
-        let mut req = self.http.get(&url);
-        if !self.cookie.is_empty() {
-            req = req.header("Cookie", &self.cookie);
+        if torznab_t == "tvsearch" {
+            if let Some(s) = query.season.filter(|&v| v >= 0) {
+                url.push_str(&format!("&season={s}"));
+            }
+            if let Some(e) = query.episode.filter(|&v| v > 0) {
+                url.push_str(&format!("&ep={e}"));
+            }
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+        let parsed_url = reqwest::Url::parse(&url)
+            .map_err(|e| HexError::InvalidInput(format!("Invalid Torznab URL: {e}")))?;
+        let resp = send_get_following_safe_redirects(
+            &self.http,
+            &parsed_url,
+            "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+            None,
+            (!self.cookie.is_empty()).then_some(self.cookie.as_str()),
+            Some(&parsed_url),
+        )
+        .await?;
         let status = resp.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(HexError::Auth(format!("Torznab auth failed: HTTP {status}")));
@@ -4141,11 +4216,13 @@ impl PtSource {
                     .get("passkey_redacted")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let items = fetch_pt_rss_feed(
+                let items = fetch_pt_rss_feed_with_auth(
                     &self.http,
                     &url,
                     &self.preset.id,
                     &self.preset.name,
+                    (!self.cookie.is_empty()).then_some(self.cookie.as_str()),
+                    (!self.base_url.is_empty()).then_some(self.base_url.as_str()),
                     redact,
                 )
                 .await?;
@@ -4365,21 +4442,93 @@ impl PtSource {
         self.query_mteam_search(payload).await
     }
 
+    async fn send_mteam_post_json(&self, initial_url: &str, payload: &Value) -> Result<reqwest::Response> {
+        let mut cur_url = reqwest::Url::parse(initial_url)
+            .map_err(|e| HexError::InvalidInput(format!("无效 M-Team URL: {e}")))?;
+        let origin_url = cur_url.clone();
+        for hop in 0..=10 {
+            let mut req = self
+                .http
+                .post(cur_url.clone())
+                .header("User-Agent", &self.user_agent)
+                .header("Accept", "application/json")
+                .json(payload);
+            if same_url_origin(&origin_url, &cur_url) && !self.api_key.is_empty() {
+                req = req.header("x-api-key", &self.api_key);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| HexError::Network(format!("请求 M-Team API 失败: {e}")))?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop == 10 {
+                    return Err(HexError::Network("M-Team API 重定向次数超过上限".into()));
+                }
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(resp);
+                };
+                cur_url = cur_url
+                    .join(loc)
+                    .map_err(|e| HexError::Network(format!("无效的 M-Team 重定向: {e}")))?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(HexError::Network("M-Team API 重定向次数超过上限".into()))
+    }
+
+    async fn send_mteam_post_form(&self, initial_url: &str, form: &[(&str, &str)]) -> Result<reqwest::Response> {
+        let mut cur_url = reqwest::Url::parse(initial_url)
+            .map_err(|e| HexError::InvalidInput(format!("无效 M-Team URL: {e}")))?;
+        let origin_url = cur_url.clone();
+        for hop in 0..=10 {
+            let mut req = self
+                .http
+                .post(cur_url.clone())
+                .header("User-Agent", &self.user_agent)
+                .header("Accept", "application/json")
+                .form(form);
+            if same_url_origin(&origin_url, &cur_url) && !self.api_key.is_empty() {
+                req = req.header("x-api-key", &self.api_key);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| HexError::Network(format!("请求 M-Team API 失败: {e}")))?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop == 10 {
+                    return Err(HexError::Network("M-Team API 重定向次数超过上限".into()));
+                }
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(resp);
+                };
+                cur_url = cur_url
+                    .join(loc)
+                    .map_err(|e| HexError::Network(format!("无效的 M-Team 重定向: {e}")))?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(HexError::Network("M-Team API 重定向次数超过上限".into()))
+    }
+
     async fn query_mteam_search(&self, payload: Value) -> Result<Vec<SourceItem>> {
         let url = format!("{}/api/torrent/search", self.mteam_api_base());
-        let mut req = self
-            .http
-            .post(&url)
-            .header("User-Agent", &self.user_agent)
-            .header("Accept", "application/json")
-            .json(&payload);
-        if !self.api_key.is_empty() {
-            req = req.header("x-api-key", &self.api_key);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("请求 M-Team API 失败: {e}")))?;
+        let resp = self.send_mteam_post_json(&url, &payload).await?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
             return Err(HexError::Auth(format!("M-Team API Key 失效: HTTP {status}")));
@@ -4427,19 +4576,9 @@ impl PtSource {
             return Err(HexError::InvalidInput("缺少 M-Team 种子 ID".into()));
         }
         let url = format!("{}/api/torrent/detail", self.mteam_api_base());
-        let mut req = self
-            .http
-            .post(&url)
-            .header("User-Agent", &self.user_agent)
-            .header("Accept", "application/json")
-            .form(&[("id", tid.as_str())]);
-        if !self.api_key.is_empty() {
-            req = req.header("x-api-key", &self.api_key);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("请求 M-Team 详情失败: {e}")))?;
+        let resp = self
+            .send_mteam_post_form(&url, &[("id", tid.as_str())])
+            .await?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
             return Err(HexError::Auth(format!("M-Team API Key 失效: HTTP {status}")));
@@ -4471,19 +4610,9 @@ impl PtSource {
 
     pub async fn resolve_mteam_download_url(&self, torrent_id: &str) -> Result<String> {
         let url = format!("{}/api/torrent/genDlToken", self.mteam_api_base());
-        let mut req = self
-            .http
-            .post(&url)
-            .header("User-Agent", &self.user_agent)
-            .header("Accept", "application/json")
-            .form(&[("id", torrent_id.trim())]);
-        if !self.api_key.is_empty() {
-            req = req.header("x-api-key", &self.api_key);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| HexError::Network(format!("签发 M-Team 下载链接失败: {e}")))?;
+        let resp = self
+            .send_mteam_post_form(&url, &[("id", torrent_id.trim())])
+            .await?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
             return Err(HexError::Auth(format!("M-Team API Key 失效: HTTP {status}")));

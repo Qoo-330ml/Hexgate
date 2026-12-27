@@ -944,9 +944,14 @@ async fn delete_storage(
         }
     });
 
-    if removed_count > 0
-        && let Err(e) = state.persist_config(None, cfg)
-    {
+    if removed_count == 0 {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("未找到可删除的插件存储实例: {target}"),
+        );
+    }
+
+    if let Err(e) = state.persist_config(None, cfg) {
         return api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("persist config failed: {e}"),
@@ -3821,7 +3826,8 @@ async fn files_organize(
         cfg.organizer.clone(),
     )
     .with_policies(cfg.movie.clone(), cfg.tv.clone())
-    .with_douban_client(shared_douban);
+    .with_douban_client(shared_douban)
+    .with_shared_inbox_cache(state.organizer_inbox_cache.clone());
     if let Some(tmdb) = state.shared_tmdb_client() {
         engine = engine.with_tmdb_client(tmdb);
     }

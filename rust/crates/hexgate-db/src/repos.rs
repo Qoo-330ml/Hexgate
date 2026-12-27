@@ -568,6 +568,23 @@ impl Store {
         Ok(())
     }
 
+    /// Returns `true` if the event has already been marked processed for `account_key`.
+    pub async fn is_life_event_processed(
+        &self,
+        account_key: &str,
+        event_id: &str,
+    ) -> Result<bool> {
+        let exists: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM strm_life_event_processed WHERE account_key = ? AND event_id = ? LIMIT 1",
+        )
+        .bind(account_key)
+        .bind(event_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(exists.is_some())
+    }
+
     /// Returns `true` if the event is newly marked processed (idempotent dedupe).
     pub async fn mark_life_event_processed(
         &self,
@@ -712,7 +729,7 @@ impl Store {
         let row: Option<(String,)> = sqlx::query_as(
             r#"SELECT sha1 FROM upload_records
                WHERE driver_name = ? AND remote_path = ? AND file_size = ? AND sha1 <> ''
-                 AND status IN ('uploaded', 'completed', 'skipped')
+                 AND (status IN ('uploaded', 'completed') OR (status = 'skipped' AND message LIKE '%SHA1匹配%'))
                ORDER BY id DESC LIMIT 1"#,
         )
         .bind(driver_name)
@@ -983,8 +1000,8 @@ impl Store {
             r#"INSERT INTO subscription_wanted_items
                (subscription_id, media_item_id, kind, season_number, episode_number, in_scope,
                 air_date, status, search_attempts, current_file_path, current_storage_id,
-                active_info_hash, emby_synced, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                active_info_hash, emby_synced, grabbed_at, fulfilled_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(subscription_id, season_number, episode_number) DO UPDATE SET
                  in_scope = excluded.in_scope,
                  air_date = excluded.air_date,
@@ -994,6 +1011,8 @@ impl Store {
                  current_storage_id = excluded.current_storage_id,
                  active_info_hash = excluded.active_info_hash,
                  emby_synced = excluded.emby_synced,
+                 grabbed_at = COALESCE(excluded.grabbed_at, subscription_wanted_items.grabbed_at),
+                 fulfilled_at = excluded.fulfilled_at,
                  updated_at = excluded.updated_at"#,
         )
         .bind(item.subscription_id)
@@ -1009,6 +1028,8 @@ impl Store {
         .bind(&item.current_storage_id)
         .bind(&item.active_info_hash)
         .bind(item.emby_synced)
+        .bind(item.grabbed_at.as_deref())
+        .bind(item.fulfilled_at.as_deref())
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -1595,6 +1616,24 @@ impl Store {
         Ok(())
     }
 
+    /// Reset any upload records left in `'uploading'` status after an unclean shutdown/restart
+    /// so they become retryable instead of staying permanently stuck.
+    pub async fn reset_interrupted_uploading_records(&self) -> Result<u64> {
+        let now = now_iso();
+        let res = sqlx::query(
+            r#"UPDATE upload_records
+               SET status = 'failed',
+                   message = '服务重启导致上传中断',
+                   updated_at = ?
+               WHERE status = 'uploading'"#,
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn clear_upload_records(&self) -> Result<u64> {
         let res = sqlx::query("DELETE FROM upload_records")
             .execute(&self.pool)
@@ -1742,6 +1781,58 @@ impl Store {
         .bind(tmdb_title)
         .bind(season)
         .bind(episode)
+        .bind(status)
+        .bind(message)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_organizer_record_reorganized_full(
+        &self,
+        id: i64,
+        media_type: &str,
+        current_path: &str,
+        target_name: &str,
+        target_path: &str,
+        tmdb_id: i64,
+        tmdb_title: &str,
+        tmdb_year: i64,
+        season: i64,
+        episode: i64,
+        remote_file_id: &str,
+        pick_code: &str,
+        sha1: &str,
+        file_size: i64,
+        status: &str,
+        message: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        sqlx::query(
+            r#"UPDATE organizer_records
+               SET media_type = ?, current_path = ?, target_name = ?, target_path = ?,
+                   tmdb_id = ?, tmdb_title = ?, tmdb_year = ?, season = ?, episode = ?,
+                   remote_file_id = ?, pick_code = ?, sha1 = ?, file_size = ?,
+                   status = ?, message = ?, manual_override = 1, updated_at = ?
+               WHERE id = ?"#,
+        )
+        .bind(media_type)
+        .bind(current_path)
+        .bind(target_name)
+        .bind(target_path)
+        .bind(tmdb_id)
+        .bind(tmdb_title)
+        .bind(tmdb_year)
+        .bind(season)
+        .bind(episode)
+        .bind(remote_file_id)
+        .bind(pick_code)
+        .bind(sha1)
+        .bind(file_size)
         .bind(status)
         .bind(message)
         .bind(&now)
