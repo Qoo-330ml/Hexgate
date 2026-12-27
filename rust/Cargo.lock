@@ -1949,6 +1949,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "flate2",
+ "hex",
  "hexgate-core",
  "hexgate-db",
  "hexgate-organizer",
@@ -1956,9 +1957,11 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+ "url",
  "urlencoding",
 ]
 
