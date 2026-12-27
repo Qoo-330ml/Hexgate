@@ -14,7 +14,6 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -54,9 +53,10 @@ use crate::auth::{
     PlaybackAuthIdentity, DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS,
 };
 use crate::redirect302::{
-    build_content_disposition, compute_source_key, extract_user_agent, fetch_emby_user_group_ids,
-    ip_matches_trusted_proxies, is_expired_notice_enabled, resolve_source_with_context,
-    serve_expired_notice, serve_resolved_playback, should_proxy_stream, OptionalPeerIp,
+    build_content_disposition, compute_source_key, expired_notice_stream_response,
+    extract_user_agent, fetch_emby_user_group_ids, ip_matches_trusted_proxies,
+    is_expired_notice_enabled, resolve_source_with_context, serve_resolved_playback,
+    should_proxy_stream, OptionalPeerIp,
 };
 use crate::state::{effective_emby_detail_preheat_debounce_ms, AppState};
 
@@ -1065,7 +1065,7 @@ fn parse_cloud_source_url(raw: &str, allowed_hosts: &[String]) -> Option<ParsedC
     None
 }
 
-fn resolve_strm_file_source(
+async fn resolve_strm_file_source(
     state: &AppState,
     allowed_hosts: &[String],
     emby_path: &str,
@@ -1097,11 +1097,13 @@ fn resolve_strm_file_source(
     } else {
         trimmed.to_owned()
     };
-    let local_path = Path::new(&candidate);
-    if !local_path.is_file() {
+    if !tokio::fs::metadata(&candidate)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
         return None;
     }
-    let content = std::fs::read_to_string(local_path).ok()?;
+    let content = tokio::fs::read_to_string(&candidate).await.ok()?;
     let first_line = content.lines().find(|l| !l.trim().is_empty())?.trim();
     parse_cloud_source_url(first_line, allowed_hosts)
 }
@@ -1488,7 +1490,7 @@ async fn fetch_emby_item_cloud_source(
             })?;
             for field in ["Path", "DirectStreamUrl"] {
                 if let Some(p) = ms.get(field).and_then(Value::as_str)
-                    && let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p)
+                    && let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p).await
                 {
                     cache_emby_source_opts(
                         state,
@@ -1518,7 +1520,7 @@ async fn fetch_emby_item_cloud_source(
                 .filter(|s| !s.is_empty())
             {
                 saw_any_path = true;
-                if let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p) {
+                if let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p).await {
                     let sole_id = sole.get("Id").and_then(Value::as_str);
                     cache_emby_source(state, &upstream.base_url, item_id, sole_id, &parsed);
                     return Some(parsed);
@@ -1533,7 +1535,7 @@ async fn fetch_emby_item_cloud_source(
     }
 
     if let Some(p) = item.get("Path").and_then(Value::as_str)
-        && let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p)
+        && let Some(parsed) = resolve_strm_file_source(state, allowed_hosts, p).await
     {
         cache_emby_source(state, &upstream.base_url, item_id, None, &parsed);
         return Some(parsed);
@@ -2315,13 +2317,13 @@ fn build_expired_notice_url_for_request(
 /// D1-P2-4: Attempt fast/cached 115 cloud resolution of `Hexgate/账号过期提示.mp4`
 /// before falling back cleanly to local `/hexgate/expired-notice.mp4`
 /// (Go `resolveExpiredNoticeURL` parity). Never blocks long or errors.
-async fn resolve_expired_notice_url_for_request(
+pub(crate) async fn resolve_expired_notice_url_for_request(
     state: &AppState,
     client_headers: &HeaderMap,
     client_ip: &str,
     peer_ip: Option<IpAddr>,
 ) -> (String, String) {
-    let has_115 = state.pool115.primary_driver().is_some() || state.drivers.get("115").is_some();
+    let has_115 = state.pool115.has_any_driver() || state.drivers.get("115").is_some();
     if has_115 {
         let route_ctx = PlaybackRouteContext {
             emby_user_id: String::new(),
@@ -2489,7 +2491,8 @@ async fn handle_playback_info_intercept(
             let mut parsed_for_ms: Option<ParsedCloudSource> = None;
             for field in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
                 if let Some(raw_p) = ms.get(field).and_then(Value::as_str)
-                    && let Some(parsed) = resolve_strm_file_source(&state, &allowed_hosts, raw_p)
+                    && let Some(parsed) =
+                        resolve_strm_file_source(&state, &allowed_hosts, raw_p).await
                 {
                     parsed_for_ms = Some(parsed);
                     break;
@@ -2631,6 +2634,7 @@ async fn handle_playback_info_intercept(
                 .await
                     && !should_proxy_stream(&state, stor, &resolved, &user_agent)
                     && !resolved.url.is_empty()
+                    && !resolved.url.starts_with("file://")
                 {
                     let lease_account = if !resolved.account_name.trim().is_empty() {
                         resolved.account_name.as_str()
@@ -2650,6 +2654,8 @@ async fn handle_playback_info_intercept(
                     // server-relative `DirectStreamUrl` with an absolute CDN URL!).
                     let target_key = cloud_src.to_cache_string();
                     let mut rewritten_any = false;
+                    let resolved_is_http = resolved.url.starts_with("http://")
+                        || resolved.url.starts_with("https://");
                     if let Some(sources) =
                         doc.get_mut("MediaSources").and_then(Value::as_array_mut)
                     {
@@ -2658,15 +2664,30 @@ async fn handle_playback_info_intercept(
                                 continue;
                             };
                             for field in ["Path", "DirectStreamUrl", "TranscodingUrl"] {
-                                if let Some(raw_p) = obj.get(field).and_then(Value::as_str)
+                                let raw_owned =
+                                    obj.get(field).and_then(Value::as_str).map(str::to_owned);
+                                if let Some(raw_p) = raw_owned
                                     && let Some(parsed) =
-                                        resolve_strm_file_source(&state, &allowed_hosts, raw_p)
+                                        resolve_strm_file_source(&state, &allowed_hosts, &raw_p)
+                                            .await
                                     && parsed.to_cache_string() == target_key
                                 {
                                     obj.insert(
                                         field.into(),
                                         Value::String(resolved.url.clone()),
                                     );
+                                    if field == "Path"
+                                        && resolved_is_http
+                                        && obj
+                                            .get("Protocol")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|p| p.eq_ignore_ascii_case("File"))
+                                    {
+                                        obj.insert(
+                                            "Protocol".into(),
+                                            Value::String("Http".into()),
+                                        );
+                                    }
                                     rewritten_any = true;
                                 }
                             }
@@ -2905,7 +2926,8 @@ async fn handle_media_stream_intercept(
         },
         EmbyUserAccessStatus::Banned { reason, .. } => {
             if is_expired_notice_enabled(&state) {
-                return serve_expired_notice(State(state), method, headers).await;
+                return expired_notice_stream_response(state, method, headers, &client_ip, peer_ip)
+                    .await;
             }
             return (
                 StatusCode::FORBIDDEN,
@@ -2915,7 +2937,8 @@ async fn handle_media_stream_intercept(
         }
         EmbyUserAccessStatus::Expired { reason, .. } => {
             if is_expired_notice_enabled(&state) {
-                return serve_expired_notice(State(state), method, headers).await;
+                return expired_notice_stream_response(state, method, headers, &client_ip, peer_ip)
+                    .await;
             }
             return (
                 StatusCode::FORBIDDEN,
@@ -7721,5 +7744,159 @@ mod tests {
         assert!(cache.contains_key(&scoped_emby_item_key(base, "live-3")));
         assert!(cache.contains_key(&scoped_emby_ms_key(base, "live-4", "ms-4")));
         assert!(cache.contains_key(&scoped_emby_item_key(base, "live-4")));
+    }
+
+    #[tokio::test]
+    async fn playback_info_local_strm_async_read_updates_protocol_to_http() {
+        use async_trait::async_trait;
+        use axum::routing::post;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::collections::HashMap;
+        use tokio::net::TcpListener;
+        use tower::ServiceExt;
+
+        struct MockCloudDriver;
+        #[async_trait]
+        impl StorageDriver for MockCloudDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::OpenList
+            }
+            fn account_name(&self) -> &str {
+                "openlist-strm"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                Ok(VfsFile {
+                    id: path.into(),
+                    name: "Movie.mkv".into(),
+                    path: path.into(),
+                    is_dir: false,
+                    pick_code: path.into(),
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(
+                &self,
+                _file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                Ok(DownloadInfo {
+                    url: "https://cdn.strm-proto.test/Movie.mkv".into(),
+                    file_name: "Movie.mkv".into(),
+                    file_size: 4096,
+                    pick_code: String::new(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _p: &str,
+                _m: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _r: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _f: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _l: usize,
+                _o: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let strm_file = dir.path().join("Movie.strm");
+        std::fs::write(
+            &strm_file,
+            "http://127.0.0.1:2083/d/olist/Movies/Movie.mkv\n",
+        )
+        .unwrap();
+        let strm_path_str = strm_file.to_string_lossy().into_owned();
+
+        let emby_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let emby_addr = emby_listener.local_addr().unwrap();
+        let strm_for_mock = strm_path_str.clone();
+        let emby_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/emby/Items/{id}/PlaybackInfo",
+                post(move || {
+                    let p = strm_for_mock.clone();
+                    async move {
+                        Json(json!({
+                            "MediaSources": [{
+                                "Id": "ms-1",
+                                "Protocol": "File",
+                                "Path": p,
+                                "DirectStreamUrl": "/emby/Videos/101/stream.mkv?Static=true"
+                            }]
+                        }))
+                    }
+                }),
+            );
+            let _ = axum::serve(emby_listener, app).await;
+        });
+
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{emby_addr}");
+            cfg.system.host = "http://127.0.0.1:2083".into();
+        }
+        state.drivers.register("olist", Arc::new(MockCloudDriver));
+
+        let app = emby_proxy_router(None).with_state(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/emby/Items/101/PlaybackInfo?IsPlayback=true&UserId=u1")
+                    .header("User-Agent", "Infuse/7.7")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let doc: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            doc["MediaSources"][0]["Path"],
+            "https://cdn.strm-proto.test/Movie.mkv"
+        );
+        assert_eq!(doc["MediaSources"][0]["Protocol"], "Http");
+
+        emby_srv.abort();
     }
 }

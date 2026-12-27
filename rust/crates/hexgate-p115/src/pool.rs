@@ -31,6 +31,7 @@ use crate::instant_transfer::{
     InstantTransferManager, InstantTransferOptions, RapidTransferOutcome, cut_pickcode_ref,
     sha1_range_from_download_url,
 };
+use crate::open_api::Open115Client;
 use crate::sdk::CookieFailureHook;
 
 const MAX_CACHE_ENTRIES: usize = 4096;
@@ -263,14 +264,6 @@ struct V2RoutingPolicy {
 }
 
 impl V2RoutingPolicy {
-    fn has_strict_no_main_group(&self, groups: &[String]) -> bool {
-        groups.iter().any(|gid| {
-            self.group_fallback_policies
-                .get(gid.as_str())
-                .is_some_and(|p| normalize_transfer_fallback_policy(p) == TRANSFER_FALLBACK_STRICT_NO_MAIN)
-        })
-    }
-
     fn is_direct_main(&self, ctx: &PlaybackRouteContext) -> bool {
         // Explicit user-level direct-main whitelist always takes highest priority.
         let uid = ctx.emby_user_id.trim();
@@ -285,11 +278,8 @@ impl V2RoutingPolicy {
         if groups.is_empty() {
             return false;
         }
-        // Multi-group conflict rule: if any group explicitly enforces `strict_no_main`,
-        // strictest wins over another group's `direct_main_emby_groups` grant.
-        if self.has_strict_no_main_group(&groups) {
-            return false;
-        }
+        // Go parity (`redir302_config.go`): matching any direct-main Emby group grants
+        // direct-main access even if another group has `strict_no_main`.
         groups.iter().any(|gid| {
             self.direct_main_group_ids.contains(gid.as_str())
                 || self
@@ -300,19 +290,20 @@ impl V2RoutingPolicy {
 
     fn effective_fallback_policy(&self, ctx: &PlaybackRouteContext) -> &'static str {
         let groups = ctx.group_ids();
-        let mut explicit_allow_main = false;
+        let mut explicit_strict = false;
         for gid in &groups {
             if let Some(override_policy) = self.group_fallback_policies.get(gid.as_str()) {
                 let norm = normalize_transfer_fallback_policy(override_policy);
-                // Multi-group conflict rule: strictest (`strict_no_main`) always wins.
-                if norm == TRANSFER_FALLBACK_STRICT_NO_MAIN {
-                    return TRANSFER_FALLBACK_STRICT_NO_MAIN;
+                // Go parity (`redir302_config.go:331-345`): in multi-group conflicts,
+                // `fallback_main` takes priority over `strict_no_main`.
+                if norm == TRANSFER_FALLBACK_MAIN {
+                    return TRANSFER_FALLBACK_MAIN;
                 }
-                explicit_allow_main = true;
+                explicit_strict = true;
             }
         }
-        if explicit_allow_main {
-            return TRANSFER_FALLBACK_MAIN;
+        if explicit_strict {
+            return TRANSFER_FALLBACK_STRICT_NO_MAIN;
         }
         normalize_transfer_fallback_policy(&self.transfer_fallback_policy)
     }
@@ -921,6 +912,7 @@ pub struct Pool115 {
     known_vip_expires: Arc<DashMap<String, Option<i64>>>,
     external_cookie_hook: Arc<RwLock<Option<CookieFailureHook>>>,
     hook_target: Arc<PoolHookTarget>,
+    open_clients: Arc<RwLock<Vec<Arc<Open115Client>>>>,
     budgets: AccountBudgetRegistry,
     pacers: SharedPacerRegistry,
 }
@@ -978,9 +970,41 @@ impl Pool115 {
             known_vip_expires,
             external_cookie_hook,
             hook_target,
+            open_clients: Arc::new(RwLock::new(Vec::new())),
             budgets,
             pacers: SharedPacerRegistry::new(),
         }
+    }
+
+    /// Synchronize enabled Open115 OAuth clients for UID-matched Dual115 read preference
+    /// and Open115-only 302 playback resolution.
+    pub fn set_open_clients(&self, clients: Vec<Arc<Open115Client>>) {
+        *self.open_clients.write() = clients;
+        // Drop cached Open115 entries so rotated/disabled tokens take effect immediately.
+        self.url_cache
+            .retain(|_, v| !v.resolution.driver_type.eq_ignore_ascii_case("115open"));
+        self.last_issued_urls
+            .retain(|_, v| !v.resolution.driver_type.eq_ignore_ascii_case("115open"));
+    }
+
+    pub fn has_open_clients(&self) -> bool {
+        !self.open_clients.read().is_empty()
+    }
+
+    pub fn has_any_driver(&self) -> bool {
+        self.primary_driver().is_some() || self.has_open_clients()
+    }
+
+    fn matched_open_client(&self, entry: &PoolEntry) -> Option<Arc<Open115Client>> {
+        self.open_clients
+            .read()
+            .iter()
+            .find(|c| c.matches_cookie_driver(&entry.driver))
+            .cloned()
+    }
+
+    fn primary_open_client(&self) -> Option<Arc<Open115Client>> {
+        self.open_clients.read().first().cloned()
     }
 
     pub fn pacers(&self) -> &SharedPacerRegistry {
@@ -1136,7 +1160,7 @@ impl Pool115 {
                 main_accounts_changed = true;
             }
 
-            let driver = Driver115::new_with_pacer_registry(
+            let driver = match Driver115::new_with_pacer_registry(
                 item.name.clone(),
                 &item.cookie,
                 cfg.proxy.as_deref(),
@@ -1314,7 +1338,7 @@ impl Pool115 {
             } else {
                 main_accounts_changed = true;
             }
-            let driver = Driver115::new_with_pacer_registry(
+            let driver = match Driver115::new_with_pacer_registry(
                 name.clone(),
                 &acc.cookie,
                 proxy,
@@ -1323,7 +1347,18 @@ impl Pool115 {
                 cfg.qps,
                 cfg.download_qps,
                 effective_budget(acc.daily_budget),
-            )?;
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(
+                        account = %name,
+                        is_guest = false,
+                        error = %e,
+                        "skipping invalid 115 main cookie account during pool sync_cookies_config"
+                    );
+                    continue;
+                }
+            };
             driver.set_cookie_failure_hook(Some(driver_hook.clone()));
             let account_key = driver.quota_key().to_owned();
             let vip_expire_at = self
@@ -1369,7 +1404,7 @@ impl Pool115 {
             } else {
                 guest_accounts_changed = true;
             }
-            let driver = Driver115::new_with_pacer_registry(
+            let driver = match Driver115::new_with_pacer_registry(
                 name.clone(),
                 &acc.cookie,
                 proxy,
@@ -1378,7 +1413,18 @@ impl Pool115 {
                 cfg.qps,
                 cfg.download_qps,
                 effective_budget(acc.daily_budget),
-            )?;
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(
+                        account = %name,
+                        is_guest = true,
+                        error = %e,
+                        "skipping invalid 115 guest cookie account during pool sync_cookies_config"
+                    );
+                    continue;
+                }
+            };
             driver.set_cookie_failure_hook(Some(driver_hook.clone()));
             let account_key = driver.quota_key().to_owned();
 
@@ -2437,7 +2483,7 @@ impl Pool115 {
     }
 
     /// Compute the deterministic V2 playback routing plan for `route_ctx` merging extra `group_ids`
-    /// (evaluates multi-group conflict rules with strictest-wins `strict_no_main` priority).
+    /// (evaluates multi-group conflict rules matching Go `fallback_main` priority over `strict_no_main`).
     pub fn plan_playback_route_with_groups(
         &self,
         route_ctx: &PlaybackRouteContext,
@@ -2463,7 +2509,7 @@ impl Pool115 {
     }
 
     /// Resolve a 115 PickCode merging multiple Emby group memberships (`group_ids`) with
-    /// explicit conflict resolution (strictest `strict_no_main` / explicit override priority).
+    /// explicit conflict resolution matching Go (`fallback_main` priority over `strict_no_main`).
     pub async fn resolve_download_with_groups(
         &self,
         req: &StreamRequest,
@@ -2533,10 +2579,21 @@ impl Pool115 {
         let eff_ua = route_ctx.effective_user_agent(&req.user_agent);
         let sticky_key = route_ctx.sticky_key(eff_client_ip);
         let candidates = self.ordered_main_candidates(&sticky_key);
+        let norm_ua = normalize_ua(eff_ua);
         if candidates.is_empty() {
+            if let Some(open) = self.primary_open_client() {
+                return self
+                    .resolve_download_via_open_only(
+                        &open,
+                        pick_code,
+                        &norm_ua,
+                        priority,
+                        req.force_refresh,
+                    )
+                    .await;
+            }
             return Err(HexError::NotFound("no enabled 115 accounts in pool".into()));
         }
-        let norm_ua = normalize_ua(eff_ua);
 
         // 1. Cross-account Instant Transfer (V2 4-tier guest routing) when enabled and permitted.
         let mode = self.transfer_mode.read().clone();
@@ -2863,6 +2920,7 @@ impl Pool115 {
                 let default_cache_ttl = *self.default_cache_ttl.read();
                 let protect_ttl = *self.last_issued_protection_ttl.read();
                 let entry_clone = entry.clone();
+                let matched_open = self.matched_open_client(entry);
                 let cache_key_clone = cache_key;
 
                 tokio::spawn(async move {
@@ -2871,15 +2929,68 @@ impl Pool115 {
                         key: cache_key_clone.clone(),
                         gen_id,
                     };
-                    let outcome = tokio::time::timeout(
-                        SINGLEFLIGHT_TIMEOUT,
-                        entry_clone.driver.resolve_download_with_priority(
-                            &eff_pc,
-                            &ua_clone,
-                            priority,
-                        ),
-                    )
-                    .await;
+                    let (outcome, used_open) = if let Some(open) = matched_open {
+                        match tokio::time::timeout(
+                            SINGLEFLIGHT_TIMEOUT,
+                            open.download_url_with_priority(&eff_pc, &ua_clone, priority),
+                        )
+                        .await
+                        {
+                            Ok(Ok(info)) => (Ok(Ok(info)), true),
+                            Ok(Err(err))
+                                if matches!(
+                                    err,
+                                    HexError::NotFound(_) | HexError::InvalidInput(_)
+                                ) =>
+                            {
+                                (Ok(Err(err)), true)
+                            }
+                            Ok(Err(open_err)) => {
+                                tracing::warn!(
+                                    account = %entry_clone.name,
+                                    error = %open_err,
+                                    "UID-matched Open115 download_url failed; falling back to Cookie driver"
+                                );
+                                (
+                                    tokio::time::timeout(
+                                        SINGLEFLIGHT_TIMEOUT,
+                                        entry_clone.driver.resolve_download_with_priority(
+                                            &eff_pc,
+                                            &ua_clone,
+                                            priority,
+                                        ),
+                                    )
+                                    .await,
+                                    false,
+                                )
+                            }
+                            Err(_) => (
+                                tokio::time::timeout(
+                                    SINGLEFLIGHT_TIMEOUT,
+                                    entry_clone.driver.resolve_download_with_priority(
+                                        &eff_pc,
+                                        &ua_clone,
+                                        priority,
+                                    ),
+                                )
+                                .await,
+                                false,
+                            ),
+                        }
+                    } else {
+                        (
+                            tokio::time::timeout(
+                                SINGLEFLIGHT_TIMEOUT,
+                                entry_clone.driver.resolve_download_with_priority(
+                                    &eff_pc,
+                                    &ua_clone,
+                                    priority,
+                                ),
+                            )
+                            .await,
+                            false,
+                        )
+                    };
                     match outcome {
                         Ok(Ok(info)) => {
                             let now_inst = Instant::now();
@@ -2899,20 +3010,29 @@ impl Pool115 {
                             } else {
                                 base_ttl
                             };
+                            let base_trace = if used_open {
+                                format!("pool:{}:open115", entry_clone.name)
+                            } else {
+                                format!("pool:{}", entry_clone.name)
+                            };
                             let trace = match trace_clone {
                                 Some(t) => t,
                                 None if unchanged => {
-                                    format!("pool:{} (refresh unchanged)", entry_clone.name)
+                                    format!("{base_trace} (refresh unchanged)")
                                 }
-                                None if is_swr => format!("pool:{} (swr)", entry_clone.name),
-                                None => format!("pool:{}", entry_clone.name),
+                                None if is_swr => format!("{base_trace} (swr)"),
+                                None => base_trace,
                             };
                             let resolution = StreamResolution {
                                 url: info.url.clone(),
                                 file_name: info.file_name,
                                 pick_code: eff_pc,
                                 account_name: entry_clone.name.clone(),
-                                driver_type: "115".to_owned(),
+                                driver_type: if used_open {
+                                    "115open".to_owned()
+                                } else {
+                                    "115".to_owned()
+                                },
                                 cache_hit: false,
                                 trace,
                                 headers: info.headers,
@@ -2997,6 +3117,242 @@ impl Pool115 {
         }
     }
 
+    async fn resolve_download_via_open_only(
+        &self,
+        open: &Arc<Open115Client>,
+        pick_code: &str,
+        norm_ua: &str,
+        priority: RequestPriority,
+        force_refresh: bool,
+    ) -> Result<StreamResolution> {
+        let acct_name = if !open.account_name().trim().is_empty() {
+            open.account_name().trim().to_owned()
+        } else {
+            open.quota_key()
+        };
+        let cache_key = direct_cache_key(&format!("open115:{acct_name}"), pick_code, norm_ua);
+        let now_inst = Instant::now();
+
+        if force_refresh {
+            let protect_ttl = *self.last_issued_protection_ttl.read();
+            if !protect_ttl.is_zero()
+                && let Some(rec) = self.last_issued_urls.get(&cache_key)
+                && now_inst < rec.expires_at
+                && now_inst.saturating_duration_since(rec.issued_at) < protect_ttl
+            {
+                let mut res = rec.resolution.clone();
+                res.cache_hit = true;
+                if !res.trace.contains("5s-protected") {
+                    res.trace = format!("{} (5s-protected)", res.trace);
+                }
+                self.routing_counters
+                    .last_issued_protection_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(res);
+            }
+        }
+
+        if !force_refresh
+            && let Some(cached) = self.url_cache.get(&cache_key)
+            && now_inst < cached.expires_at
+        {
+            let mut res = cached.resolution.clone();
+            res.cache_hit = true;
+            self.routing_counters
+                .url_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(res);
+        }
+
+        let mut rx = match self.inflight.entry(cache_key.clone()) {
+            Entry::Occupied(occ) => {
+                let rx = occ.get().1.subscribe();
+                drop(occ);
+                rx
+            }
+            Entry::Vacant(vac) => {
+                let (tx, rx) = broadcast::channel(32);
+                let gen_id = self.inflight_gen.fetch_add(1, Ordering::Relaxed);
+                let _ = vac.insert((gen_id, tx.clone()));
+
+                let previous_url = self.last_issued_url(&cache_key);
+                let inflight_map = self.inflight.clone();
+                let url_cache = self.url_cache.clone();
+                let last_issued_urls = self.last_issued_urls.clone();
+                let default_cache_ttl = *self.default_cache_ttl.read();
+                let protect_ttl = *self.last_issued_protection_ttl.read();
+                let open_clone = open.clone();
+                let eff_pc = pick_code.to_owned();
+                let ua_clone = norm_ua.to_owned();
+                let cache_key_clone = cache_key.clone();
+                let acct_clone = acct_name.clone();
+
+                tokio::spawn(async move {
+                    let _guard = InflightGuard {
+                        map: inflight_map,
+                        key: cache_key_clone.clone(),
+                        gen_id,
+                    };
+                    let outcome = tokio::time::timeout(
+                        SINGLEFLIGHT_TIMEOUT,
+                        open_clone.download_url_with_priority(&eff_pc, &ua_clone, priority),
+                    )
+                    .await;
+                    match outcome {
+                        Ok(Ok(info)) => {
+                            let now_inst = Instant::now();
+                            let unchanged = force_refresh
+                                && previous_url
+                                    .as_deref()
+                                    .is_some_and(|prev| prev == info.url);
+                            let base_ttl = compute_safe_cache_ttl(&info.url, default_cache_ttl);
+                            let ttl = if unchanged {
+                                protect_ttl.max(Duration::from_secs(1)).min(base_ttl)
+                            } else {
+                                base_ttl
+                            };
+                            let trace = if unchanged {
+                                format!("open115:{acct_clone} (refresh unchanged)")
+                            } else {
+                                format!("open115:{acct_clone}")
+                            };
+                            let resolution = StreamResolution {
+                                url: info.url.clone(),
+                                file_name: info.file_name,
+                                pick_code: eff_pc,
+                                account_name: acct_clone.clone(),
+                                driver_type: "115open".to_owned(),
+                                cache_hit: false,
+                                trace,
+                                headers: info.headers,
+                            };
+                            evict_url_cache_if_full(&url_cache);
+                            let now_utc = Utc::now();
+                            let ttl_secs = ttl.as_secs();
+                            url_cache.insert(
+                                cache_key_clone.clone(),
+                                CachedDownload {
+                                    resolution: resolution.clone(),
+                                    user_agent: ua_clone,
+                                    created_at: now_inst,
+                                    created_at_utc: now_utc,
+                                    expires_at_utc: now_utc
+                                        + chrono::Duration::seconds(ttl_secs as i64),
+                                    ttl_seconds: ttl_secs,
+                                    expires_at: now_inst + ttl,
+                                },
+                            );
+                            if last_issued_urls.len() >= MAX_CACHE_ENTRIES {
+                                last_issued_urls.retain(|_, v| now_inst < v.expires_at);
+                            }
+                            let retention = base_ttl.max(LAST_ISSUED_STALE_WINDOW);
+                            last_issued_urls.insert(
+                                cache_key_clone,
+                                LastIssuedUrlRecord {
+                                    url: info.url,
+                                    resolution: resolution.clone(),
+                                    account_name: acct_clone,
+                                    issued_at: now_inst,
+                                    expires_at: now_inst + retention,
+                                    stale_until: unchanged
+                                        .then_some(now_inst + LAST_ISSUED_STALE_WINDOW),
+                                },
+                            );
+                            let _ = tx.send(Ok(resolution));
+                        }
+                        Ok(Err(err)) => {
+                            let not_found = matches!(err, HexError::NotFound(_));
+                            let _ = tx.send(Err(InflightErr {
+                                message: err.to_string(),
+                                failover_eligible: false,
+                                not_found,
+                            }));
+                        }
+                        Err(_) => {
+                            let _ = tx.send(Err(InflightErr {
+                                message: "115 open singleflight resolve timed out".into(),
+                                failover_eligible: false,
+                                not_found: false,
+                            }));
+                        }
+                    }
+                });
+                rx
+            }
+        };
+
+        match rx.recv().await {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(err)) => {
+                if err.not_found {
+                    Err(HexError::NotFound(err.message))
+                } else {
+                    Err(HexError::Other(err.message))
+                }
+            }
+            Err(_) => Err(HexError::Other(
+                "115 open singleflight leader channel closed".into(),
+            )),
+        }
+    }
+
+    async fn walk_file_by_path_via_open(open: &Open115Client, norm_path: &str) -> Result<VfsFile> {
+        let parts: Vec<&str> = norm_path
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Err(HexError::InvalidInput("empty 115 path".into()));
+        }
+        let mut cur_id = "0".to_owned();
+        let mut last: Option<VfsFile> = None;
+        for (idx, seg) in parts.iter().enumerate() {
+            let is_last = idx + 1 == parts.len();
+            const PAGE_LIMIT: usize = 1000;
+            let mut offset = 0usize;
+            let mut matched: Option<VfsFile> = None;
+            let mut ci_matched: Option<VfsFile> = None;
+            loop {
+                let page = open
+                    .list_files_with_priority(
+                        &cur_id,
+                        offset,
+                        PAGE_LIMIT,
+                        RequestPriority::Foreground,
+                    )
+                    .await?;
+                let got = page.len();
+                for item in page {
+                    let kind_ok = if is_last { !item.is_dir } else { item.is_dir };
+                    if !kind_ok {
+                        continue;
+                    }
+                    if item.name == *seg {
+                        matched = Some(item);
+                        break;
+                    }
+                    if ci_matched.is_none() && item.name.eq_ignore_ascii_case(seg) {
+                        ci_matched = Some(item);
+                    }
+                }
+                if matched.is_some() || got < PAGE_LIMIT {
+                    break;
+                }
+                offset += got;
+            }
+            let found = matched.or(ci_matched).ok_or_else(|| {
+                HexError::NotFound(format!("115 open path not found: {seg} in {norm_path}"))
+            })?;
+            cur_id = found.id.clone();
+            last = Some(found);
+        }
+        let mut file = last
+            .ok_or_else(|| HexError::NotFound(format!("115 open path not found: {norm_path}")))?;
+        file.path = norm_path.to_owned();
+        Ok(file)
+    }
+
     /// Path-based 115 stream resolution when `path_pickcode` SQLite cache missed.
     pub async fn resolve_path_stream(
         &self,
@@ -3022,9 +3378,64 @@ impl Pool115 {
         }
 
         let sticky_key = route_ctx.sticky_key(&req.client_ip);
-        let entry = self
-            .pick_entry(&sticky_key)
-            .ok_or_else(|| HexError::NotFound("no enabled 115 accounts in pool".into()))?;
+        let entry_opt = self.pick_entry(&sticky_key);
+        if entry_opt.is_none() {
+            let open = self
+                .primary_open_client()
+                .ok_or_else(|| HexError::NotFound("no enabled 115 accounts in pool".into()))?;
+            let acct_name = if !open.account_name().trim().is_empty() {
+                open.account_name().trim().to_owned()
+            } else {
+                open.quota_key()
+            };
+            let lookup_key = format!("open115:{acct_name}|{norm_path}");
+            let now = Instant::now();
+            if !req.force_refresh
+                && let Some(neg) = self.path_failure_cache.get(&lookup_key)
+            {
+                if now < *neg.value() {
+                    return Err(HexError::NotFound(format!(
+                        "115 open path not found (cached): {norm_path}"
+                    )));
+                }
+                drop(neg);
+                self.path_failure_cache.remove(&lookup_key);
+            }
+            let file = match Self::walk_file_by_path_via_open(&open, &norm_path).await {
+                Ok(f) => {
+                    self.path_failure_cache.remove(&lookup_key);
+                    f
+                }
+                Err(err) => {
+                    if matches!(err, HexError::NotFound(_)) {
+                        let now = Instant::now();
+                        if self.path_failure_cache.len() >= MAX_PATH_FAILURE_ENTRIES {
+                            self.path_failure_cache.retain(|_, exp| now < *exp);
+                        }
+                        self.path_failure_cache
+                            .insert(lookup_key, now + PATH_FAILURE_CACHE_TTL);
+                    }
+                    return Err(err);
+                }
+            };
+            if file.pick_code.trim().is_empty() {
+                return Err(HexError::NotFound(format!(
+                    "115 open file has empty pick_code: {norm_path}"
+                )));
+            }
+            let stream_req = StreamRequest {
+                path: norm_path,
+                pick_code: Some(file.pick_code.clone()),
+                user_agent: route_ctx.effective_user_agent(&req.user_agent).to_owned(),
+                client_ip: route_ctx.effective_client_ip(&req.client_ip).to_owned(),
+                force_refresh: req.force_refresh,
+            };
+            let res = self
+                .resolve_download_with_context(&stream_req, route_ctx)
+                .await?;
+            return Ok((res, Some(file)));
+        }
+        let entry = entry_opt.expect("checked is_some above");
         let lookup_key = format!("{}|{}", entry.name, norm_path);
 
         let now = Instant::now();
@@ -4248,7 +4659,8 @@ mod tests {
         let names: Vec<&str> = plan.guest_candidates.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, vec!["guest-g2", "guest-g1"]);
 
-        // Multi-group conflict: `g-allow` (fallback_main) + `g-strict` (strict_no_main) => strictest wins!
+        // Multi-group conflict (Go `redir302_config.go` parity):
+        // `g-allow` (fallback_main) + `g-strict` (strict_no_main) => `fallback_main` wins!
         let ctx_conflict = PlaybackRouteContext {
             emby_user_id: "u-conflict".into(),
             emby_group_id: "g-allow".into(),
@@ -4259,13 +4671,27 @@ mod tests {
             &ctx_conflict,
             &["g-strict".to_owned()],
         );
-        assert!(plan_conflict.strict_no_main);
+        assert!(!plan_conflict.strict_no_main);
         assert_eq!(
             plan_conflict.decision,
+            PlaybackRouteDecision::FallbackMain
+        );
+
+        // Single strict group without any `fallback_main` group still enforces `strict_no_main`!
+        let ctx_only_strict = PlaybackRouteContext {
+            emby_user_id: "u-only-strict".into(),
+            emby_group_id: "g-strict".into(),
+            client_ip: "10.0.1.3".into(),
+            ..Default::default()
+        };
+        let plan_only_strict = pool.plan_playback_route(&ctx_only_strict);
+        assert!(plan_only_strict.strict_no_main);
+        assert_eq!(
+            plan_only_strict.decision,
             PlaybackRouteDecision::RejectedStrictNoMain
         );
 
-        // Multi-group conflict: `g-direct` (direct main) + `g-strict` (strict_no_main) => strictest wins!
+        // Multi-group conflict (Go parity): `g-direct` (direct main) + `g-strict` => direct main wins!
         let ctx_direct = PlaybackRouteContext {
             emby_user_id: "u-dir".into(),
             emby_group_id: "g-direct".into(),
@@ -4281,7 +4707,7 @@ mod tests {
         );
         assert_eq!(
             plan_direct_strict.decision,
-            PlaybackRouteDecision::RejectedStrictNoMain
+            PlaybackRouteDecision::DirectMainWhitelist
         );
     }
 
@@ -4717,5 +5143,119 @@ mod tests {
 
         proxy_srv.abort();
         direct_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn open115_uid_matched_prefers_open_and_open_only_resolves_pickcode_and_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let downurl_hits = Arc::new(AtomicUsize::new(0));
+        let downurl_hits_srv = downurl_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = downurl_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/open/ufile/downurl") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        r#"{"state":true,"code":0,"data":{"f1":{"file_name":"Demo.mkv","file_size":4096,"pick_code":"pc_open_1","url":{"url":"https://cdn.open115.test/Demo.mkv"}}}}"#
+                    } else if first_line.contains("/open/ufile/files")
+                        && first_line.contains("cid=0")
+                    {
+                        r#"{"state":true,"code":0,"data":[{"fid":"dir_movies","fn":"Movies","fc":"0","pc":"pc_dir"}]}"#
+                    } else if first_line.contains("/open/ufile/files")
+                        && first_line.contains("cid=dir_movies")
+                    {
+                        r#"{"state":true,"code":0,"data":[{"fid":"file_demo","fn":"Demo.mkv","fc":"1","fs":4096,"pc":"pc_open_1"}]}"#
+                    } else {
+                        r#"{"state":false,"code":404,"message":"not found"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let open_matched = Arc::new(
+            Open115Client::new("tok-open", "ref-open")
+                .unwrap()
+                .with_account_name("OpenMain")
+                .with_user_id("778899")
+                .with_base_urls(&base, &base, &base),
+        );
+
+        // 1. Cookie + UID-matched Open115 => 302 pool prefers Open115 directly!
+        let dual_pool = Pool115::new(AccountBudgetRegistry::new());
+        dual_pool
+            .sync_cookies_config(
+                &CookiesConfig {
+                    main_cookies: vec![CookieAccount {
+                        name: "MainCookie".into(),
+                        enabled: true,
+                        cookie: "UID=778899_A1_1; CID=c1; SEID=s1".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        dual_pool.set_open_clients(vec![open_matched.clone()]);
+
+        let res_dual = dual_pool
+            .resolve_stream(&StreamRequest {
+                path: String::new(),
+                pick_code: Some("pc_open_1".into()),
+                user_agent: "Infuse/7.7".into(),
+                client_ip: "10.0.0.1".into(),
+                force_refresh: false,
+            })
+            .await
+            .expect("UID-matched Open115 must resolve 302 without touching Cookie API");
+        assert_eq!(res_dual.url, "https://cdn.open115.test/Demo.mkv");
+        assert_eq!(res_dual.driver_type, "115open");
+        assert!(res_dual.trace.contains("open115"));
+        assert!(downurl_hits.load(Ordering::SeqCst) >= 1);
+
+        // 2. Open115-only pool (zero Cookie accounts) => resolves both pick_code and cold path!
+        let open_only_pool = Pool115::new(AccountBudgetRegistry::new());
+        open_only_pool.set_open_clients(vec![open_matched]);
+        assert!(open_only_pool.has_any_driver());
+        assert!(open_only_pool.primary_driver().is_none());
+
+        let (res_path, maybe_file) = open_only_pool
+            .resolve_path_stream(&StreamRequest {
+                path: "/Movies/Demo.mkv".into(),
+                pick_code: None,
+                user_agent: "Infuse/7.7".into(),
+                client_ip: "10.0.0.2".into(),
+                force_refresh: false,
+            })
+            .await
+            .expect("Open115-only pool must resolve cold path + download URL");
+        assert_eq!(res_path.url, "https://cdn.open115.test/Demo.mkv");
+        assert_eq!(res_path.driver_type, "115open");
+        assert_eq!(res_path.account_name, "OpenMain");
+        assert_eq!(
+            maybe_file.as_ref().map(|f| f.pick_code.as_str()),
+            Some("pc_open_1")
+        );
+
+        srv.abort();
     }
 }

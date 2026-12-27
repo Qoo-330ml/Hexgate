@@ -37,7 +37,9 @@ use parking_lot::Mutex;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::io::ReaderStream;
 use tracing::warn;
 
 use crate::auth::{
@@ -819,7 +821,7 @@ fn select_non115_storage_name(
     requested_storage: &str,
     emby_user_id: &str,
 ) -> String {
-    let req = requested_storage.trim();
+    let req = hexgate_services::normalize_storage_id(requested_storage).trim();
     if req.is_empty() {
         return "115".to_owned();
     }
@@ -829,7 +831,7 @@ fn select_non115_storage_name(
     if req.contains(',') {
         let candidates: Vec<String> = req
             .split(',')
-            .map(str::trim)
+            .map(|s| hexgate_services::normalize_storage_id(s).trim())
             .filter(|s| !s.is_empty() && state.drivers.get(s).is_some())
             .map(str::to_owned)
             .collect();
@@ -984,6 +986,161 @@ fn insert_non115_cache(
     );
 }
 
+/// Normalize a non-115 storage stream path preserving Go `id:<fileId>` prefixes without
+/// prepending a leading `/` (handles both raw `id:123` and HMAC-normalized `/id:123`).
+pub(crate) fn normalize_storage_stream_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = trimmed.trim_start_matches('/');
+    if stripped.len() >= 3 && stripped[..3].eq_ignore_ascii_case("id:") {
+        return format!("id:{}", stripped[3..].trim());
+    }
+    hexgate_core::normalize_cloud_path(trimmed)
+}
+
+fn infer_media_content_type(file_name: &str) -> &'static str {
+    let lower = file_name.trim().to_ascii_lowercase();
+    if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
+        "video/mp4"
+    } else if lower.ends_with(".mkv") {
+        "video/x-matroska"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".ts") || lower.ends_with(".m2ts") {
+        "video/mp2t"
+    } else if lower.ends_with(".mov") {
+        "video/quicktime"
+    } else if lower.ends_with(".avi") {
+        "video/x-msvideo"
+    } else if lower.ends_with(".flv") {
+        "video/x-flv"
+    } else if lower.ends_with(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".flac") {
+        "audio/flac"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
+    } else if lower.ends_with(".srt") {
+        "application/x-subrip; charset=utf-8"
+    } else if lower.ends_with(".ass") || lower.ends_with(".ssa") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Stream a local `file://` path resolved by `LocalFsDriver` directly over HTTP with full
+/// `Range` / `206 Partial Content` / `416` / `HEAD` support instead of emitting an unusable
+/// `Location: file:///...` 302 redirect.
+async fn serve_local_file_stream(
+    file_url: &str,
+    file_name: &str,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Response {
+    let local_path = Url::parse(file_url)
+        .ok()
+        .and_then(|u| u.to_file_path().ok())
+        .or_else(|| {
+            file_url
+                .strip_prefix("file://")
+                .map(|raw| PathBuf::from(urlencoding::decode(raw).map(|s| s.into_owned()).unwrap_or_else(|_| raw.to_owned())))
+        });
+    let Some(path) = local_path else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid local file url" })),
+        )
+            .into_response();
+    };
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("local file not found: {}", path.display()) })),
+            )
+                .into_response();
+        }
+    };
+    let total = match file.metadata().await {
+        Ok(m) if m.is_file() => m.len(),
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("local target is not a file: {}", path.display()) })),
+            )
+                .into_response();
+        }
+    };
+
+    let effective_name = if !file_name.trim().is_empty() {
+        file_name.trim().to_owned()
+    } else {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "media".to_owned())
+    };
+    let content_type = infer_media_content_type(&effective_name);
+    let content_disp = build_content_disposition(&effective_name);
+
+    let range_res = headers
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| parse_single_byte_range(raw, total))
+        .unwrap_or(ParsedByteRange::Ignore);
+
+    match range_res {
+        ParsedByteRange::Unsatisfiable => Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(CONTENT_RANGE, format!("bytes */{total}"))
+            .header(ACCEPT_RANGES, "bytes")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response()),
+        ParsedByteRange::Range(start, end) => {
+            let slice_len = end - start + 1;
+            let resp = Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_TYPE, content_type)
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CACHE_CONTROL, "no-store")
+                .header(CONTENT_DISPOSITION, content_disp)
+                .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                .header(CONTENT_LENGTH, slice_len.to_string());
+            if *method == Method::HEAD {
+                resp.body(Body::empty())
+            } else {
+                if file.seek(SeekFrom::Start(start)).await.is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                let stream = ReaderStream::new(file.take(slice_len));
+                resp.body(Body::from_stream(stream))
+            }
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        ParsedByteRange::Ignore => {
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, content_type)
+                .header(ACCEPT_RANGES, "bytes")
+                .header(CACHE_CONTROL, "no-store")
+                .header(CONTENT_DISPOSITION, content_disp)
+                .header(CONTENT_LENGTH, total.to_string());
+            if *method == Method::HEAD {
+                resp.body(Body::empty())
+            } else {
+                let stream = ReaderStream::new(file);
+                resp.body(Body::from_stream(stream))
+            }
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
 pub(crate) async fn resolve_source_with_context(
     state: &AppState,
     storage: &str,
@@ -1008,7 +1165,10 @@ pub(crate) async fn resolve_source_with_context(
     };
     let all_groups = effective_ctx.group_ids();
 
-    let is_115 = storage.is_empty() || storage.eq_ignore_ascii_case("115");
+    let is_115 = storage.is_empty()
+        || storage.eq_ignore_ascii_case("115")
+        || storage.eq_ignore_ascii_case("115open")
+        || storage.eq_ignore_ascii_case("dual115");
 
     // P0 #15: Use real SQLite binding generation high-water mark instead of hardcoded `0`.
     let binding_gen = if is_115 && !path.is_empty() {
@@ -1065,7 +1225,9 @@ pub(crate) async fn resolve_source_with_context(
     }
 
     // 1b. Cold 115 path miss: use `Pool115::resolve_path_stream_with_context` with full multi-group ctx
-    if is_115 && !path.is_empty() && state.pool115.primary_driver().is_some() {
+    //     (supports both Cookie drivers and Open115-only configs via `has_any_driver()`).
+    //     If `pool115` has no drivers, fall through to step 2 so custom/registered `"115"` VFS drivers still work.
+    if is_115 && !path.is_empty() && state.pool115.has_any_driver() {
         let normalized = hexgate_core::normalize_cloud_path(path);
         let req = StreamRequest {
             path: normalized.clone(),
@@ -1109,7 +1271,7 @@ pub(crate) async fn resolve_source_with_context(
     let selected_storage =
         select_non115_storage_name(state, storage, &effective_ctx.emby_user_id);
     let driver_name = selected_storage.as_str();
-    let normalized = hexgate_core::normalize_cloud_path(path);
+    let normalized = normalize_storage_stream_path(path);
     let ua_key = user_agent.trim();
     let cache_key = format!("{driver_name}|{normalized}|{ua_key}");
 
@@ -1206,55 +1368,114 @@ pub(crate) async fn resolve_source_with_context(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
 
-    let file = {
-        let trimmed = normalized.trim_end_matches('/');
-        let resolved_via_parent = if let Some((parent_raw, file_name)) = trimmed.rsplit_once('/')
-            && !file_name.is_empty()
-        {
-            let parent_path = if parent_raw.is_empty() {
-                "/"
-            } else {
-                parent_raw
-            };
-            if let Ok(parent_dir) = driver.get_dir_by_path(parent_path).await
-                && let Ok(entries) = driver.list_dir(&parent_dir.id).await
-            {
-                entries
-                    .into_iter()
-                    .find(|e| !e.is_dir && e.name == file_name)
-            } else {
-                None
-            }
+    let (dl, resolved_file_name, resolved_pick_code) = if normalized.starts_with("id:") {
+        // Go parity (`redir302_storage.go`): direct `id:<fileId>` reference bypasses path walking
+        // and directory listing completely, calling `resolve_download` directly.
+        let dl = driver
+            .resolve_download(&normalized, &user_agent)
+            .await
+            .map_err(|e| match e {
+                hexgate_core::HexError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+                hexgate_core::HexError::RateLimited(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
+                other => (StatusCode::BAD_GATEWAY, other.to_string()),
+            })?;
+        let fname = dl.file_name.clone();
+        let pc = if dl.pick_code.is_empty() {
+            normalized.clone()
         } else {
-            None
+            dl.pick_code.clone()
         };
-        match resolved_via_parent {
-            Some(found) => found,
-            None => driver
-                .get_dir_by_path(&normalized)
-                .await
-                .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?,
-        }
-    };
-
-    let target_key = if file.pick_code.is_empty() {
-        file.id.as_str()
+        (dl, fname, pc)
     } else {
-        file.pick_code.as_str()
+        // Fast path first: stat/walk direct path via `get_dir_by_path` (avoids wasteful full
+        // `list_dir` pagination on OpenList, WebDAV, Local, and cached cloud paths). Only fall
+        // back to parent search/listing if direct lookup fails or returns a directory.
+        let direct_file = match driver.get_dir_by_path(&normalized).await {
+            Ok(f) if !f.is_dir => Some(f),
+            _ => None,
+        };
+        let file = match direct_file {
+            Some(found) => found,
+            None => {
+                let trimmed = normalized.trim_end_matches('/');
+                let resolved_via_parent = if let Some((parent_raw, file_name)) =
+                    trimmed.rsplit_once('/')
+                    && !file_name.is_empty()
+                {
+                    let parent_path = if parent_raw.is_empty() {
+                        "/"
+                    } else {
+                        parent_raw
+                    };
+                    if let Ok(parent_dir) = driver.get_dir_by_path(parent_path).await {
+                        if let Ok(Some(found)) =
+                            driver.search_file_in_dir(&parent_dir.id, file_name).await
+                            && !found.is_dir
+                        {
+                            Some(found)
+                        } else if let Ok(entries) = driver.list_dir(&parent_dir.id).await {
+                            let mut ci_match = None;
+                            let mut exact = None;
+                            for entry in entries {
+                                if entry.is_dir {
+                                    continue;
+                                }
+                                if entry.name == file_name {
+                                    exact = Some(entry);
+                                    break;
+                                }
+                                if ci_match.is_none() && entry.name.eq_ignore_ascii_case(file_name)
+                                {
+                                    ci_match = Some(entry);
+                                }
+                            }
+                            exact.or(ci_match)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match resolved_via_parent {
+                    Some(found) => found,
+                    None => {
+                        return Err((
+                            StatusCode::NOT_FOUND,
+                            format!("storage file not found: {normalized}"),
+                        ));
+                    }
+                }
+            }
+        };
+
+        let target_key = if file.pick_code.is_empty() {
+            file.id.as_str()
+        } else {
+            file.pick_code.as_str()
+        };
+        let dl = driver
+            .resolve_download(target_key, &user_agent)
+            .await
+            .map_err(|e| match e {
+                hexgate_core::HexError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+                hexgate_core::HexError::RateLimited(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
+                other => (StatusCode::BAD_GATEWAY, other.to_string()),
+            })?;
+        let fname = if dl.file_name.is_empty() {
+            file.name
+        } else {
+            dl.file_name.clone()
+        };
+        (dl, fname, file.pick_code)
     };
-    let dl = driver
-        .resolve_download(target_key, &user_agent)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
 
     let resolution = StreamResolution {
         url: dl.url,
-        file_name: if dl.file_name.is_empty() {
-            file.name
-        } else {
-            dl.file_name
-        },
-        pick_code: file.pick_code,
+        file_name: resolved_file_name,
+        pick_code: resolved_pick_code,
         account_name: driver.account_name().to_owned(),
         driver_type: driver.kind().as_str().to_owned(),
         cache_hit: false,
@@ -1385,19 +1606,57 @@ fn rejection_to_response(rej: PlaybackAuthRejection) -> Response {
     }
 }
 
+/// Shared expired/banned stream responder: attempts fast cloud 115 expired-notice URL resolution
+/// (returning 302 redirect when available) and falls back cleanly to local Range-capable MP4.
+pub(crate) async fn expired_notice_stream_response(
+    state: AppState,
+    method: Method,
+    headers: HeaderMap,
+    client_ip: &str,
+    peer_ip: Option<IpAddr>,
+) -> Response {
+    let (notice_url, notice_file_name) =
+        crate::emby_proxy::resolve_expired_notice_url_for_request(&state, &headers, client_ip, peer_ip)
+            .await;
+    if (notice_url.starts_with("http://") || notice_url.starts_with("https://"))
+        && !notice_url
+            .trim_end_matches('/')
+            .ends_with("/hexgate/expired-notice.mp4")
+    {
+        let mut resp = StatusCode::FOUND.into_response();
+        if let Ok(loc) = HeaderValue::from_str(&notice_url) {
+            resp.headers_mut().insert(LOCATION, loc);
+        }
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        resp.headers_mut()
+            .insert(VARY, HeaderValue::from_static("User-Agent"));
+        if !notice_file_name.trim().is_empty()
+            && let Ok(cd) = HeaderValue::from_str(&build_content_disposition(&notice_file_name))
+        {
+            resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
+        }
+        return resp;
+    }
+    serve_expired_notice(State(state), method, headers).await
+}
+
 /// Convert a playback auth rejection on streaming endpoints (`/strm/api/302`, `/d/*`) into either
-/// the Range-capable `expired_notice.mp4` video (for expired/banned users when enabled) or 401/403 JSON.
+/// the cloud 115 / local Range-capable `expired_notice.mp4` video (for expired/banned users when enabled) or 401/403 JSON.
 async fn stream_rejection_to_response(
     state: AppState,
     method: Method,
     headers: HeaderMap,
+    peer_ip: Option<IpAddr>,
     rej: PlaybackAuthRejection,
 ) -> Response {
     match rej {
         PlaybackAuthRejection::Expired { .. } | PlaybackAuthRejection::Banned { .. }
             if is_expired_notice_enabled(&state) =>
         {
-            serve_expired_notice(State(state), method, headers).await
+            let trusted = state.config.read().system.trusted_proxies.clone();
+            let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
+            expired_notice_stream_response(state, method, headers, &client_ip, peer_ip).await
         }
         other => rejection_to_response(other),
     }
@@ -1665,6 +1924,10 @@ pub(crate) async fn serve_resolved_playback(
         }),
     );
 
+    if res.url.starts_with("file://") {
+        return serve_local_file_stream(&res.url, &res.file_name, method, headers).await;
+    }
+
     if should_proxy_stream(state, storage, &res, &user_agent) {
         let st_clone = state.clone();
         let storage_owned = storage.to_owned();
@@ -1734,7 +1997,7 @@ pub async fn redirect_by_pickcode(
     .await
     {
         Ok(id) => id,
-        Err(rej) => return stream_rejection_to_response(state, method, headers, rej).await,
+        Err(rej) => return stream_rejection_to_response(state, method, headers, peer_ip, rej).await,
     };
     let trusted = state.config.read().system.trusted_proxies.clone();
     let client_ip = extract_client_ip(peer_ip, &headers, &trusted);
@@ -1786,7 +2049,7 @@ pub async fn redirect_by_storage_path(
     .await
     {
         Ok(id) => id,
-        Err(rej) => return stream_rejection_to_response(state, method, headers, rej).await,
+        Err(rej) => return stream_rejection_to_response(state, method, headers, peer_ip, rej).await,
     };
     let effective_path = identity
         .normalized_path
@@ -1846,7 +2109,7 @@ pub async fn redirect_legacy_strm_302(
     .await
     {
         Ok(id) => id,
-        Err(rej) => return stream_rejection_to_response(state, method, headers, rej).await,
+        Err(rej) => return stream_rejection_to_response(state, method, headers, peer_ip, rej).await,
     };
 
     let effective_path = identity
@@ -1990,10 +2253,9 @@ pub async fn resolve_cloud_hls(
             .into_response();
     };
 
-    // P1-10: Delegate to `state.build_open115_client` so proxy, shared QPS pacer, daily budget,
-    // custom base URLs, and atomic account-matched token refresh persistence hook are wired
-    // without stale index writebacks or full config overwrites.
-    let client = match state.build_open115_client(&acc, &cfg_snapshot) {
+    // Reuse the shared live `Open115Client` so `DualDriver115`, `Pool115`, and HLS share one
+    // `TokenState` and one `refresh_lock` (preventing concurrent single-use refresh_token races).
+    let client = match state.get_or_build_open115_client(&acc, &cfg_snapshot) {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -3088,5 +3350,330 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(doc["url"], "https://cdn.norm.test/Movies/Test.mkv");
+    }
+
+    #[tokio::test]
+    async fn local_driver_streams_file_with_range_and_head_instead_of_file_302() {
+        let dir = tempfile::tempdir().unwrap();
+        let media_dir = dir.path().join("media");
+        std::fs::create_dir_all(media_dir.join("Movies")).unwrap();
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        std::fs::write(media_dir.join("Movies/Clip.mp4"), payload).unwrap();
+
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.drivers.register(
+            "local",
+            Arc::new(hexgate_drivers::LocalFsDriver::new("local", &media_dir)),
+        );
+
+        let identity = PlaybackAuthIdentity {
+            method: "test".into(),
+            emby_user_id: String::new(),
+            emby_user_name: String::new(),
+            emby_group_id: String::new(),
+            normalized_path: None,
+        };
+
+        // 1. Full GET -> 200 OK with exact bytes (NEVER 302 Location: file://...)
+        let resp_full = serve_resolved_playback(
+            &state,
+            "local",
+            "/Movies/Clip.mp4",
+            None,
+            &Method::GET,
+            &HeaderMap::new(),
+            "127.0.0.1",
+            &identity,
+            false,
+            "/d/local/Movies/Clip.mp4",
+        )
+        .await;
+        assert_eq!(resp_full.status(), StatusCode::OK);
+        assert!(resp_full.headers().get(LOCATION).is_none());
+        assert_eq!(
+            resp_full.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        let full_body = axum::body::to_bytes(resp_full.into_body(), 1024).await.unwrap();
+        assert_eq!(&full_body[..], payload);
+
+        // 2. Range GET -> 206 Partial Content
+        let mut range_hdrs = HeaderMap::new();
+        range_hdrs.insert(RANGE, HeaderValue::from_static("bytes=10-15"));
+        let resp_range = serve_resolved_playback(
+            &state,
+            "local",
+            "/Movies/Clip.mp4",
+            None,
+            &Method::GET,
+            &range_hdrs,
+            "127.0.0.1",
+            &identity,
+            false,
+            "/d/local/Movies/Clip.mp4",
+        )
+        .await;
+        assert_eq!(resp_range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp_range.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes 10-15/36")
+        );
+        let slice_body = axum::body::to_bytes(resp_range.into_body(), 1024).await.unwrap();
+        assert_eq!(&slice_body[..], b"abcdef");
+
+        // 3. HEAD -> 200 OK with empty body and Content-Length
+        let resp_head = serve_resolved_playback(
+            &state,
+            "local",
+            "/Movies/Clip.mp4",
+            None,
+            &Method::HEAD,
+            &HeaderMap::new(),
+            "127.0.0.1",
+            &identity,
+            false,
+            "/d/local/Movies/Clip.mp4",
+        )
+        .await;
+        assert_eq!(resp_head.status(), StatusCode::OK);
+        assert_eq!(
+            resp_head.headers().get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("36")
+        );
+        let head_body = axum::body::to_bytes(resp_head.into_body(), 1024).await.unwrap();
+        assert!(head_body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn non115_id_prefix_skips_listing_and_direct_path_avoids_parent_list_dir() {
+        use async_trait::async_trait;
+        use hexgate_core::{DownloadInfo, HexError, SpaceInfo, StorageDriver, VfsFile, VfsKind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDriver {
+            get_dir_calls: Arc<AtomicUsize>,
+            list_dir_calls: Arc<AtomicUsize>,
+            last_download_key: Arc<parking_lot::Mutex<String>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for CountingDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::Pan123
+            }
+            fn account_name(&self) -> &str {
+                "pan123-fast"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> hexgate_core::Result<VfsFile> {
+                self.get_dir_calls.fetch_add(1, Ordering::SeqCst);
+                if path == "/Movies/Fast.mkv" {
+                    Ok(VfsFile {
+                        id: "fid-fast".into(),
+                        name: "Fast.mkv".into(),
+                        path: path.into(),
+                        is_dir: false,
+                        pick_code: "fid-fast".into(),
+                        ..Default::default()
+                    })
+                } else {
+                    Err(HexError::NotFound(path.into()))
+                }
+            }
+            async fn list_dir(&self, _dir_id: &str) -> hexgate_core::Result<Vec<VfsFile>> {
+                self.list_dir_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            }
+            async fn resolve_download(
+                &self,
+                file_id: &str,
+                _ua: &str,
+            ) -> hexgate_core::Result<DownloadInfo> {
+                *self.last_download_key.lock() = file_id.to_owned();
+                Ok(DownloadInfo {
+                    url: format!("https://cdn.pan123.test/{file_id}"),
+                    file_name: "Fast.mkv".into(),
+                    file_size: 4096,
+                    pick_code: file_id.to_owned(),
+                    headers: HashMap::new(),
+                })
+            }
+            async fn space_info(&self) -> hexgate_core::Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _p: &str,
+                _m: Option<u8>,
+            ) -> hexgate_core::Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> hexgate_core::Result<String> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn move_files(&self, _t: &str, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn batch_rename(
+                &self,
+                _r: &HashMap<String, String>,
+            ) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn delete_files(&self, _f: &[String]) -> hexgate_core::Result<()> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn upload_file(
+                &self,
+                _l: &std::path::Path,
+                _r: &str,
+                _f: &str,
+            ) -> hexgate_core::Result<hexgate_core::UploadOutcome> {
+                Err(HexError::Unsupported("mock".into()))
+            }
+            async fn list_changes(
+                &self,
+                _l: usize,
+                _o: usize,
+            ) -> hexgate_core::Result<Vec<hexgate_core::BehaviorEvent>> {
+                Ok(vec![])
+            }
+        }
+
+        assert_eq!(normalize_storage_stream_path("id:98765"), "id:98765");
+        assert_eq!(normalize_storage_stream_path("/id:98765"), "id:98765");
+        assert_eq!(normalize_storage_stream_path("Movies/A.mkv"), "/Movies/A.mkv");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let get_dir_calls = Arc::new(AtomicUsize::new(0));
+        let list_dir_calls = Arc::new(AtomicUsize::new(0));
+        let last_download_key = Arc::new(parking_lot::Mutex::new(String::new()));
+        state.drivers.register(
+            "pan123",
+            Arc::new(CountingDriver {
+                get_dir_calls: get_dir_calls.clone(),
+                list_dir_calls: list_dir_calls.clone(),
+                last_download_key: last_download_key.clone(),
+            }),
+        );
+
+        let ctx = PlaybackRouteContext {
+            client_ip: "127.0.0.1".into(),
+            user_agent: "Infuse/7.7".into(),
+            ..Default::default()
+        };
+
+        // 1. Direct `id:` (even with leading `/` from HMAC normalization) bypasses get_dir_by_path & list_dir
+        let res_id = resolve_source_with_context(&state, "pan123", "/id:98765", None, &ctx, false)
+            .await
+            .expect("id: path must resolve directly");
+        assert_eq!(res_id.url, "https://cdn.pan123.test/id:98765");
+        assert_eq!(last_download_key.lock().as_str(), "id:98765");
+        assert_eq!(get_dir_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(list_dir_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Normal file path uses direct get_dir_by_path fast path with zero list_dir calls
+        let res_path =
+            resolve_source_with_context(&state, "pan123", "/Movies/Fast.mkv", None, &ctx, false)
+                .await
+                .expect("normal path must resolve cleanly");
+        assert_eq!(res_path.url, "https://cdn.pan123.test/fid-fast");
+        assert_eq!(get_dir_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(list_dir_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_notice_stream_response_redirects_to_cloud_115_when_resolved() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/open/ufile/downurl") {
+                        r#"{"state":true,"code":0,"data":{"f1":{"file_name":"账号过期提示.mp4","file_size":1024,"pick_code":"pc_notice","url":{"url":"https://cdn.115.test/expired_notice.mp4"}}}}"#
+                    } else if first_line.contains("cid=0") {
+                        r#"{"state":true,"code":0,"data":[{"fid":"dir_hg","fn":"Hexgate","fc":"0","pc":"pc_hg"}]}"#
+                    } else {
+                        r#"{"state":true,"code":0,"data":[{"fid":"f_notice","fn":"账号过期提示.mp4","fc":"1","fs":1024,"pc":"pc_notice"}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // 1. Without 115 accounts -> falls back cleanly to local embedded MP4 (200 OK)
+        let local_resp = expired_notice_stream_response(
+            state.clone(),
+            Method::GET,
+            HeaderMap::new(),
+            "127.0.0.1",
+            None,
+        )
+        .await;
+        assert_eq!(local_resp.status(), StatusCode::OK);
+        assert_eq!(
+            local_resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+
+        // 2. With Open115 resolving Hexgate/账号过期提示.mp4 -> 302 redirects to cloud URL
+        let base = format!("http://{addr}");
+        let open = Arc::new(
+            hexgate_p115::Open115Client::new("tok", "ref")
+                .unwrap()
+                .with_account_name("OpenNotice")
+                .with_base_urls(&base, &base, &base),
+        );
+        state.pool115.set_open_clients(vec![open]);
+
+        let cloud_resp = expired_notice_stream_response(
+            state,
+            Method::GET,
+            HeaderMap::new(),
+            "127.0.0.1",
+            None,
+        )
+        .await;
+        assert_eq!(cloud_resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            cloud_resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://cdn.115.test/expired_notice.mp4")
+        );
+
+        srv.abort();
     }
 }

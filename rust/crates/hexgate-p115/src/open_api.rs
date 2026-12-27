@@ -328,6 +328,11 @@ impl Open115Client {
         self
     }
 
+    /// Configured human-readable account name for this Open115 client (may be empty).
+    pub fn account_name(&self) -> &str {
+        &self.account_name
+    }
+
     /// Canonical quota/budget key for this Open115 client.
     pub fn quota_key(&self) -> String {
         if !self.quota_key.is_empty() {

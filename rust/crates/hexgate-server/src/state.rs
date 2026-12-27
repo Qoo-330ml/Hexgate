@@ -5116,6 +5116,113 @@ impl AppState {
             .map(|v| v.value().clone())
     }
 
+    /// Merge legacy `cfg.cookies` with enabled `cfg.plugins.instances` of type `"115"`/`"p115"`
+    /// (Go `redir302_config.go` parity: active 115 plugin instances participate in the 302 pool
+    /// with their configured role, daily_budget, and Emby user/group bindings).
+    fn effective_cookies_config_with_115_plugins(cfg: &HexgateConfig) -> hexgate_core::config::CookiesConfig {
+        let mut merged = cfg.cookies.clone();
+        let mut seen_names: HashSet<String> = merged
+            .main_cookies
+            .iter()
+            .chain(merged.guest_cookies.iter())
+            .filter(|a| a.enabled && !a.cookie.trim().is_empty())
+            .map(|a| a.name.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
+        let mut seen_cookies: HashSet<String> = merged
+            .main_cookies
+            .iter()
+            .chain(merged.guest_cookies.iter())
+            .filter(|a| a.enabled && !a.cookie.trim().is_empty())
+            .map(|a| a.cookie.trim().to_owned())
+            .collect();
+
+        for inst in cfg.plugins.instances.iter().filter(|i| i.enabled) {
+            let kind = inst.plugin_type.trim().to_ascii_lowercase();
+            if kind != "115" && kind != "p115" {
+                continue;
+            }
+            let raw_cookie = if !inst.token.trim().is_empty() {
+                inst.token.trim().to_owned()
+            } else {
+                yaml_extra_str(inst, "cookie")
+            };
+            if raw_cookie.is_empty() {
+                continue;
+            }
+            let name = if !inst.name.trim().is_empty() {
+                inst.name.trim().to_owned()
+            } else {
+                inst.id.trim().to_owned()
+            };
+            let name_key = name.to_ascii_lowercase();
+            if (!name_key.is_empty() && seen_names.contains(&name_key))
+                || seen_cookies.contains(&raw_cookie)
+            {
+                continue;
+            }
+            if !name_key.is_empty() {
+                seen_names.insert(name_key);
+            }
+            seen_cookies.insert(raw_cookie.clone());
+
+            let role = if !inst.host_policy.role.trim().is_empty() {
+                inst.host_policy.role.trim().to_ascii_lowercase()
+            } else {
+                yaml_extra_str(inst, "role").to_ascii_lowercase()
+            };
+            let daily_budget = yaml_extra_u64(inst, "daily_budget", 0);
+            let public_pool_scope = yaml_extra_str(inst, "public_pool_scope");
+            let owner_emby_user_id = yaml_extra_str(inst, "owner_emby_user_id");
+            let owner_emby_user_name = yaml_extra_str(inst, "owner_emby_user_name");
+            let personal_transfer_enabled =
+                role == "personal" || yaml_extra_bool(inst, "personal_transfer_enabled", false);
+            let guest_cleanup_enabled = yaml_extra_bool(inst, "guest_cleanup_enabled", false);
+            let guest_cleanup_low = yaml_extra_u64(inst, "guest_cleanup_low", 70) as u32;
+            let guest_cleanup_high = yaml_extra_u64(inst, "guest_cleanup_high", 85) as u32;
+
+            let bound_emby_groups: Vec<hexgate_core::config::BoundEmbyGroup> = inst
+                .host_policy
+                .extra
+                .get("bound_emby_groups")
+                .or_else(|| inst.extra.get("bound_emby_groups"))
+                .and_then(|v| serde_yaml_ng::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let public_pool_groups: Vec<hexgate_core::config::BoundEmbyGroup> = inst
+                .host_policy
+                .extra
+                .get("public_pool_groups")
+                .or_else(|| inst.extra.get("public_pool_groups"))
+                .and_then(|v| serde_yaml_ng::from_value(v.clone()).ok())
+                .unwrap_or_default();
+
+            let account = hexgate_core::config::CookieAccount {
+                name,
+                enabled: true,
+                cookie: raw_cookie,
+                daily_budget,
+                load_balance_enabled: inst.host_policy.load_balance_enabled,
+                public_pool_scope,
+                public_pool_groups,
+                owner_emby_user_id,
+                owner_emby_user_name,
+                personal_transfer_enabled,
+                guest_cleanup_enabled,
+                guest_cleanup_low,
+                guest_cleanup_high,
+                bound_emby_users: inst.host_policy.bound_emby_users.clone(),
+                bound_emby_groups,
+                extra: inst.extra.clone(),
+            };
+            if role == "guest" || role == "personal" {
+                merged.guest_cookies.push(account);
+            } else {
+                merged.main_cookies.push(account);
+            }
+        }
+        merged
+    }
+
     /// Hot-reload 115 pool, storage drivers, resource sources, downloaders, and domain services from config.
     pub fn sync_runtime_from_config(&self) -> Result<usize> {
         let _sync_guard = self.runtime_sync_lock.lock();
@@ -5123,25 +5230,26 @@ impl AppState {
         let cfg = self.config.read().clone();
         let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
 
-        // 1. Sync 115 Cookie pool with full Stage 2A Go V2 4-tier routing policy & daily_budget.
+        // 1. Sync 115 Cookie pool with full Stage 2A Go V2 4-tier routing policy, daily_budget,
+        //    and merged active `plugins.instances` of type `115`/`p115`.
         // Match Go (`internal/server/account115.go`): 115 is a domestic cloud drive and must connect
         // directly instead of inheriting `system.proxy` (which is for overseas services like TMDB/TG/PT).
-        let active = self.pool115.sync_cookies_config(&cfg.cookies, None)?;
+        let merged_cookies = Self::effective_cookies_config_with_115_plugins(&cfg);
+        let active = self.pool115.sync_cookies_config(&merged_cookies, None)?;
 
         // Explicitly synchronize configured 115 daily_budget onto the shared budget registry,
         // including resetting previously positive caps back to 0 (unlimited) on hot-reload.
         let mut desired_budgets: HashMap<String, u64> = HashMap::new();
-        for acc in cfg
-            .cookies
+        for acc in merged_cookies
             .main_cookies
             .iter()
-            .chain(cfg.cookies.guest_cookies.iter())
+            .chain(merged_cookies.guest_cookies.iter())
             .filter(|a| a.enabled && !a.cookie.trim().is_empty())
         {
             let eff_budget = if acc.daily_budget > 0 {
                 acc.daily_budget
             } else {
-                cfg.cookies.daily_budget
+                merged_cookies.daily_budget
             };
             desired_budgets
                 .entry(acc.quota_key())
@@ -5187,20 +5295,22 @@ impl AppState {
         let mut active_downloader_keys = HashSet::new();
         let mut active_stream_mode_keys = HashSet::new();
 
-        // 2. Register 115 storage driver: assemble DualDriver115 with strict cross-UID isolation (P1-06).
-        // Default to Dual115RoutingPolicy::CookieOnly unless an enabled Open115 account is explicitly
-        // UID-matched (`matches_cookie_driver`) with the primary Cookie driver.
+        // 2. Build enabled Open115 clients and wire them into both `pool115` (so 302 playback
+        //    honors UID-matched Dual115 read preference AND supports Open115-only setups) and
+        //    `DualDriver115` registered under `"115"`.
+        let enabled_open_clients: Vec<Arc<Open115Client>> = cfg
+            .open_platform
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.enabled
+                    && (!a.access_token.trim().is_empty() || !a.refresh_token.trim().is_empty())
+            })
+            .filter_map(|acc| self.build_open115_client(acc, &cfg).ok().map(Arc::new))
+            .collect();
+        self.pool115.set_open_clients(enabled_open_clients.clone());
+
         if let Some(primary) = self.pool115.primary_driver() {
-            let enabled_open_clients: Vec<Arc<Open115Client>> = cfg
-                .open_platform
-                .accounts
-                .iter()
-                .filter(|a| {
-                    a.enabled
-                        && (!a.access_token.trim().is_empty() || !a.refresh_token.trim().is_empty())
-                })
-                .filter_map(|acc| self.build_open115_client(acc, &cfg).ok().map(Arc::new))
-                .collect();
 
             if let Some(matched_open) = enabled_open_clients
                 .iter()
@@ -5498,6 +5608,31 @@ impl AppState {
         // 1. Storage drivers (all 6 cloud drivers built via Stage 2B `::from_plugin_instance(...)`,
         //    defaulting to direct and routing through `system.proxy` only when `inst.use_proxy`
         //    is enabled or an explicit instance `proxy_url` is set).
+        if matches!(kind.as_str(), "115" | "p115") {
+            // 115 plugin instances are merged into `pool115` via `effective_cookies_config_with_115_plugins`.
+            // Still record `stream_mode` (e.g. `proxy`) under instance id, name, and `"115"` (for main role)
+            // so `should_proxy_stream` honors per-instance 115 stream mode settings.
+            if !mode.is_empty() {
+                self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
+                active_stream_mode_keys.insert(id.to_owned());
+                if !alias.is_empty() && alias != id {
+                    self.plugin_stream_modes
+                        .insert(alias.to_owned(), mode.clone());
+                    active_stream_mode_keys.insert(alias.to_owned());
+                }
+                let role = if !inst.host_policy.role.trim().is_empty() {
+                    inst.host_policy.role.trim().to_ascii_lowercase()
+                } else {
+                    extra_str("role").to_ascii_lowercase()
+                };
+                if role != "guest" && role != "personal" && !active_stream_mode_keys.contains("115")
+                {
+                    self.plugin_stream_modes.insert("115".to_owned(), mode);
+                    active_stream_mode_keys.insert("115".to_owned());
+                }
+            }
+            return;
+        }
         match kind.as_str() {
             "webdav" if !inst.base_url.trim().is_empty() => {
                 let drv = Arc::new(WebDavDriver::new_with_config(
@@ -10916,5 +11051,61 @@ UnixServer(sock, Handler).serve_forever()
         assert_eq!(resolve_tg_history_dir(&base), legacy_dir);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn sync_runtime_merges_115_plugin_instances_and_stream_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.main_cookies.clear();
+            cfg.cookies.guest_cookies.clear();
+            let mut main_extra = std::collections::BTreeMap::new();
+            main_extra.insert("daily_budget".into(), serde_yaml_ng::Value::from(350u64));
+            cfg.plugins.instances = vec![
+                PluginInstanceConfig {
+                    id: "p115-main".into(),
+                    plugin_type: "115".into(),
+                    name: "PluginMain115".into(),
+                    enabled: true,
+                    token: "UID=50111_A1_1; CID=c1; SEID=s1".into(),
+                    stream_mode: "proxy".into(),
+                    host_policy: hexgate_core::config::PluginHostPolicy {
+                        role: "main".into(),
+                        ..Default::default()
+                    },
+                    extra: main_extra,
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "p115-guest".into(),
+                    plugin_type: "p115".into(),
+                    name: "PluginGuest115".into(),
+                    enabled: true,
+                    token: "UID=50222_A1_1; CID=c2; SEID=s2".into(),
+                    host_policy: hexgate_core::config::PluginHostPolicy {
+                        role: "guest".into(),
+                        load_balance_enabled: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ];
+        }
+
+        let active = state.sync_runtime_from_config().unwrap();
+        assert_eq!(active, 2, "both 115 plugin instances must be merged into pool115");
+        assert!(state.pool115.primary_driver().is_some());
+        assert_eq!(state.storage_stream_mode("115").as_deref(), Some("proxy"));
+        assert_eq!(
+            state.storage_stream_mode("PluginMain115").as_deref(),
+            Some("proxy")
+        );
+        assert_eq!(state.budgets.snapshot("uid:50111").daily_budget, 350);
     }
 }
