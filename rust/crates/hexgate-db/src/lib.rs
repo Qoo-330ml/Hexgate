@@ -203,6 +203,50 @@ pub fn emby_account_days_left(
     emby_account_days_left_in_tz(expires_at, never_expires, now_local)
 }
 
+/// Parse an Emby account `expires_at` timestamp into its inclusive UTC instant using timezone `tz`
+/// for bare `YYYY-MM-DD` calendar dates (interpreting `"YYYY-MM-DD"` as `23:59:59` in `tz` rather
+/// than UTC `23:59:59Z`). This prevents a +1 calendar day drift when extending or revoking bare
+/// dates on UTC+ hosts (e.g. `Asia/Shanghai`).
+pub fn parse_emby_account_expiry_end_in_tz<Tz: chrono::TimeZone>(
+    raw: &str,
+    tz: &Tz,
+) -> Option<DateTime<Utc>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() == 10
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+        && let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        && let Some(naive) = date.and_hms_opt(23, 59, 59)
+    {
+        if let Some(dt) = tz
+            .from_local_datetime(&naive)
+            .latest()
+            .or_else(|| tz.from_local_datetime(&naive).earliest())
+        {
+            return Some(dt.with_timezone(&Utc));
+        }
+        // Fallback if a pathological DST gap ever fell exactly on 23:59:59.
+        if let Some(next_midnight) = date.succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0))
+            && let Some(dt) = tz
+                .from_local_datetime(&next_midnight)
+                .earliest()
+                .or_else(|| tz.from_local_datetime(&next_midnight).latest())
+        {
+            return Some(dt.with_timezone(&Utc) - chrono::Duration::seconds(1));
+        }
+    }
+    parse_compat_timestamp(s)
+}
+
+/// Local-timezone wrapper for `parse_emby_account_expiry_end_in_tz` used by expiry extension,
+/// unban renewal, and refund entitlement rollback paths.
+pub fn parse_emby_account_expiry_end(raw: &str) -> Option<DateTime<Utc>> {
+    parse_emby_account_expiry_end_in_tz(raw, &Local)
+}
+
 // =============================================================================
 // SQLite Busy Retry with Equal-Jitter Exponential Backoff (Go busy_retry.go)
 // =============================================================================
@@ -4836,5 +4880,38 @@ mod tests {
             emby_account_days_left_in_tz(Some("2026-12-28"), true, now_plus8),
             0
         );
+    }
+
+    #[test]
+    fn wave27_d1_parse_emby_account_expiry_end_in_tz_avoids_utc_plus_one_day_drift() {
+        use chrono::{FixedOffset, TimeZone};
+        let tz8 = FixedOffset::east_opt(8 * 3600).unwrap();
+        let tz_m5 = FixedOffset::west_opt(5 * 3600).unwrap();
+
+        // UTC+8: bare "2026-12-30" -> 2026-12-30 23:59:59 +08:00 (2026-12-30T15:59:59Z)
+        let exp_utc = parse_emby_account_expiry_end_in_tz("2026-12-30", &tz8).unwrap();
+        assert_eq!(exp_utc.to_rfc3339(), "2026-12-30T15:59:59+00:00");
+        // Extending by +1 day yields calendar date 2026-12-31 in +08:00 (NOT 2027-01-01!).
+        let extended = exp_utc + chrono::Duration::days(1);
+        assert_eq!(
+            emby_account_expiry_date_in_tz(Some(&extended.to_rfc3339()), &tz8),
+            Some(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap())
+        );
+        // At 2026-12-31 01:00 +08:00 (2026-12-30T17:00:00Z), "2026-12-30" is already expired.
+        let now_after_midnight_p8 = tz8
+            .with_ymd_and_hms(2026, 12, 31, 1, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(exp_utc < now_after_midnight_p8);
+
+        // UTC-5: bare "2026-12-30" -> 2026-12-30 23:59:59 -05:00 (2026-12-31T04:59:59Z)
+        let exp_m5 = parse_emby_account_expiry_end_in_tz("2026-12-30", &tz_m5).unwrap();
+        assert_eq!(exp_m5.to_rfc3339(), "2026-12-31T04:59:59+00:00");
+        // At 2026-12-30 20:00 -05:00 (2026-12-31T01:00:00Z), account is still active!
+        let now_evening_m5 = tz_m5
+            .with_ymd_and_hms(2026, 12, 30, 20, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(exp_m5 > now_evening_m5);
     }
 }

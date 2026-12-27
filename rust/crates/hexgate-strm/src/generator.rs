@@ -1794,53 +1794,8 @@ impl StrmGenerator {
     }
 }
 
-fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_unspecified()
-                || a == 10
-                || (a == 172 && (16..=31).contains(&b))
-                || (a == 192 && b == 168)
-                || v4.is_link_local()
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_private_or_loopback_ip(std::net::IpAddr::V4(v4));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
-        }
-    }
-}
-
 fn is_private_or_loopback_url(raw_url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
-        return false;
-    };
-    let Some(host_raw) = parsed.host_str() else {
-        return false;
-    };
-    let host = host_raw
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-    if host.is_empty() {
-        return false;
-    }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
-        return true;
-    }
-    let ip_candidate = host.split('%').next().unwrap_or(host);
-    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
-        return is_private_or_loopback_ip(ip);
-    }
-    false
+    hexgate_core::is_private_or_local_url(raw_url)
 }
 
 async fn resolve_sidecar_download_key(
@@ -4281,5 +4236,52 @@ mod tests {
             !untouched1.file_map.contains_key("f_m1"),
             "duplicate task names must prevent falling back to shared 1-segment baseline"
         );
+    }
+
+    #[tokio::test]
+    async fn wave27_d2_generator_local_direct_url_matrix() {
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store(), EventBus::new(16));
+        // Configure an invalid proxy URL so any URL that fails to bypass proxy hits HexError::Config.
+        generator.set_system_proxy(Some("://invalid-proxy".into()));
+
+        for local_url in [
+            "http://host.docker.internal:8096",
+            "http://emby.lan:8096",
+            "http://100.64.1.2:8096",
+            "http://emby:8096",
+            "http://[fe80::1%eth0]:8096",
+            "http://[fe80::1%25eth0]:8096",
+            "http://openlist.internal:5244/d/sub.srt",
+        ] {
+            assert!(
+                is_private_or_loopback_url(local_url),
+                "expected local/private URL to match: {local_url}"
+            );
+            assert!(
+                generator.sidecar_http_client_for_url(local_url).is_ok(),
+                "expected StrmGenerator to bypass proxy for local URL: {local_url}"
+            );
+        }
+
+        for public_url in [
+            "https://emby.example.com:8920",
+            "https://1.1.1.1:8920",
+            "http://100.63.255.254:8096",
+            "http://100.128.0.1:8096",
+            "https://[2606:4700:4700::1111]:8920",
+        ] {
+            assert!(
+                !is_private_or_loopback_url(public_url),
+                "expected public URL to return false: {public_url}"
+            );
+            assert!(
+                matches!(
+                    generator.sidecar_http_client_for_url(public_url),
+                    Err(HexError::Config(_))
+                ),
+                "expected StrmGenerator to route public URL through system_proxy: {public_url}"
+            );
+        }
     }
 }

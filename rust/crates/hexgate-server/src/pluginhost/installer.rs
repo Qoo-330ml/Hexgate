@@ -516,6 +516,26 @@ fn apply_optional_auth_header(
     req.header(AUTHORIZATION, auth_value)
 }
 
+fn same_origin(a: &Url, b: &Url) -> bool {
+    if !a.scheme().eq_ignore_ascii_case(b.scheme()) {
+        return false;
+    }
+    let (Some(ha), Some(hb)) = (a.host_str(), b.host_str()) else {
+        return false;
+    };
+    ha.eq_ignore_ascii_case(hb) && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn inherited_auth_for_target(
+    origin: &Url,
+    target_raw: &str,
+    effective_auth: Option<&str>,
+) -> Option<String> {
+    let auth = effective_auth?;
+    let target_url = Url::parse(target_raw.trim()).ok()?;
+    same_origin(origin, &target_url).then(|| auth.to_owned())
+}
+
 fn resolve_relative_artifact_url(base_url: &str, target: &str) -> Result<String> {
     let t = target.trim();
     if t.is_empty() {
@@ -1201,6 +1221,8 @@ impl PluginInstaller {
 
             let (req_url, effective_auth, _sanitized) =
                 extract_remote_url_and_auth(&req.url, req.auth_header.as_deref())?;
+            let origin_url = Url::parse(&req_url)
+                .map_err(|e| HexError::InvalidInput(format!("链接格式无效: {e}")))?;
 
             let inspected = self
                 .inspect_url(InspectUrlRequest {
@@ -1236,11 +1258,16 @@ impl PluginInstaller {
                                     "仓库索引中未找到插件: {target_id}"
                                 )))
                             })?;
+                        let next_auth = inherited_auth_for_target(
+                            &origin_url,
+                            &entry.manifest_url,
+                            effective_auth.as_deref(),
+                        );
                         let sub_req = InstallUrlRequest {
                             url: entry.manifest_url,
                             plugin_id: None,
                             sha256: req.sha256,
-                            auth_header: effective_auth,
+                            auth_header: next_auth,
                             use_proxy: req.use_proxy,
                             proxy_url: req.proxy_url,
                             allow_overwrite: req.allow_overwrite,
@@ -1281,8 +1308,13 @@ impl PluginInstaller {
                     ),
                 };
 
+            let dl_inherited_auth = inherited_auth_for_target(
+                &origin_url,
+                &download_url,
+                effective_auth.as_deref(),
+            );
             let (dl_fetch_url, dl_auth, _) =
-                extract_remote_url_and_auth(&download_url, effective_auth.as_deref())?;
+                extract_remote_url_and_auth(&download_url, dl_inherited_auth.as_deref())?;
             let client = self.build_http_client(
                 req.use_proxy,
                 req.proxy_url.as_deref(),
@@ -2482,5 +2514,351 @@ mod tests {
         assert_eq!(proxy_manifest_hits.load(Ordering::SeqCst), 3);
 
         proxy_task.abort();
+    }
+
+    #[test]
+    fn wave27_d4_same_origin_checks_scheme_host_and_port() {
+        let u = |raw: &str| Url::parse(raw).unwrap();
+
+        assert!(same_origin(
+            &u("https://plugins.example.com/a/manifest.json"),
+            &u("https://PLUGINS.EXAMPLE.COM:443/b/pkg.tar.gz"),
+        ));
+        assert!(same_origin(
+            &u("http://127.0.0.1/a"),
+            &u("http://127.0.0.1:80/b"),
+        ));
+        assert!(same_origin(
+            &u("http://[::1]:8080/a"),
+            &u("http://[::1]:8080/b"),
+        ));
+        assert!(!same_origin(
+            &u("http://plugins.example.com/a"),
+            &u("https://plugins.example.com/a"),
+        ));
+        assert!(!same_origin(
+            &u("https://a.example.com/a"),
+            &u("https://b.example.com/a"),
+        ));
+        assert!(!same_origin(
+            &u("http://127.0.0.1:8080/a"),
+            &u("http://127.0.0.1:8081/a"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn wave27_d4_install_from_url_blocks_cross_origin_auth_and_preserves_same_origin() {
+        use axum::http::HeaderMap;
+        use parking_lot::Mutex;
+
+        let dir = external_tempdir();
+        let installer = make_installer(dir.path(), &[]);
+        let plat = host_platform();
+        let dummy_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        let same_art_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let same_mf_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cross_art_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cross_cred_art_auths: Arc<Mutex<Vec<Option<String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cross_reg_mf_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let cross_reg_art_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        fn extract_auth(headers: &HeaderMap) -> Option<String> {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        }
+
+        // Origin B (cross-origin server on a separate port)
+        let cross_art_rec = cross_art_auths.clone();
+        let cross_cred_rec = cross_cred_art_auths.clone();
+        let cross_reg_mf_rec = cross_reg_mf_auths.clone();
+        let cross_reg_art_rec = cross_reg_art_auths.clone();
+        let plat_b = plat.clone();
+        let app_b = Router::new()
+            .route(
+                "/pkg-cross.bin",
+                get(move |headers: HeaderMap| {
+                    let rec = cross_art_rec.clone();
+                    async move {
+                        rec.lock().push(extract_auth(&headers));
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            b"cross-origin-artifact".to_vec(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/pkg-cross-cred.bin",
+                get(move |headers: HeaderMap| {
+                    let rec = cross_cred_rec.clone();
+                    async move {
+                        rec.lock().push(extract_auth(&headers));
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            b"cross-origin-cred-artifact".to_vec(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/reg-manifest.json",
+                get(move |headers: HeaderMap| {
+                    let rec = cross_reg_mf_rec.clone();
+                    let p = plat_b.clone();
+                    async move {
+                        rec.lock().push(extract_auth(&headers));
+                        Json(json!({
+                            "schema": "hexgate.plugin.v1",
+                            "id": "crossreg",
+                            "category": "storage",
+                            "display_name": "Cross Registry Plugin",
+                            "version": "1.0.0",
+                            "api_version": "vfs.v1",
+                            "artifacts": {
+                                p: {
+                                    "url": "./pkg-reg-cross.bin",
+                                    "sha256": dummy_sha
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/pkg-reg-cross.bin",
+                get(move |headers: HeaderMap| {
+                    let rec = cross_reg_art_rec.clone();
+                    async move {
+                        rec.lock().push(extract_auth(&headers));
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            b"cross-reg-artifact".to_vec(),
+                        )
+                    }
+                }),
+            );
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let server_b = tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        // Origin A (entry server)
+        let same_mf_rec = same_mf_auths.clone();
+        let same_art_rec = same_art_auths.clone();
+        let plat_a1 = plat.clone();
+        let plat_a2 = plat.clone();
+        let plat_a3 = plat;
+        let app_a = Router::new()
+            .route(
+                "/same-manifest.json",
+                get(move |headers: HeaderMap| {
+                    let rec = same_mf_rec.clone();
+                    let p = plat_a1.clone();
+                    async move {
+                        rec.lock().push(extract_auth(&headers));
+                        Json(json!({
+                            "schema": "hexgate.plugin.v1",
+                            "id": "sameplug",
+                            "category": "storage",
+                            "display_name": "Same Origin Plugin",
+                            "version": "1.0.0",
+                            "api_version": "vfs.v1",
+                            "artifacts": {
+                                p: {
+                                    "url": "./pkg-same.bin",
+                                    "sha256": dummy_sha
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/pkg-same.bin",
+                get(move |headers: HeaderMap| {
+                    let rec = same_art_rec.clone();
+                    async move {
+                        rec.lock().push(extract_auth(&headers));
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            b"same-origin-artifact".to_vec(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/cross-manifest.json",
+                get(move || {
+                    let p = plat_a2.clone();
+                    async move {
+                        Json(json!({
+                            "schema": "hexgate.plugin.v1",
+                            "id": "crossplug",
+                            "category": "storage",
+                            "display_name": "Cross Origin Plugin",
+                            "version": "1.0.0",
+                            "api_version": "vfs.v1",
+                            "artifacts": {
+                                p: {
+                                    "url": format!("http://{addr_b}/pkg-cross.bin"),
+                                    "sha256": dummy_sha
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/cross-manifest-cred.json",
+                get(move || {
+                    let p = plat_a3.clone();
+                    async move {
+                        Json(json!({
+                            "schema": "hexgate.plugin.v1",
+                            "id": "crosscred",
+                            "category": "storage",
+                            "display_name": "Cross Origin Cred Plugin",
+                            "version": "1.0.0",
+                            "api_version": "vfs.v1",
+                            "artifacts": {
+                                p: {
+                                    "url": format!("http://cdn-own-tok@{addr_b}/pkg-cross-cred.bin"),
+                                    "sha256": dummy_sha
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/registry.json",
+                get(move || async move {
+                    Json(json!({
+                        "schema": "hexgate.registry.v1",
+                        "name": "Mixed Registry",
+                        "plugins": [
+                            {
+                                "id": "sameplug",
+                                "category": "storage",
+                                "display_name": "Same Origin Plugin",
+                                "version": "1.0.0",
+                                "manifest_url": "./same-manifest.json"
+                            },
+                            {
+                                "id": "crossreg",
+                                "category": "storage",
+                                "display_name": "Cross Registry Plugin",
+                                "version": "1.0.0",
+                                "manifest_url": format!("http://{addr_b}/reg-manifest.json")
+                            }
+                        ]
+                    }))
+                }),
+            );
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let server_a = tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+
+        let assert_sha_err = |res: std::result::Result<InstallResult, InstallError>| {
+            let err = res.unwrap_err();
+            assert!(
+                matches!(err, InstallError::Hex(HexError::InvalidInput(ref m)) if m.contains("SHA-256")),
+                "expected SHA-256 mismatch after download, got: {err:?}"
+            );
+        };
+
+        // 1. Same-origin manifest -> artifact preserves entry Authorization header.
+        assert_sha_err(
+            installer
+                .install_from_url(InstallUrlRequest {
+                    url: format!("http://{addr_a}/same-manifest.json"),
+                    auth_header: Some("Bearer entry-secret-token".into()),
+                    ..Default::default()
+                })
+                .await,
+        );
+        assert_eq!(
+            *same_art_auths.lock(),
+            vec![Some("Bearer entry-secret-token".to_owned())]
+        );
+
+        // 2. Cross-origin manifest -> artifact strips entry Authorization header.
+        assert_sha_err(
+            installer
+                .install_from_url(InstallUrlRequest {
+                    url: format!("http://{addr_a}/cross-manifest.json"),
+                    auth_header: Some("Bearer entry-secret-token".into()),
+                    ..Default::default()
+                })
+                .await,
+        );
+        assert_eq!(*cross_art_auths.lock(), vec![None]);
+
+        // 3. Cross-origin manifest -> artifact with target's own userinfo uses target credential, never entry credential.
+        assert_sha_err(
+            installer
+                .install_from_url(InstallUrlRequest {
+                    url: format!("http://{addr_a}/cross-manifest-cred.json"),
+                    auth_header: Some("Bearer entry-secret-token".into()),
+                    ..Default::default()
+                })
+                .await,
+        );
+        assert_eq!(
+            *cross_cred_art_auths.lock(),
+            vec![Some("Bearer cdn-own-tok".to_owned())]
+        );
+
+        // 4. Cross-origin registry -> manifest_url strips entry Authorization header on recursive fetch.
+        assert_sha_err(
+            installer
+                .install_from_url(InstallUrlRequest {
+                    url: format!("http://{addr_a}/registry.json"),
+                    plugin_id: Some("crossreg".into()),
+                    auth_header: Some("Bearer entry-secret-token".into()),
+                    ..Default::default()
+                })
+                .await,
+        );
+        assert_eq!(*cross_reg_mf_auths.lock(), vec![None]);
+        assert_eq!(*cross_reg_art_auths.lock(), vec![None]);
+
+        // 5. Same-origin registry -> manifest_url -> artifact preserves entry Authorization header.
+        same_mf_auths.lock().clear();
+        same_art_auths.lock().clear();
+        assert_sha_err(
+            installer
+                .install_from_url(InstallUrlRequest {
+                    url: format!("http://{addr_a}/registry.json"),
+                    plugin_id: Some("sameplug".into()),
+                    auth_header: Some("Bearer entry-secret-token".into()),
+                    ..Default::default()
+                })
+                .await,
+        );
+        assert_eq!(
+            *same_mf_auths.lock(),
+            vec![Some("Bearer entry-secret-token".to_owned())]
+        );
+        assert_eq!(
+            *same_art_auths.lock(),
+            vec![Some("Bearer entry-secret-token".to_owned())]
+        );
+
+        server_a.abort();
+        server_b.abort();
     }
 }

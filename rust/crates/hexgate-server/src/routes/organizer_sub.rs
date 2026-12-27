@@ -655,12 +655,11 @@ pub(crate) enum FetchedTorrentPayload {
     Magnet { url: String, info_hash: String },
 }
 
-fn build_pt_source_from_instance(
-    state: &AppState,
+fn build_pt_source_config_from_instance(
     inst: &PluginInstanceConfig,
     state_dir: &StdPath,
     global_proxy: &str,
-) -> Option<PtSource> {
+) -> PtSourceConfig {
     let extra_str = |key: &str| -> String {
         inst.extra
             .get(key)
@@ -690,6 +689,8 @@ fn build_pt_source_from_instance(
             let p2 = extra_str("proxy");
             if !p2.is_empty() {
                 p2
+            } else if hexgate_core::is_private_or_local_url(&inst.base_url) {
+                "direct".to_owned()
             } else {
                 global_proxy.to_owned()
             }
@@ -700,13 +701,14 @@ fn build_pt_source_from_instance(
     } else {
         inst.id.trim().to_owned()
     };
-    let mut cfg = PtSourceConfig {
+    PtSourceConfig {
         id: id.clone(),
         site_id: {
             let s = extra_str("site_id");
             if !s.is_empty() { s } else { id }
         },
         driver: extra_str("driver"),
+        auth_type: extra_str("auth_type"),
         base_url: inst.base_url.clone(),
         api_url: extra_str("api_url"),
         token,
@@ -721,7 +723,27 @@ fn build_pt_source_from_instance(
         insecure_tls: inst.insecure_tls,
         state_dir: Some(state_dir.to_path_buf()),
         site_config_yaml: extra_str("site_config_yaml"),
-    };
+    }
+}
+
+fn build_pt_source_from_instance(
+    state: &AppState,
+    inst: &PluginInstanceConfig,
+    state_dir: &StdPath,
+    global_proxy: &str,
+) -> Option<PtSource> {
+    let mut cfg = build_pt_source_config_from_instance(inst, state_dir, global_proxy);
+    let authorization = inst
+        .extra
+        .get("authorization")
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     match state.resolve_custom_pt_adapter_for_instance(inst) {
         Ok(Some((resolved_id, pkg, settings))) => {
             cfg.driver = DRIVER_CUSTOM_SCRIPT.to_owned();
@@ -732,7 +754,7 @@ fn build_pt_source_from_instance(
                 cfg,
                 Some(pkg),
                 settings,
-                extra_str("authorization"),
+                authorization,
             )
             .ok()
         }
@@ -9878,6 +9900,68 @@ struct DeleteSubscriptionQuery {
     delete_files: bool,
 }
 
+/// Checks whether an attempt's torrent must be protected from deletion under
+/// `subscription.seed_guard.respect_hr`. Returns `Some(reason)` when H&R
+/// protection triggers (linked candidate or metadata carries H&R, or an explicit
+/// `candidate_id` cannot be verified).
+async fn attempt_hr_protection_reason(
+    state: &AppState,
+    att: &SubscriptionAttemptRow,
+) -> Option<&'static str> {
+    if !state.config.read().subscription.seed_guard.respect_hr {
+        return None;
+    }
+    if !att.quality_json.trim().is_empty()
+        && let Ok(val) = serde_json::from_str::<Value>(&att.quality_json)
+        && (val.get("hit_and_run").and_then(Value::as_bool) == Some(true)
+            || val.get("is_hr").and_then(Value::as_bool) == Some(true)
+            || val.get("hr").and_then(Value::as_bool) == Some(true))
+    {
+        return Some("attempt metadata marked as H&R");
+    }
+    if let Some(cid) = att.candidate_id.filter(|&cid| cid > 0) {
+        match state.store.get_resource_candidate(cid).await {
+            Ok(Some(cand)) => {
+                if cand.hit_and_run == Some(true) {
+                    return Some("linked candidate marked as H&R");
+                }
+            }
+            Ok(None) | Err(_) => {
+                return Some("linked candidate missing or unverifiable under respect_hr");
+            }
+        }
+    }
+    let fp = att.candidate_fingerprint.trim();
+    if !fp.is_empty()
+        && sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM resource_candidates WHERE fingerprint = ? AND hit_and_run = 1 LIMIT 1",
+        )
+        .bind(fp)
+        .fetch_optional(state.store.pool())
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Some("candidate fingerprint marked as H&R");
+    }
+    let hash = att.info_hash.trim().to_ascii_lowercase();
+    if !hash.is_empty()
+        && sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM resource_candidates WHERE LOWER(info_hash) = ? AND hit_and_run = 1 LIMIT 1",
+        )
+        .bind(&hash)
+        .fetch_optional(state.store.pool())
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Some("candidate info_hash marked as H&R");
+    }
+    None
+}
+
 async fn delete_subscription(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -9889,18 +9973,32 @@ async fn delete_subscription(
     let mut cancelled_pipelines = 0usize;
     let mut deleted_torrents = 0usize;
 
-    // 1. Inspect pending/active attempts & optionally remove downloader torrents
+    // 1. Inspect pending/active attempts & optionally remove Hexgate-owned in-flight PT torrents
     let attempts = state
         .store
         .list_subscription_attempts(id, 500)
         .await
         .unwrap_or_default();
-    let mut hashes_by_dl: HashMap<String, Vec<String>> = HashMap::new();
+    let mut candidate_hashes_by_dl: HashMap<String, Vec<String>> = HashMap::new();
+    let mut seen_hashes_by_dl: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut protected_hashes_by_dl: HashMap<String, HashSet<String>> = HashMap::new();
     for mut att in attempts {
+        let orig_status = att.status.trim().to_ascii_lowercase();
         let is_terminal = matches!(
-            att.status.trim().to_ascii_lowercase().as_str(),
-            "completed" | "succeeded" | "failed" | "cancelled" | "superseded" | "retained"
+            orig_status.as_str(),
+            "completed"
+                | "succeeded"
+                | "imported"
+                | "failed"
+                | "cancelled"
+                | "superseded"
+                | "retained"
         );
+        let is_deletable_inflight_pt = att.delivery_method.eq_ignore_ascii_case("pt_upload")
+            && matches!(
+                orig_status.as_str(),
+                "submitting" | "active" | "trial" | "replacement_pending"
+            );
         if !is_terminal {
             att.status = "cancelled".into();
             att.failure_reason = "订阅已删除".into();
@@ -9908,22 +10006,78 @@ async fn delete_subscription(
             let _ = state.store.release_episode_claims_by_attempt(att.id).await;
             cancelled_attempts += 1;
         }
-        if q.delete_torrents
-            && !att.downloader_id.trim().is_empty()
-            && !att.info_hash.trim().is_empty()
+        if !q.delete_torrents
+            || !att.delivery_method.eq_ignore_ascii_case("pt_upload")
+            || att.downloader_id.trim().is_empty()
+            || att.info_hash.trim().is_empty()
         {
-            hashes_by_dl
-                .entry(att.downloader_id.trim().to_owned())
+            continue;
+        }
+        let dl_id = att.downloader_id.trim().to_owned();
+        let hash = att.info_hash.trim().to_owned();
+        let hash_key = hash.to_ascii_lowercase();
+        if matches!(
+            orig_status.as_str(),
+            "completed" | "succeeded" | "imported" | "retained"
+        ) {
+            protected_hashes_by_dl
+                .entry(dl_id)
                 .or_default()
-                .push(att.info_hash.trim().to_owned());
+                .insert(hash_key);
+            continue;
+        }
+        if !is_deletable_inflight_pt {
+            continue;
+        }
+        if !att.owned_by_hexgate {
+            tracing::warn!(
+                subscription_id = id,
+                attempt_id = att.id,
+                info_hash = %hash,
+                "delete_subscription: skipping torrent deletion because owned_by_hexgate=false"
+            );
+            protected_hashes_by_dl
+                .entry(dl_id)
+                .or_default()
+                .insert(hash_key);
+            continue;
+        }
+        if let Some(reason) = attempt_hr_protection_reason(&state, &att).await {
+            tracing::warn!(
+                subscription_id = id,
+                attempt_id = att.id,
+                info_hash = %hash,
+                reason,
+                "delete_subscription: skipping torrent deletion due to H&R seed guard"
+            );
+            protected_hashes_by_dl
+                .entry(dl_id)
+                .or_default()
+                .insert(hash_key);
+            continue;
+        }
+        if seen_hashes_by_dl
+            .entry(dl_id.clone())
+            .or_default()
+            .insert(hash_key)
+        {
+            candidate_hashes_by_dl.entry(dl_id).or_default().push(hash);
         }
     }
     if q.delete_torrents {
-        for (dl_id, hashes) in hashes_by_dl {
+        for (dl_id, hashes) in candidate_hashes_by_dl {
+            let protected = protected_hashes_by_dl.get(&dl_id);
+            let safe_hashes: Vec<String> = hashes
+                .into_iter()
+                .filter(|h| protected.is_none_or(|set| !set.contains(&h.to_ascii_lowercase())))
+                .collect();
+            if safe_hashes.is_empty() {
+                continue;
+            }
             if let Some(dl) = state.downloaders.get(&dl_id).map(|e| e.value().clone())
-                && dl.delete(&hashes, q.delete_files).await.is_ok()
+                && dl.delete(&safe_hashes, q.delete_files).await.is_ok()
             {
-                deleted_torrents += hashes.len();
+                deleted_torrents += safe_hashes.len();
             }
         }
     }
@@ -12115,15 +12269,53 @@ async fn reselect_wanted_now(
             att.status.trim().to_ascii_lowercase().as_str(),
             "active" | "trial" | "submitting" | "replacement_pending" | "uploading"
         );
-        att.blacklisted = true;
         if is_inflight {
+            let remaining_units: Vec<i64> = units
+                .iter()
+                .copied()
+                .filter(|&uid| uid != wanted_id)
+                .collect();
+            if units.len() > 1 && !remaining_units.is_empty() {
+                att.units_json =
+                    serde_json::to_string(&remaining_units).unwrap_or_else(|_| "[]".into());
+                let _ = state.store.save_subscription_attempt(&att).await;
+                tracing::warn!(
+                    subscription_id = sub_id,
+                    wanted_id,
+                    attempt_id = att.id,
+                    remaining_units = ?remaining_units,
+                    "reselect_wanted_now: detached wanted_id from shared in-flight pack attempt without deleting torrent or cancelling pipeline"
+                );
+                continue;
+            }
+            att.blacklisted = true;
             att.status = "cancelled".into();
             if att.delivery_method.eq_ignore_ascii_case("pt_upload")
                 && !att.downloader_id.trim().is_empty()
                 && !att.info_hash.trim().is_empty()
-                && let Some(dl) = crate::scheduler::resolve_downloader(&state, &att.downloader_id)
             {
-                let _ = dl.delete(std::slice::from_ref(&att.info_hash), false).await;
+                if !att.owned_by_hexgate {
+                    tracing::warn!(
+                        subscription_id = sub_id,
+                        wanted_id,
+                        attempt_id = att.id,
+                        info_hash = %att.info_hash,
+                        "reselect_wanted_now: skipping torrent deletion because owned_by_hexgate=false"
+                    );
+                } else if let Some(reason) = attempt_hr_protection_reason(&state, &att).await {
+                    tracing::warn!(
+                        subscription_id = sub_id,
+                        wanted_id,
+                        attempt_id = att.id,
+                        info_hash = %att.info_hash,
+                        reason,
+                        "reselect_wanted_now: skipping torrent deletion due to H&R seed guard"
+                    );
+                } else if let Some(dl) =
+                    crate::scheduler::resolve_downloader(&state, &att.downloader_id)
+                {
+                    let _ = dl.delete(std::slice::from_ref(&att.info_hash), false).await;
+                }
             }
             if let Some(pid) = att.pipeline_job_id.filter(|&p| p > 0) {
                 let _ = state
@@ -12142,6 +12334,8 @@ async fn reselect_wanted_now(
                     .await;
             }
             let _ = state.store.release_episode_claims_by_attempt(att.id).await;
+        } else {
+            att.blacklisted = true;
         }
         att.failure_reason = "用户手动触发重选并拉黑此候选".into();
         if state.store.save_subscription_attempt(&att).await.is_ok() {
@@ -16739,6 +16933,7 @@ mod tests {
             .create_subscription_attempt(&hexgate_db::SubscriptionAttemptRow {
                 subscription_id: sub_id,
                 delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
                 downloader_id: "qb-main".into(),
                 info_hash: "deadbeef1234567890".into(),
                 status: "active".into(),
@@ -17897,6 +18092,7 @@ mod tests {
             .create_subscription_attempt(&hexgate_db::SubscriptionAttemptRow {
                 subscription_id: sub_id,
                 delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
                 downloader_id: "qb-reselect".into(),
                 info_hash: "feedface1234567890abcdef".into(),
                 units_json: format!("[{wid}]"),
@@ -23196,5 +23392,529 @@ mod tests {
         assert_eq!(cloud_attempts.len(), 1);
         assert_eq!(cloud_attempts[0].status, "needs_review");
         assert_eq!(cloud_attempts[0].pipeline_job_id, Some(job.id));
+    }
+
+    #[tokio::test]
+    async fn wave27_d3_delete_subscription_protects_user_owned_terminal_and_hr_torrents() {
+        let (_dir, state, app, tok) = setup().await;
+        state.config.write().subscription.seed_guard.respect_hr = true;
+
+        let dl = Arc::new(Wave24MockDownloader::new("qb-w27-del", false, false));
+        state.downloaders.insert("qb-w27-del".into(), dl.clone());
+
+        let tv = test_media_row("tv", 942701, "Wave27DeleteGuard", 2024, "2024-01-01");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&tv, &[(1, 4)], "115")
+            .await
+            .unwrap();
+
+        let safe_cand = state
+            .store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-w27-del-safe".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Wave27DeleteGuard.S01E01.1080p.mkv".into(),
+                info_hash: "aaaa111111111111111111111111111111111111".into(),
+                hit_and_run: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let hr_cand_id = state
+            .store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-w27-del-hr-id".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Wave27DeleteGuard.S01E02.1080p.HR.mkv".into(),
+                info_hash: "eeee555555555555555555555555555555555555".into(),
+                hit_and_run: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id;
+        let _ = state
+            .store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-w27-del-hr-fp".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Wave27DeleteGuard.S01E03.1080p.HR.mkv".into(),
+                info_hash: "ffff666666666666666666666666666666666666".into(),
+                hit_and_run: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 1. Owned in-flight non-H&R torrent -> MUST be deleted
+        state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_id: Some(safe_cand.id),
+                candidate_fingerprint: safe_cand.fingerprint.clone(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                downloader_id: "qb-w27-del".into(),
+                info_hash: "aaaa111111111111111111111111111111111111".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 2. User-owned existing torrent (`owned_by_hexgate = false`) -> MUST be protected
+        state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: false,
+                downloader_id: "qb-w27-del".into(),
+                info_hash: "bbbb222222222222222222222222222222222222".into(),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 3. Terminal completed torrent -> MUST be protected
+        state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                downloader_id: "qb-w27-del".into(),
+                info_hash: "cccc333333333333333333333333333333333333".into(),
+                status: "completed".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 4. Terminal retained/seeding torrent -> MUST be protected
+        state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                downloader_id: "qb-w27-del".into(),
+                info_hash: "dddd444444444444444444444444444444444444".into(),
+                status: "retained".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 5. Owned in-flight H&R torrent linked by candidate_id -> MUST be protected
+        state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_id: Some(hr_cand_id),
+                candidate_fingerprint: "fp-w27-del-hr-id".into(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                downloader_id: "qb-w27-del".into(),
+                info_hash: "eeee555555555555555555555555555555555555".into(),
+                status: "trial".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 6. Owned in-flight H&R torrent linked by fingerprint (candidate_id=None) -> MUST be protected
+        state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_id: None,
+                candidate_fingerprint: "fp-w27-del-hr-fp".into(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                downloader_id: "qb-w27-del".into(),
+                info_hash: "ffff666666666666666666666666666666666666".into(),
+                status: "submitting".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let (st, del) = call_api(
+            &app,
+            "DELETE",
+            &format!("/api/subscriptions/{sub_id}?delete_torrents=true"),
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "del={del}");
+        assert_eq!(
+            del["deleted_torrents"], 1,
+            "must only delete the single owned in-flight non-HR torrent: {del}"
+        );
+
+        let deleted_hashes: Vec<String> = dl
+            .deleted
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(hs, _)| hs.iter().cloned())
+            .collect();
+        assert_eq!(
+            deleted_hashes,
+            vec!["aaaa111111111111111111111111111111111111".to_owned()],
+            "delete_subscription must protect user-owned, completed/retained, and H&R torrents"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave27_d3_reselect_wanted_protects_shared_season_pack_and_user_owned_torrent() {
+        use hexgate_subscription::WantedSelectionState;
+
+        let (_dir, state, app, tok) = setup().await;
+        state.config.write().subscription.seed_guard.respect_hr = true;
+
+        let dl = Arc::new(Wave24MockDownloader::new("qb-w27-resel", false, false));
+        state.downloaders.insert("qb-w27-resel".into(), dl.clone());
+
+        let tv = test_media_row("tv", 942702, "Wave27ReselectGuard", 2024, "2024-01-01");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&tv, &[(1, 4)], "115")
+            .await
+            .unwrap();
+        let wanted_items = state.store.list_wanted_items(sub_id).await.unwrap();
+        let w1 = wanted_items
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 1)
+            .unwrap()
+            .id;
+        let w2 = wanted_items
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 2)
+            .unwrap()
+            .id;
+        let w3 = wanted_items
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 3)
+            .unwrap()
+            .id;
+        let w4 = wanted_items
+            .iter()
+            .find(|w| w.season_number == 1 && w.episode_number == 4)
+            .unwrap()
+            .id;
+
+        // Part A: Shared multi-episode season pack ([w1, w2]) with live pipeline job
+        let pipe_pack_id = state
+            .store
+            .create_media_pipeline_job(&MediaPipelineJobRow {
+                id: 0,
+                correlation_id: "w27-shared-pack".into(),
+                identity_mode: "locked".into(),
+                origin: "subscription".into(),
+                subscription_id: sub_id,
+                media_request_id: 0,
+                media_type: "tv".into(),
+                tmdb_id: 942702,
+                canonical_title: "Wave27ReselectGuard".into(),
+                original_title: "Wave27ReselectGuard".into(),
+                media_year: 2024,
+                season_number: Some(1),
+                start_episode_number: 1,
+                total_episode_count: 2,
+                organizer_task_index: 0,
+                strm_task_indexes_json: "[]".into(),
+                auto_organize: true,
+                auto_generate_strm: true,
+                overwrite_existing: false,
+                snapshot_id: 0,
+                stage: "organize".into(),
+                status: "pending".into(),
+                error_code: String::new(),
+                error_message: String::new(),
+                attempts: 0,
+                last_attempt_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let pack_hash = "1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa";
+        let pack_att_id = state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                downloader_id: "qb-w27-resel".into(),
+                info_hash: pack_hash.into(),
+                units_json: format!("[{w1},{w2}]"),
+                pipeline_job_id: Some(pipe_pack_id),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for (ep, wid) in [(1, w1), (2, w2)] {
+            state
+                .store
+                .try_claim_episode_for_wanted(
+                    "tmdb:942702:s1",
+                    ep,
+                    sub_id,
+                    Some(wid),
+                    Some(pack_att_id),
+                    24 * 3600,
+                )
+                .await
+                .unwrap();
+            save_wanted_selection_state(
+                &state.store,
+                wid,
+                Some(&WantedSelectionState {
+                    active_attempt_id: Some(pack_att_id),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE subscription_wanted_items SET status = 'grabbed', active_info_hash = ? WHERE id = ?",
+            )
+            .bind(pack_hash)
+            .bind(wid)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        }
+
+        let (st1, res1) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/wanted/{w1}/reselect"),
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "res1={res1}");
+        assert!(
+            dl.deleted.lock().unwrap().is_empty(),
+            "reselecting a single episode in a shared season pack must NEVER delete the torrent"
+        );
+        let pack_att_after = state
+            .store
+            .get_subscription_attempt(pack_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pack_att_after.status, "active",
+            "shared season pack attempt must remain active for sibling episodes"
+        );
+        assert!(
+            !pack_att_after.blacklisted,
+            "shared season pack attempt must not be blacklisted while serving sibling episodes"
+        );
+        assert_eq!(
+            pack_att_after.units_json,
+            format!("[{w2}]"),
+            "only reselected wanted_id w1 must be detached from units_json"
+        );
+        let pipe_after = state
+            .store
+            .get_media_pipeline_job(pipe_pack_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pipe_after.status, "pending",
+            "shared season pack pipeline job must NOT be cancelled"
+        );
+        let w1_after = state.store.get_wanted_item(w1).await.unwrap().unwrap();
+        let w2_after = state.store.get_wanted_item(w2).await.unwrap().unwrap();
+        assert_eq!(w1_after.status, "wanted");
+        assert!(w1_after.active_info_hash.is_empty());
+        assert!(
+            load_wanted_selection_state(&state.store, w1)
+                .await
+                .unwrap()
+                .is_none(),
+            "w1 selection state (active_attempt_id) must be cleared"
+        );
+        assert_eq!(w2_after.status, "grabbed");
+        assert_eq!(
+            load_wanted_selection_state(&state.store, w2)
+                .await
+                .unwrap()
+                .and_then(|s| s.active_attempt_id),
+            Some(pack_att_id),
+            "sibling episode w2 must keep its active_attempt_id"
+        );
+        let remaining_claims: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT episode, wanted_item_id FROM download_episode_claims WHERE subscription_id = ? ORDER BY episode ASC",
+        )
+        .bind(sub_id)
+        .fetch_all(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            remaining_claims,
+            vec![(2, Some(w2))],
+            "only w1's claim should be released; w2's claim must remain intact"
+        );
+
+        // Part B: Exclusive user-owned single-episode torrent (`owned_by_hexgate = false`)
+        let user_att_id = state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: false,
+                downloader_id: "qb-w27-resel".into(),
+                info_hash: "2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb".into(),
+                units_json: format!("[{w3}]"),
+                status: "active".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (st2, res2) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/wanted/{w3}/reselect"),
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "res2={res2}");
+        let user_att_after = state
+            .store
+            .get_subscription_attempt(user_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(user_att_after.status, "cancelled");
+        assert!(user_att_after.blacklisted);
+        assert!(
+            dl.deleted.lock().unwrap().is_empty(),
+            "reselecting an owned_by_hexgate=false single-episode torrent must NOT call downloader delete"
+        );
+
+        // Part C: Exclusive H&R single-episode torrent under `seed_guard.respect_hr = true`
+        let hr_cand = state
+            .store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-w27-resel-hr".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Wave27ReselectGuard.S01E04.1080p.HR.mkv".into(),
+                info_hash: "3333cccc3333cccc3333cccc3333cccc3333cccc".into(),
+                hit_and_run: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let hr_att_id = state
+            .store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_id: Some(hr_cand.id),
+                candidate_fingerprint: hr_cand.fingerprint.clone(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                downloader_id: "qb-w27-resel".into(),
+                info_hash: "3333cccc3333cccc3333cccc3333cccc3333cccc".into(),
+                status: "active".into(),
+                units_json: format!("[{w4}]"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (st3, res3) = call_api(
+            &app,
+            "POST",
+            &format!("/api/subscriptions/{sub_id}/wanted/{w4}/reselect"),
+            &tok,
+            None,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK, "res3={res3}");
+        let hr_att_after = state
+            .store
+            .get_subscription_attempt(hr_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hr_att_after.status, "cancelled");
+        assert!(hr_att_after.blacklisted);
+        assert!(
+            dl.deleted.lock().unwrap().is_empty(),
+            "reselecting an H&R torrent under respect_hr=true must NOT call downloader delete"
+        );
+    }
+
+    #[test]
+    fn wave27_d4_d2_build_pt_source_propagates_auth_type_and_direct_proxy_for_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_proxy = "http://127.0.0.1:7890";
+
+        // 1. Local/private base_url without explicit proxy_url -> "direct" + auth_type propagated
+        let mut local_extra = BTreeMap::new();
+        local_extra.insert(
+            "auth_type".to_owned(),
+            serde_yaml_ng::Value::String("api_key".to_owned()),
+        );
+        local_extra.insert(
+            "api_key".to_owned(),
+            serde_yaml_ng::Value::String("secret-key".to_owned()),
+        );
+        let local_inst = PluginInstanceConfig {
+            id: "pt-local".into(),
+            plugin_type: "pt".into(),
+            base_url: "http://192.168.1.50:9696".into(),
+            extra: local_extra,
+            ..Default::default()
+        };
+        let local_cfg =
+            build_pt_source_config_from_instance(&local_inst, dir.path(), global_proxy);
+        assert_eq!(local_cfg.auth_type, "api_key");
+        assert_eq!(local_cfg.proxy_url, "direct");
+
+        // 2. Public base_url without explicit proxy_url -> inherits global_proxy
+        let public_inst = PluginInstanceConfig {
+            id: "pt-public".into(),
+            plugin_type: "pt".into(),
+            base_url: "https://tracker.example.org".into(),
+            ..Default::default()
+        };
+        let public_cfg =
+            build_pt_source_config_from_instance(&public_inst, dir.path(), global_proxy);
+        assert_eq!(public_cfg.auth_type, "");
+        assert_eq!(public_cfg.proxy_url, global_proxy);
+
+        // 3. Local base_url WITH explicit proxy_url -> honors explicit proxy_url
+        let mut explicit_extra = BTreeMap::new();
+        explicit_extra.insert(
+            "proxy_url".to_owned(),
+            serde_yaml_ng::Value::String("http://10.0.0.2:8080".to_owned()),
+        );
+        let explicit_inst = PluginInstanceConfig {
+            id: "pt-local-explicit-proxy".into(),
+            plugin_type: "pt".into(),
+            base_url: "http://127.0.0.1:9696".into(),
+            extra: explicit_extra,
+            ..Default::default()
+        };
+        let explicit_cfg =
+            build_pt_source_config_from_instance(&explicit_inst, dir.path(), global_proxy);
+        assert_eq!(explicit_cfg.proxy_url, "http://10.0.0.2:8080");
     }
 }

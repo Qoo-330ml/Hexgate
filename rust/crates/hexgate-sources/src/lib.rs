@@ -362,9 +362,9 @@ pub use downloaders::{
 };
 pub use pansou::{PanSouConfig, PanSouSource};
 pub use pt::{
-    fetch_pt_rss_feed, parse_pt_rss_xml, CustomPtAdapterDef, PtCheckinResult, PtKeepaliveEngine,
-    PtKeepaliveResult, PtRssDiscoverResult, PtRssFeedItem, PtSiteKeepaliveSnapshot, PtSource,
-    PtSourceConfig, PtTorznabSource,
+    fetch_pt_rss_feed, is_api_key_auth_type, is_api_key_pt_config, parse_pt_rss_xml,
+    CustomPtAdapterDef, PtCheckinResult, PtKeepaliveEngine, PtKeepaliveResult, PtRssDiscoverResult,
+    PtRssFeedItem, PtSiteKeepaliveSnapshot, PtSource, PtSourceConfig, PtTorznabSource,
 };
 pub use ptadapter::{
     AdapterCredentials, AdapterDownloadResult, AdapterItem, AdapterPackage, AdapterPreviewResult,

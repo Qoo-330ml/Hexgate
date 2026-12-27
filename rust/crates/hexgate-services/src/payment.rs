@@ -3372,7 +3372,7 @@ impl PaymentService {
             if duration_days > 0 {
                 let base = prev_exp
                     .as_deref()
-                    .and_then(hexgate_db::parse_compat_timestamp)
+                    .and_then(hexgate_db::parse_emby_account_expiry_end)
                     .filter(|dt| *dt > now)
                     .unwrap_or(now);
                 let new_exp = (base + ChronoDuration::days(duration_days)).to_rfc3339();
@@ -3820,8 +3820,8 @@ impl PaymentService {
         let mut last_id = String::new();
 
         while due_handled < target {
-            let candidates: Vec<(String, String, String)> = sqlx::query_as(
-                "SELECT order_id, expires_at, provider_order_id FROM payment_orders WHERE pay_status = 'unpaid' AND expires_at IS NOT NULL AND expires_at != '' AND order_id > ? ORDER BY order_id ASC LIMIT ?",
+            let candidates: Vec<(String, String, String, String)> = sqlx::query_as(
+                "SELECT order_id, expires_at, provider, provider_order_id FROM payment_orders WHERE pay_status = 'unpaid' AND expires_at IS NOT NULL AND expires_at != '' AND order_id > ? ORDER BY order_id ASC LIMIT ?",
             )
             .bind(&last_id)
             .bind(PAGE_SIZE)
@@ -3833,7 +3833,7 @@ impl PaymentService {
                 break;
             }
             let batch_len = candidates.len();
-            for (order_id, expires_at, provider_order_id) in candidates {
+            for (order_id, expires_at, provider, provider_order_id) in candidates {
                 last_id = order_id.clone();
                 if due_handled >= target {
                     break;
@@ -3842,7 +3842,8 @@ impl PaymentService {
                     continue;
                 }
                 due_handled += 1;
-                if !provider_order_id.trim().is_empty()
+                if provider.trim().eq_ignore_ascii_case("xorpay")
+                    && !provider_order_id.trim().is_empty()
                     && let Some(ref client) = xorpay
                     && let Ok(q) = client.query_order(&order_id).await
                     && q.status == REMOTE_STATUS_PAID
@@ -4315,7 +4316,7 @@ impl PaymentService {
                             preserved_never_expires = current_never_expires;
                             target_exp = if let Some(cur) = current_exp
                                 .as_deref()
-                                .and_then(hexgate_db::parse_compat_timestamp)
+                                .and_then(hexgate_db::parse_emby_account_expiry_end)
                                 && days > 0
                             {
                                 (cur - ChronoDuration::days(days)).to_rfc3339()
@@ -7770,6 +7771,125 @@ mod tests {
                 .unwrap()
                 .pay_status,
             "unpaid"
+        );
+
+        mock_xorpay.abort();
+    }
+
+    #[tokio::test]
+    async fn wave27_d5_expire_unpaid_orders_skips_xorpay_for_epay_and_releases_stock_and_points() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let xorpay_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = xorpay_hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_xorpay = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"status":"payed","aoid":"ao_wrong_provider"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                xorpay: PaymentXorPayConfig {
+                    aid: "test_aid".into(),
+                    app_secret: "test_secret".into(),
+                    api_base: format!("http://{addr}"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"wave27-d5-secret",
+        )
+        .unwrap();
+        assert!(pay.xorpay_client().is_some());
+        pay.seed_default_products().await.unwrap();
+
+        let eco = pay.economy_service();
+        eco.ensure_user_account("u-w27-epay", "epay_user")
+            .await
+            .unwrap();
+        // Simulate 200 initial granules with 37 held by the unpaid EPay order (leaving 163).
+        eco.admin_airdrop(&["u-w27-epay".into()], 163, "seed", "admin")
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let overdue_exp = (now - ChronoDuration::minutes(10)).to_rfc3339();
+        let created_at = (now - ChronoDuration::minutes(25)).to_rfc3339();
+
+        sqlx::query("UPDATE payment_products SET stock = 10, reserved = 1 WHERE id = 'prod_month'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, points_used, points_discount_cents, amount_cents,
+                points_held, stock_reserved, provider, provider_order_id, pay_type,
+                query_token_hash, pay_status, grant_status, entitlement_snapshot_json,
+                expires_at, created_at, updated_at)
+               VALUES ('HX_W27_EPAY_EXPIRE', 'prod_month', '月卡', 'plan_renew', 'u-w27-epay', 'epay_user',
+                       1500, 37, 370, 1130, 1, 1, 'epay', 'epay_trade_999', 'alipay',
+                       'tok_w27_epay', 'unpaid', 'none', '{"duration_days":30}', ?, ?, ?)"#,
+        )
+        .bind(&overdue_exp)
+        .bind(&created_at)
+        .bind(&created_at)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let expired = pay.expire_unpaid_orders(50).await.unwrap();
+        assert_eq!(expired, 1);
+        assert_eq!(
+            xorpay_hits.load(Ordering::SeqCst),
+            0,
+            "expire_unpaid_orders must never query XorPay for EPay orders even with provider_order_id"
+        );
+
+        let ord = pay
+            .get_order("HX_W27_EPAY_EXPIRE")
+            .await
+            .unwrap()
+            .expect("order exists");
+        assert_eq!(ord.pay_status, "expired");
+
+        let (reserved_after,): (i64,) =
+            sqlx::query_as("SELECT reserved FROM payment_products WHERE id = 'prod_month'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(reserved_after, 0, "expired order must release reserved stock");
+
+        let balance_after = eco.get_user_balance("u-w27-epay").await.unwrap();
+        assert_eq!(
+            balance_after, 200,
+            "expired order must unhold and return 37 held points"
         );
 
         mock_xorpay.abort();

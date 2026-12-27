@@ -3453,15 +3453,7 @@ fn build_pt_source_from_instance(
             .unwrap_or(default)
     };
     let global_proxy = state.config.read().system.proxy.clone();
-    let proxy = {
-        let p = extra_str("proxy_url");
-        if !p.is_empty() {
-            p
-        } else {
-            let p2 = extra_str("proxy");
-            if !p2.is_empty() { p2 } else { global_proxy }
-        }
-    };
+    let proxy = effective_proxy_for_pt_source(inst, &global_proxy);
     let resolved_custom = match state.resolve_custom_pt_adapter_for_instance(inst) {
         Ok(v) => v,
         Err(e) => {
@@ -3499,6 +3491,7 @@ fn build_pt_source_from_instance(
         id: id.to_owned(),
         site_id,
         driver,
+        auth_type: pt_extra_str(inst, "auth_type"),
         base_url: inst.base_url.clone(),
         api_url: extra_str("api_url"),
         token: inst.token.trim().to_owned(),
@@ -3527,6 +3520,27 @@ fn build_pt_source_from_instance(
     }
 }
 
+fn effective_proxy_for_pt_source(inst: &PluginInstanceConfig, global_proxy: &str) -> String {
+    let p = pt_extra_str(inst, "proxy_url");
+    if !p.is_empty() {
+        return p;
+    }
+    let p2 = pt_extra_str(inst, "proxy");
+    if !p2.is_empty() {
+        return p2;
+    }
+    let api_url = pt_extra_str(inst, "api_url");
+    let target = if !inst.base_url.trim().is_empty() {
+        inst.base_url.trim()
+    } else {
+        api_url.as_str()
+    };
+    if hexgate_core::is_private_or_local_url(target) {
+        return "direct".to_owned();
+    }
+    global_proxy.trim().to_owned()
+}
+
 #[derive(Clone)]
 struct ResolvedPtKeepalivePolicy {
     site_id: String,
@@ -3540,6 +3554,17 @@ struct ResolvedPtKeepalivePolicy {
     checkin_risk_note: String,
     inactivity_days: i64,
     manual_login_remind_days: i64,
+    is_api_key_site: bool,
+}
+
+fn pt_instance_has_cookie(
+    inst: &PluginInstanceConfig,
+    policy: &ResolvedPtKeepalivePolicy,
+) -> bool {
+    if !pt_extra_str(inst, "cookie").is_empty() {
+        return true;
+    }
+    !policy.is_api_key_site && !inst.token.trim().is_empty()
 }
 
 fn pt_extra_str(inst: &PluginInstanceConfig, key: &str) -> String {
@@ -3589,10 +3614,32 @@ fn resolve_pt_keepalive_policy(
 ) -> ResolvedPtKeepalivePolicy {
     let raw_sid = pt_extra_str(inst, "site_id").to_ascii_lowercase();
     let driver = pt_extra_str(inst, "driver").to_ascii_lowercase();
+    let explicit_auth_type = pt_extra_str(inst, "auth_type");
     let preset = (!raw_sid.is_empty())
         .then(|| ptcatalog::find_builtin_by_id(&raw_sid))
         .flatten()
         .or_else(|| ptcatalog::match_preset_by_host(builtin_presets, &inst.base_url));
+
+    let effective_driver = if !driver.is_empty() {
+        driver.as_str()
+    } else if inst.plugin_type.trim().eq_ignore_ascii_case("torznab") {
+        ptcatalog::DRIVER_TORZNAB
+    } else if let Some(ref p) = preset {
+        p.driver.as_str()
+    } else {
+        ""
+    };
+    let effective_auth_type = if !explicit_auth_type.is_empty() {
+        explicit_auth_type.as_str()
+    } else if let Some(ref p) = preset
+        && hexgate_sources::is_api_key_auth_type(&p.auth_type)
+    {
+        p.auth_type.as_str()
+    } else {
+        ""
+    };
+    let has_explicit_cookie = !pt_extra_str(inst, "cookie").is_empty();
+    let has_explicit_api_key = !pt_extra_str(inst, "api_key").is_empty();
 
     let mut site_id = if !raw_sid.is_empty() {
         raw_sid
@@ -3604,6 +3651,13 @@ fn resolve_pt_keepalive_policy(
     if site_id == "m-team" {
         site_id = "mteam".to_owned();
     }
+
+    let is_api_key_site = hexgate_sources::is_api_key_pt_config(
+        effective_driver,
+        effective_auth_type,
+        has_explicit_cookie,
+        has_explicit_api_key,
+    ) || site_id == "mteam";
 
     let site_name = if !inst.name.trim().is_empty() {
         inst.name.trim().to_owned()
@@ -3632,7 +3686,7 @@ fn resolve_pt_keepalive_policy(
         .map(|c| c.risk_note.trim().to_owned())
         .unwrap_or_default();
 
-    if driver == ptcatalog::DRIVER_MTEAM_API || site_id == "mteam" {
+    if effective_driver.eq_ignore_ascii_case(ptcatalog::DRIVER_MTEAM_API) || site_id == "mteam" {
         keepalive_mode = ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY.to_owned();
         checkin_supported = false;
         inactivity_days = preset
@@ -3642,6 +3696,18 @@ fn resolve_pt_keepalive_policy(
         if checkin_risk_note.is_empty() {
             checkin_risk_note =
                 "M-Team 使用 API-Key 且严禁脚本保活，仅建议浏览器定期手动登录".to_owned();
+        }
+    } else if is_api_key_site {
+        keepalive_mode = ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY.to_owned();
+        checkin_supported = false;
+        if checkin_risk_note.is_empty() {
+            checkin_risk_note = if effective_driver.eq_ignore_ascii_case(ptcatalog::DRIVER_TORZNAB)
+            {
+                "Torznab 聚合索引器使用 API-Key，无需脚本保活或自动签到".to_owned()
+            } else {
+                "该站点使用 API-Key/Token 认证，禁止将凭据作为 Cookie 执行脚本保活，仅支持手动登录提醒"
+                    .to_owned()
+            };
         }
     }
 
@@ -3690,6 +3756,7 @@ fn resolve_pt_keepalive_policy(
         checkin_risk_note,
         inactivity_days,
         manual_login_remind_days,
+        is_api_key_site,
     }
 }
 
@@ -3698,10 +3765,10 @@ pub(crate) fn pt_instance_is_web_visit_without_cookie(
 ) -> Option<(String, String, i32, bool)> {
     let builtin_presets = ptcatalog::builtin_presets();
     let policy = resolve_pt_keepalive_policy(inst, &builtin_presets);
-    if policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_WEB_VISIT {
+    if policy.is_api_key_site || policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_WEB_VISIT {
         return None;
     }
-    let has_cookie = !inst.token.trim().is_empty() || !pt_extra_str(inst, "cookie").is_empty();
+    let has_cookie = pt_instance_has_cookie(inst, &policy);
     if has_cookie {
         return None;
     }
@@ -4003,7 +4070,9 @@ async fn build_pt_keepalive_site_view(
         .map(|p| p.next_checkin_at.clone())
         .unwrap_or_default();
 
-    let has_cookie = !inst.token.trim().is_empty() || !pt_extra_str(inst, "cookie").is_empty();
+    let has_cookie = pt_instance_has_cookie(inst, policy);
+    let has_credential =
+        has_cookie || !inst.token.trim().is_empty() || !pt_extra_str(inst, "api_key").is_empty();
     let days_since_manual = days_since_iso(now, &manual_login_at);
 
     let active_ts = if policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY {
@@ -4149,7 +4218,7 @@ async fn build_pt_keepalive_site_view(
         "base_url": inst.base_url.trim(),
         "enabled": inst.enabled,
         "has_cookie": has_cookie,
-        "has_credential": has_cookie,
+        "has_credential": has_credential,
         "keepalive_mode": policy.keepalive_mode,
         "mode": policy.keepalive_mode,
         "keepalive_path": policy.keepalive_path,
@@ -4406,8 +4475,9 @@ async fn pt_keepalive_run(
             }
         }
         let policy = resolve_pt_keepalive_policy(inst, &builtin_presets);
-        let has_cookie = !inst.token.trim().is_empty() || !pt_extra_str(inst, "cookie").is_empty();
-        if policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_WEB_VISIT
+        let has_cookie = pt_instance_has_cookie(inst, &policy);
+        if policy.is_api_key_site
+            || policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_WEB_VISIT
             || !policy.keepalive_enabled
             || !has_cookie
         {
@@ -4555,7 +4625,10 @@ async fn pt_keepalive_run_single(
     let now_iso = now.to_rfc3339();
     ensure_persisted_site_entry(&mut persisted, &inst.id, &policy.site_id, &now_iso);
 
-    if eff_mode == "keepalive" && policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY {
+    if matches!(eff_mode, "keepalive" | "auto")
+        && (policy.is_api_key_site
+            || policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY)
+    {
         let snap = state
             .pt_keepalive
             .snapshots()
@@ -4620,23 +4693,28 @@ async fn pt_keepalive_run_single(
         }));
     }
 
-    let has_cookie = !inst.token.trim().is_empty() || !pt_extra_str(&inst, "cookie").is_empty();
+    let has_cookie = pt_instance_has_cookie(&inst, &policy);
     let web_visit_no_cookie =
-        policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_WEB_VISIT && !has_cookie;
+        !policy.is_api_key_site && policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_WEB_VISIT && !has_cookie;
 
-    let do_keepalive = eff_mode == "keepalive"
-        || (eff_mode == "auto"
-            && policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_WEB_VISIT
-            && policy.keepalive_enabled);
+    let do_keepalive = !policy.is_api_key_site
+        && (eff_mode == "keepalive"
+            || (eff_mode == "auto"
+                && policy.keepalive_mode == ptcatalog::KEEPALIVE_MODE_WEB_VISIT
+                && policy.keepalive_enabled));
     // In `auto` / default trigger mode, strictly respect per-site `auto_checkin`!
     // Explicit `mode == "checkin"` only runs if the site supports checkin and is not manual_only.
-    let mut do_checkin = match eff_mode {
-        "checkin" => {
-            policy.checkin_supported
-                && policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY
+    let mut do_checkin = if policy.is_api_key_site {
+        false
+    } else {
+        match eff_mode {
+            "checkin" => {
+                policy.checkin_supported
+                    && policy.keepalive_mode != ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY
+            }
+            "auto" => policy.auto_checkin && policy.checkin_supported,
+            _ => false,
         }
-        "auto" => policy.auto_checkin && policy.checkin_supported,
-        _ => false,
     };
 
     let mut messages = Vec::new();
@@ -6018,7 +6096,7 @@ fn build_pt_cookie_sync_report_json(
     })
 }
 
-async fn mark_pt_cookies_updated(state: &AppState, before: &[PluginInstanceConfig], after: &[PluginInstanceConfig]) {
+pub(crate) async fn mark_pt_cookies_updated(state: &AppState, before: &[PluginInstanceConfig], after: &[PluginInstanceConfig]) {
     let effective_cookie = |i: &PluginInstanceConfig| -> String {
         let t = i.token.trim();
         if !t.is_empty() {
@@ -6079,6 +6157,9 @@ fn pt_instance_needs_auto_rss_fill(inst: &PluginInstanceConfig, force: bool) -> 
     if !inst.enabled || !inst.plugin_type.trim().eq_ignore_ascii_case("pt") {
         return false;
     }
+    if hexgate_sources::is_api_key_auth_type(&pt_extra_str(inst, "auth_type")) {
+        return false;
+    }
     let drv = pt_extra_str(inst, "driver").to_ascii_lowercase();
     let sid = pt_extra_str(inst, "site_id").to_ascii_lowercase();
     let is_nexusphp = if drv.is_empty() {
@@ -6103,7 +6184,7 @@ fn pt_instance_needs_auto_rss_fill(inst: &PluginInstanceConfig, force: bool) -> 
 
 /// Synchronously probe enabled NexusPHP PT instances for passkey + `auto_rss_url` and persist
 /// discovered values into `config.yaml` without overriding custom `rss_url` (Go `autoFillPTRSSForInstances` parity).
-async fn autofill_pt_rss_for_instances(
+pub(crate) async fn autofill_pt_rss_for_instances(
     state: &AppState,
     instance_ids: &[String],
     force: bool,
@@ -6997,25 +7078,76 @@ fn default_preview_op() -> String {
     "latest".into()
 }
 
+fn sanitize_preview_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_secret_mask_sentinel(trimmed) {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn merge_flat_preview_credentials(req: &mut AdapterPreviewReq) {
-    if !req.cookie.trim().is_empty() {
-        req.credentials.cookie = req.cookie.trim().to_owned();
+    // Strip mask sentinel placeholders ("********" / "••••••••") from pre-populated nested
+    // credentials & settings so literal mask values are NEVER sent to upstream PT sites.
+    req.credentials.cookie = sanitize_preview_secret(&req.credentials.cookie);
+    req.credentials.authorization = sanitize_preview_secret(&req.credentials.authorization);
+    req.credentials.api_key = sanitize_preview_secret(&req.credentials.api_key);
+    req.credentials.passkey = sanitize_preview_secret(&req.credentials.passkey);
+    req.credentials.rss_url = sanitize_preview_secret(&req.credentials.rss_url);
+    req.credentials.user_agent = req.credentials.user_agent.trim().to_owned();
+    req.credentials
+        .settings
+        .retain(|_, v| !is_secret_mask_sentinel(v));
+
+    let flat_cookie = sanitize_preview_secret(&req.cookie);
+    if !flat_cookie.is_empty() {
+        req.credentials.cookie = flat_cookie;
     }
-    if !req.authorization.trim().is_empty() {
-        req.credentials.authorization = req.authorization.trim().to_owned();
+    let flat_authorization = sanitize_preview_secret(&req.authorization);
+    if !flat_authorization.is_empty() {
+        req.credentials.authorization = flat_authorization;
     }
-    if !req.api_key.trim().is_empty() {
-        req.credentials.api_key = req.api_key.trim().to_owned();
+    let flat_api_key = sanitize_preview_secret(&req.api_key);
+    if !flat_api_key.is_empty() {
+        req.credentials.api_key = flat_api_key;
     }
-    if !req.passkey.trim().is_empty() {
-        req.credentials.passkey = req.passkey.trim().to_owned();
+    let flat_passkey = sanitize_preview_secret(&req.passkey);
+    if !flat_passkey.is_empty() {
+        req.credentials.passkey = flat_passkey;
     }
-    if !req.rss_url.trim().is_empty() {
-        req.credentials.rss_url = req.rss_url.trim().to_owned();
+    let flat_rss_url = sanitize_preview_secret(&req.rss_url);
+    if !flat_rss_url.is_empty() {
+        req.credentials.rss_url = flat_rss_url;
     }
     if !req.user_agent.trim().is_empty() {
         req.credentials.user_agent = req.user_agent.trim().to_owned();
     }
+}
+
+fn find_matched_pt_instance_for_adapter(
+    state: &AppState,
+    adapter_id: &str,
+) -> Option<PluginInstanceConfig> {
+    let norm = adapter_id.trim();
+    if norm.is_empty() {
+        return None;
+    }
+    let instances = state.config.read().plugins.instances.clone();
+    instances
+        .iter()
+        .find(|i| {
+            i.plugin_type.trim().eq_ignore_ascii_case("pt")
+                && pt_extra_str(i, "custom_adapter_id").eq_ignore_ascii_case(norm)
+        })
+        .or_else(|| {
+            instances.iter().find(|i| {
+                i.plugin_type.trim().eq_ignore_ascii_case("pt")
+                    && (pt_extra_str(i, "site_id").eq_ignore_ascii_case(norm)
+                        || i.id.trim().eq_ignore_ascii_case(norm))
+            })
+        })
+        .cloned()
 }
 
 async fn preview_custom_pt_adapter_inline(
@@ -7038,13 +7170,38 @@ async fn preview_custom_pt_adapter_inline(
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
     merge_flat_preview_credentials(&mut req);
-    run_adapter_preview(&state, &pkg, req, None, None).await
+
+    // Optionally match an existing PT instance & persisted adapter settings by `pkg.id` so
+    // inline previews inherit instance-level proxy/TLS, metadata, and stored settings while
+    // still honoring any explicit overrides supplied in the preview request.
+    let matched_inst = find_matched_pt_instance_for_adapter(&state, &pkg.id);
+    if let Some(ref inst) = matched_inst {
+        apply_instance_fallback_credentials_for_adapter_preview(inst, &mut req);
+    }
+    let stored_settings = {
+        let norm_id = pkg.id.trim().to_ascii_lowercase();
+        if norm_id.is_empty() {
+            None
+        } else {
+            state
+                .store
+                .get_custom_pt_adapter(&norm_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|row| parse_adapter_settings_json(&row.settings_json))
+        }
+    };
+    run_adapter_preview(&state, &pkg, req, stored_settings, matched_inst.as_ref()).await
 }
 
 fn apply_instance_fallback_credentials_for_adapter_preview(
     inst: &PluginInstanceConfig,
     req: &mut AdapterPreviewReq,
 ) {
+    let caller_provided_cookie = !req.credentials.cookie.trim().is_empty();
+    let caller_provided_api_key = !req.credentials.api_key.trim().is_empty();
+
     if req.base_url.trim().is_empty() && !inst.base_url.trim().is_empty() {
         req.base_url = inst.base_url.trim().to_owned();
     }
@@ -7053,10 +7210,10 @@ fn apply_instance_fallback_credentials_for_adapter_preview(
     // skipped or overwritten by legacy `inst.token`.
     let extra_cookie = pt_extra_str(inst, "cookie");
     let extra_api_key = pt_extra_str(inst, "api_key");
-    if req.credentials.cookie.trim().is_empty() && !extra_cookie.is_empty() {
+    if !caller_provided_cookie && !extra_cookie.is_empty() {
         req.credentials.cookie = extra_cookie;
     }
-    if req.credentials.api_key.trim().is_empty() && !extra_api_key.is_empty() {
+    if !caller_provided_api_key && !extra_api_key.is_empty() {
         req.credentials.api_key = extra_api_key;
     }
 
@@ -7064,23 +7221,24 @@ fn apply_instance_fallback_credentials_for_adapter_preview(
     if !inst_token.is_empty() {
         let auth_type = pt_extra_str(inst, "auth_type").to_ascii_lowercase();
         let driver = pt_extra_str(inst, "driver").to_ascii_lowercase();
-        let is_api_key_only = matches!(auth_type.as_str(), "apikey" | "api_key" | "token")
+        let is_api_key_only = hexgate_sources::is_api_key_auth_type(&auth_type)
             || matches!(driver.as_str(), "mteam_api" | "torznab");
         let is_cookie_only = auth_type == "cookie";
 
         if is_api_key_only {
             // API-key / token-based sites: NEVER copy `inst.token` into `cookie`.
-            if req.credentials.api_key.trim().is_empty() {
+            if !caller_provided_api_key && req.credentials.api_key.trim().is_empty() {
                 req.credentials.api_key = inst_token.to_owned();
             }
         } else if is_cookie_only {
             // Cookie-based sites: NEVER copy `inst.token` into `api_key`.
-            if req.credentials.cookie.trim().is_empty() {
+            if !caller_provided_cookie && req.credentials.cookie.trim().is_empty() {
                 req.credentials.cookie = inst_token.to_owned();
             }
-        } else {
-            // Unspecified auth_type/driver: avoid clobbering explicit fields and do not copy
-            // `inst.token` into `api_key` when a Cookie is already explicitly configured.
+        } else if !caller_provided_cookie && !caller_provided_api_key {
+            // Unspecified auth_type/driver: only fall back `inst.token` when the caller did
+            // not explicitly override either credential side (prevents cross-header pollution),
+            // and never copy `inst.token` into `api_key` when a Cookie is already configured.
             let has_cookie = !req.credentials.cookie.trim().is_empty();
             let has_api_key = !req.credentials.api_key.trim().is_empty();
             if !has_cookie {
@@ -7137,28 +7295,12 @@ async fn preview_custom_pt_adapter_by_id(
     let mut req = body.map(|b| b.0).unwrap_or_default();
     merge_flat_preview_credentials(&mut req);
 
-    let instances = state.config.read().plugins.instances.clone();
-    let matched_inst = instances
-        .iter()
-        .find(|i| {
-            i.plugin_type.trim().eq_ignore_ascii_case("pt")
-                && pt_extra_str(i, "custom_adapter_id").eq_ignore_ascii_case(&pkg.id)
-        })
-        .or_else(|| {
-            instances.iter().find(|i| {
-                i.plugin_type.trim().eq_ignore_ascii_case("pt")
-                    && (pt_extra_str(i, "site_id").eq_ignore_ascii_case(&pkg.id)
-                        || i.id.trim().eq_ignore_ascii_case(&pkg.id))
-            })
-        })
-        .cloned();
+    let matched_inst = find_matched_pt_instance_for_adapter(&state, &pkg.id);
 
-    // Auto-fallback to saved PT plugin instance credentials matching `custom_adapter_id` FIRST,
-    // then `site_id` or `id`, when neither `cookie` nor `api_key` was explicitly provided.
-    if req.credentials.cookie.trim().is_empty()
-        && req.credentials.api_key.trim().is_empty()
-        && let Some(ref inst) = matched_inst
-    {
+    // Always fill missing metadata (`base_url`, `passkey`, `rss_url`, `user_agent`,
+    // `authorization`) and missing-side credentials from the matched PT instance while
+    // respecting any caller-provided partial overrides without cross-header token pollution.
+    if let Some(ref inst) = matched_inst {
         apply_instance_fallback_credentials_for_adapter_preview(inst, &mut req);
     }
 
@@ -7175,7 +7317,7 @@ fn build_pt_adapter_preview_http_client(
     let effective_proxy = match matched_inst {
         Some(inst) => effective_proxy_for_pt_rss(inst, target_url, &global_proxy),
         None => {
-            if crate::state::is_private_or_local_base_url(target_url) {
+            if hexgate_core::is_private_or_local_url(target_url) {
                 Some("direct".to_owned())
             } else {
                 let gp = global_proxy.trim();
@@ -8785,12 +8927,7 @@ fn persist_learned_downloader_path_mapping(
 
     if !dl_id.is_empty() {
         for inst in &mut next.plugins.instances {
-            let is_dl = inst.normalized_category() == "downloader"
-                || matches!(
-                    inst.plugin_type.trim().to_ascii_lowercase().as_str(),
-                    "qbittorrent" | "qb" | "transmission" | "tr"
-                );
-            if !is_dl {
+            if !is_downloader_plugin_instance(state, inst) {
                 continue;
             }
             if !inst.id.trim().eq_ignore_ascii_case(dl_id)
@@ -9221,23 +9358,21 @@ fn build_pt_source_for_downloader_submit(
             .and_then(|v| v.as_bool())
             .unwrap_or(def)
     };
-    let proxy_url = {
-        let p = plugin_extra_str(inst, "proxy_url");
-        if !p.is_empty() {
-            p
-        } else {
-            let p2 = plugin_extra_str(inst, "proxy");
-            if !p2.is_empty() {
-                p2
-            } else {
-                global_proxy.to_owned()
-            }
-        }
-    };
+    let proxy_url = effective_proxy_for_pt_source(inst, global_proxy);
     let id = if inst.id.trim().is_empty() {
         inst.name.trim().to_owned()
     } else {
         inst.id.trim().to_owned()
+    };
+    let driver = {
+        let d = plugin_extra_str(inst, "driver");
+        if !d.is_empty() {
+            d
+        } else if inst.plugin_type.trim().eq_ignore_ascii_case("torznab") {
+            ptcatalog::DRIVER_TORZNAB.to_owned()
+        } else {
+            String::new()
+        }
     };
     let mut cfg = PtSourceConfig {
         id: id.clone(),
@@ -9245,7 +9380,8 @@ fn build_pt_source_for_downloader_submit(
             let s = plugin_extra_str(inst, "site_id");
             if !s.is_empty() { s } else { id }
         },
-        driver: plugin_extra_str(inst, "driver"),
+        driver,
+        auth_type: pt_extra_str(inst, "auth_type"),
         base_url: inst.base_url.clone(),
         api_url: plugin_extra_str(inst, "api_url"),
         token: inst.token.trim().to_owned(),
@@ -13122,7 +13258,9 @@ async fn dispatch_mcp_tool(
                 } else {
                     acc.role.trim()
                 };
-                push_acc(name.clone(), role, acc.enabled, name, 0);
+                let (quota_key, eff_budget) =
+                    crate::state::open115_quota_key_and_budget(acc, &cfg, None);
+                push_acc(name, role, acc.enabled, quota_key, eff_budget);
             }
             Ok(json!({
                 "accounts": accounts,
@@ -14048,6 +14186,12 @@ async fn dispatch_mcp_tool(
                     .await
             {
                 for row in stored {
+                    if !allowed_sources.is_empty()
+                        && !allowed_sources
+                            .contains(&row.source_instance_id.trim().to_ascii_lowercase())
+                    {
+                        continue;
+                    }
                     let cand = CandidateInput::from(&row);
                     let fp = cand.fingerprint.trim().to_ascii_lowercase();
                     if fp.is_empty() || seen_fps.insert(fp) {
@@ -14058,7 +14202,10 @@ async fn dispatch_mcp_tool(
 
             // Include online HexPool P2P candidates when HexPool is enabled & connected
             let hp_cfg = state.config.read().hexpool.clone();
-            if hp_cfg.enabled
+            let allow_hexpool =
+                allowed_sources.is_empty() || allowed_sources.contains("hexpool");
+            if allow_hexpool
+                && hp_cfg.enabled
                 && !hp_cfg.pool_url.trim().is_empty()
                 && !hp_cfg.node_token.trim().is_empty()
                 && media.tmdb_id > 0
@@ -20494,5 +20641,790 @@ function download(ctx) {
             effective_proxy_for_cookiecloud("https://cookiecloud.example.com", "   "),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn wave27_d4_keepalive_policy_and_pt_source_proxy_for_api_key_and_local_sites() {
+        let presets = ptcatalog::builtin_presets();
+
+        // 1. Non-preset API-Key (`auth_type` in apikey/api_key/token) & Torznab sites must all
+        //    resolve to `manual_only` and NEVER treat `inst.token` as a browser Cookie.
+        for auth_val in ["apikey", "api_key", "token"] {
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "auth_type".into(),
+                serde_yaml_ng::Value::String(auth_val.into()),
+            );
+            extra.insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+            extra.insert("auto_checkin".into(), serde_yaml_ng::Value::Bool(true));
+            let inst = PluginInstanceConfig {
+                id: format!("pt-nonpreset-{auth_val}"),
+                name: format!("Custom API {auth_val}"),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: "https://custom-api.example.invalid".into(),
+                token: "secret-api-token-never-cookie".into(),
+                extra,
+                ..Default::default()
+            };
+            let policy = resolve_pt_keepalive_policy(&inst, &presets);
+            assert!(policy.is_api_key_site, "auth_type={auth_val}");
+            assert_eq!(
+                policy.keepalive_mode,
+                ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY,
+                "auth_type={auth_val}"
+            );
+            assert!(!policy.keepalive_enabled);
+            assert!(!policy.checkin_supported);
+            assert!(!policy.auto_checkin);
+            assert!(
+                !pt_instance_has_cookie(&inst, &policy),
+                "inst.token must not be treated as cookie for auth_type={auth_val}"
+            );
+        }
+
+        let torznab_inst_policy = PluginInstanceConfig {
+            id: "pt-torznab-check".into(),
+            name: "Local Jackett".into(),
+            plugin_type: "torznab".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab".into(),
+            token: "jackett-api-key".into(),
+            ..Default::default()
+        };
+        let tz_policy = resolve_pt_keepalive_policy(&torznab_inst_policy, &presets);
+        assert!(tz_policy.is_api_key_site);
+        assert_eq!(tz_policy.keepalive_mode, ptcatalog::KEEPALIVE_MODE_MANUAL_ONLY);
+        assert!(!tz_policy.keepalive_enabled);
+        assert!(!tz_policy.checkin_supported);
+        assert!(!pt_instance_has_cookie(&torznab_inst_policy, &tz_policy));
+
+        // 2. Local direct proxy resolution: explicit instance proxy wins; private/local falls back
+        //    to "direct"; public falls back to global proxy.
+        assert_eq!(
+            effective_proxy_for_pt_source(&torznab_inst_policy, "http://198.51.100.10:7890"),
+            "direct"
+        );
+        let mut public_inst = PluginInstanceConfig {
+            id: "pt-public".into(),
+            plugin_type: "pt".into(),
+            base_url: "https://tracker.example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_proxy_for_pt_source(&public_inst, "http://198.51.100.10:7890"),
+            "http://198.51.100.10:7890"
+        );
+        public_inst.base_url = "http://192.168.1.50:8080".into();
+        assert_eq!(
+            effective_proxy_for_pt_source(&public_inst, "http://198.51.100.10:7890"),
+            "direct"
+        );
+        public_inst.extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("http://10.0.0.2:7890".into()),
+        );
+        assert_eq!(
+            effective_proxy_for_pt_source(&public_inst, "http://198.51.100.10:7890"),
+            "http://10.0.0.2:7890"
+        );
+
+        // 3. End-to-end HTTP checks: keepalive routes skip API-key & Torznab sites without HTTP;
+        //    `build_pt_source_from_instance` & `build_pt_source_for_downloader_submit` bypass
+        //    unreachable global proxy for local URLs and NEVER send `inst.token` as `Cookie`.
+        let (_dir, state, app, tok) = setup_test_app().await;
+        let ka_hits = Arc::new(AtomicUsize::new(0));
+        let cookie_leaks = Arc::new(AtomicUsize::new(0));
+        let ka_hits_idx = ka_hits.clone();
+        let ka_hits_att = ka_hits.clone();
+        let leaks_dl = cookie_leaks.clone();
+        let mock_pt = Router::new()
+            .route(
+                "/index.php",
+                get(move || {
+                    let hits = ka_hits_idx.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html>must never be called for api-key sites</html>"
+                    }
+                }),
+            )
+            .route(
+                "/attendance.php",
+                get(move || {
+                    let hits = ka_hits_att.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "<html>must never be called for api-key sites</html>"
+                    }
+                }),
+            )
+            .route(
+                "/dl.torrent",
+                get(move |headers: HeaderMap| {
+                    let leaks = leaks_dl.clone();
+                    async move {
+                        if headers.get(header::COOKIE).is_some() {
+                            leaks.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (
+                            StatusCode::FOUND,
+                            [(
+                                header::LOCATION,
+                                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                            )],
+                        )
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_pt).await;
+        });
+
+        let mut apikey_extra = BTreeMap::new();
+        apikey_extra.insert(
+            "auth_type".into(),
+            serde_yaml_ng::Value::String("api_key".into()),
+        );
+        apikey_extra.insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+        apikey_extra.insert("auto_checkin".into(), serde_yaml_ng::Value::Bool(true));
+        let apikey_inst = PluginInstanceConfig {
+            id: "pt-nonpreset-apikey".into(),
+            name: "NonPresetApiKey".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            token: "secret-token-must-not-be-cookie".into(),
+            extra: apikey_extra,
+            ..Default::default()
+        };
+        let torznab_inst = PluginInstanceConfig {
+            id: "pt-torznab-api".into(),
+            name: "LocalTorznab".into(),
+            plugin_type: "torznab".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            token: "torznab-secret-key".into(),
+            ..Default::default()
+        };
+        {
+            let mut next = state.config.read().clone();
+            next.system.proxy = "http://127.0.0.1:1".into();
+            next.plugins.instances.push(apikey_inst.clone());
+            next.plugins.instances.push(torznab_inst.clone());
+            state.persist_config(None, next).unwrap();
+        }
+
+        // Batch keepalive run skips both instances (0 executed, 0 HTTP hits).
+        let (st_run, resp_run) = call_json(
+            &app,
+            "POST",
+            "/api/pt/keepalive/run",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_run, StatusCode::OK, "resp_run={resp_run}");
+        assert_eq!(resp_run["executed"], 0);
+        assert_eq!(ka_hits.load(Ordering::SeqCst), 0);
+
+        // Single keepalive run returns `manual_only` for both `keepalive` & `auto` modes.
+        for mode in ["keepalive", "auto"] {
+            let (st_s, resp_s) = call_json(
+                &app,
+                "POST",
+                "/api/pt/keepalive/pt-nonpreset-apikey/run",
+                Some(&tok),
+                Some(json!({ "mode": mode })),
+            )
+            .await;
+            assert_eq!(st_s, StatusCode::OK, "mode={mode} resp={resp_s}");
+            assert_eq!(resp_s["data"]["keepalive_status"], "manual_only");
+        }
+        let (st_tz, resp_tz) = call_json(
+            &app,
+            "POST",
+            "/api/pt/keepalive/pt-torznab-api/run",
+            Some(&tok),
+            Some(json!({ "mode": "keepalive" })),
+        )
+        .await;
+        assert_eq!(st_tz, StatusCode::OK, "resp_tz={resp_tz}");
+        assert_eq!(resp_tz["data"]["keepalive_status"], "manual_only");
+        assert_eq!(ka_hits.load(Ordering::SeqCst), 0);
+
+        // Status endpoint reports `manual_only` and `has_cookie: false` (never conflating token).
+        let (st_status, resp_status) = call_json(
+            &app,
+            "GET",
+            "/api/pt/keepalive/status",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_status, StatusCode::OK, "resp_status={resp_status}");
+        let item_ak = resp_status["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["instance_id"] == "pt-nonpreset-apikey")
+            .expect("pt-nonpreset-apikey in status");
+        assert_eq!(item_ak["keepalive_mode"], "manual_only");
+        assert_eq!(item_ak["has_cookie"], false);
+        assert_eq!(item_ak["has_credential"], true);
+
+        // Both `build_pt_source_from_instance` and `build_pt_source_for_downloader_submit` must
+        // pass `auth_type` (zero Cookie leak) and bypass the unreachable global proxy for local URL.
+        let src_main = build_pt_source_from_instance(&state, &apikey_inst)
+            .expect("build_pt_source_from_instance");
+        let payload_main = src_main
+            .fetch_torrent_payload(&format!("http://{addr}/dl.torrent"), "")
+            .await
+            .expect("local PT fetch must bypass unreachable global proxy");
+        assert_eq!(payload_main.kind, "magnet");
+
+        let state_dir = state.data_dir().join("plugins").join("state");
+        let src_submit = build_pt_source_for_downloader_submit(
+            &state,
+            &apikey_inst,
+            &state_dir,
+            "http://127.0.0.1:1",
+        )
+        .expect("build_pt_source_for_downloader_submit");
+        let payload_submit = src_submit
+            .fetch_torrent_payload(&format!("http://{addr}/dl.torrent"), "")
+            .await
+            .expect("downloader submit local PT fetch must bypass unreachable global proxy");
+        assert_eq!(payload_submit.kind, "magnet");
+
+        assert_eq!(
+            cookie_leaks.load(Ordering::SeqCst),
+            0,
+            "auth_type=api_key must never leak inst.token as HTTP Cookie header"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave27_d4_custom_adapter_preview_strips_mask_merges_partial_override_and_inline_inst()
+    {
+        // 1. `merge_flat_preview_credentials` strips mask sentinels from flat fields, nested
+        //    credentials, and nested settings while preserving real non-mask values.
+        let mut masked_req = AdapterPreviewReq {
+            cookie: "********".into(),
+            authorization: "••••••••".into(),
+            api_key: "********".into(),
+            passkey: "••••••••".into(),
+            rss_url: "********".into(),
+            credentials: AdapterCredentials {
+                cookie: "********".into(),
+                authorization: "••••••••".into(),
+                api_key: "••••••••".into(),
+                passkey: "********".into(),
+                rss_url: "••••••••".into(),
+                user_agent: "KeepUA/1.0".into(),
+                settings: BTreeMap::from([
+                    ("api_secret".into(), "********".into()),
+                    ("alt_secret".into(), "••••••••".into()),
+                    ("region".into(), "hk".into()),
+                ]),
+            },
+            ..Default::default()
+        };
+        merge_flat_preview_credentials(&mut masked_req);
+        assert!(masked_req.credentials.cookie.is_empty());
+        assert!(masked_req.credentials.authorization.is_empty());
+        assert!(masked_req.credentials.api_key.is_empty());
+        assert!(masked_req.credentials.passkey.is_empty());
+        assert!(masked_req.credentials.rss_url.is_empty());
+        assert_eq!(masked_req.credentials.user_agent, "KeepUA/1.0");
+        assert!(!masked_req.credentials.settings.contains_key("api_secret"));
+        assert!(!masked_req.credentials.settings.contains_key("alt_secret"));
+        assert_eq!(
+            masked_req.credentials.settings.get("region").map(String::as_str),
+            Some("hk")
+        );
+
+        // Top-level mask must never clobber a real nested credential.
+        let mut keep_real_req = AdapterPreviewReq {
+            cookie: "********".into(),
+            credentials: AdapterCredentials {
+                cookie: "real-nested-cookie".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        merge_flat_preview_credentials(&mut keep_real_req);
+        assert_eq!(keep_real_req.credentials.cookie, "real-nested-cookie");
+
+        // 2. Partial override still fills missing metadata & explicit opposite-side credentials,
+        //    and NEVER cross-contaminates `inst.token` into the opposite field.
+        let mut inst_full = PluginInstanceConfig {
+            id: "pt-partial-inst".into(),
+            plugin_type: "pt".into(),
+            base_url: "https://preview.example.com".into(),
+            token: "legacy-token-should-not-cross-pollute".into(),
+            ..Default::default()
+        };
+        inst_full.extra.insert(
+            "api_key".into(),
+            serde_yaml_ng::Value::String("saved-api-key".into()),
+        );
+        inst_full.extra.insert(
+            "passkey".into(),
+            serde_yaml_ng::Value::String("saved-passkey".into()),
+        );
+        inst_full.extra.insert(
+            "rss_url".into(),
+            serde_yaml_ng::Value::String("https://preview.example.com/rss.php".into()),
+        );
+        inst_full.extra.insert(
+            "user_agent".into(),
+            serde_yaml_ng::Value::String("SavedUA/2.0".into()),
+        );
+        inst_full.extra.insert(
+            "authorization".into(),
+            serde_yaml_ng::Value::String("Bearer saved-auth".into()),
+        );
+        let mut partial_cookie_req = AdapterPreviewReq {
+            cookie: "override-cookie".into(),
+            ..Default::default()
+        };
+        merge_flat_preview_credentials(&mut partial_cookie_req);
+        apply_instance_fallback_credentials_for_adapter_preview(
+            &inst_full,
+            &mut partial_cookie_req,
+        );
+        assert_eq!(partial_cookie_req.base_url, "https://preview.example.com");
+        assert_eq!(partial_cookie_req.credentials.cookie, "override-cookie");
+        assert_eq!(partial_cookie_req.credentials.api_key, "saved-api-key");
+        assert_eq!(partial_cookie_req.credentials.passkey, "saved-passkey");
+        assert_eq!(
+            partial_cookie_req.credentials.rss_url,
+            "https://preview.example.com/rss.php"
+        );
+        assert_eq!(partial_cookie_req.credentials.user_agent, "SavedUA/2.0");
+        assert_eq!(
+            partial_cookie_req.credentials.authorization,
+            "Bearer saved-auth"
+        );
+
+        // Partial `api_key` override on an unspecified `auth_type` instance with only `inst.token`
+        // must NOT copy `inst.token` into `cookie`.
+        let mut inst_ambiguous = PluginInstanceConfig {
+            id: "pt-ambiguous-inst".into(),
+            plugin_type: "pt".into(),
+            base_url: "https://ambiguous.example.com".into(),
+            token: "ambiguous-legacy-token".into(),
+            ..Default::default()
+        };
+        inst_ambiguous.extra.insert(
+            "passkey".into(),
+            serde_yaml_ng::Value::String("pk-ambiguous".into()),
+        );
+        let mut partial_apikey_req = AdapterPreviewReq {
+            api_key: "override-api-key".into(),
+            ..Default::default()
+        };
+        merge_flat_preview_credentials(&mut partial_apikey_req);
+        apply_instance_fallback_credentials_for_adapter_preview(
+            &inst_ambiguous,
+            &mut partial_apikey_req,
+        );
+        assert_eq!(partial_apikey_req.base_url, "https://ambiguous.example.com");
+        assert_eq!(partial_apikey_req.credentials.api_key, "override-api-key");
+        assert!(
+            partial_apikey_req.credentials.cookie.is_empty(),
+            "partial api_key override must never copy legacy inst.token into cookie"
+        );
+        assert_eq!(partial_apikey_req.credentials.passkey, "pk-ambiguous");
+
+        // 3. End-to-end HTTP preview: both `/api/pt/adapters/{id}/preview` (partial override +
+        //    mask stripping) and `/api/pt/adapters/preview` (inline preview matching instance +
+        //    stored settings + proxy/TLS inheritance).
+        let (_dir, state, app, tok) = setup_test_app().await;
+        let pkg_json = json!({
+            "format_version": 1,
+            "id": "wave27-preview-site",
+            "name": "Wave27 Preview Site",
+            "version": "1.0.0",
+            "domains": ["preview.example.com"],
+            "operations": ["latest"],
+            "settings_fields": [
+                { "key": "region", "label": "Region", "default": "default-region" },
+                { "key": "api_secret", "label": "API Secret", "secret": true }
+            ],
+            "script": "function latest(ctx) { return [{ torrent_id: 't1', title: ctx.base_url + '|' + ctx.rss_url + '|' + (ctx.settings.region || '') + '|' + (ctx.settings.api_secret || ''), download_url: 'https://preview.example.com/dl/t1.torrent' }]; }"
+        })
+        .to_string();
+        let now_iso = Utc::now().to_rfc3339();
+        state
+            .store
+            .upsert_custom_pt_adapter(&CustomPtAdapterRow {
+                id: "wave27-preview-site".into(),
+                name: "Wave27 Preview Site".into(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                enabled: true,
+                package_json: pkg_json.clone(),
+                previous_package_json: String::new(),
+                previous_version: String::new(),
+                settings_json: json!({
+                    "region": "stored-hk",
+                    "api_secret": "real-stored-secret"
+                })
+                .to_string(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+            })
+            .await
+            .unwrap();
+
+        {
+            let mut next = state.config.read().clone();
+            let mut extra = BTreeMap::new();
+            extra.insert(
+                "custom_adapter_id".into(),
+                serde_yaml_ng::Value::String("wave27-preview-site".into()),
+            );
+            extra.insert(
+                "rss_url".into(),
+                serde_yaml_ng::Value::String("https://preview.example.com/rss.php".into()),
+            );
+            extra.insert(
+                "proxy_url".into(),
+                serde_yaml_ng::Value::String("http://10.0.0.5:7890".into()),
+            );
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "inst-wave27-preview".into(),
+                name: "Wave27 Preview Inst".into(),
+                plugin_type: "pt".into(),
+                category: "source".into(),
+                enabled: true,
+                base_url: "https://preview.example.com".into(),
+                insecure_tls: true,
+                extra,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        let matched = find_matched_pt_instance_for_adapter(&state, "wave27-preview-site")
+            .expect("matched PT instance for inline preview");
+        assert!(matched.insecure_tls);
+        assert_eq!(
+            effective_proxy_for_pt_rss(
+                &matched,
+                "https://preview.example.com",
+                "http://198.51.100.10:7890"
+            )
+            .as_deref(),
+            Some("http://10.0.0.5:7890")
+        );
+        assert!(
+            build_pt_adapter_preview_http_client(
+                &state,
+                Some(&matched),
+                "https://preview.example.com"
+            )
+            .is_some()
+        );
+
+        // By-ID preview with partial `cookie` override + masked setting sentinel:
+        // must still inherit `base_url` / `rss_url` from `matched_inst` AND stored `api_secret`.
+        let (st_by_id, resp_by_id) = call_json(
+            &app,
+            "POST",
+            "/api/pt/adapters/wave27-preview-site/preview",
+            Some(&tok),
+            Some(json!({
+                "operation": "latest",
+                "cookie": "caller-override-cookie",
+                "credentials": {
+                    "settings": { "api_secret": "********" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_by_id, StatusCode::OK, "resp_by_id={resp_by_id}");
+        assert_eq!(resp_by_id["ok"], true, "resp_by_id={resp_by_id}");
+        assert_eq!(
+            resp_by_id["items"][0]["title"],
+            "https://preview.example.com|https://preview.example.com/rss.php|stored-hk|real-stored-secret"
+        );
+
+        // Inline preview with `package_json`, masked cookie/secret, and explicit `region` override:
+        // must match `matched_inst` by `pkg.id`, inherit `base_url` / `rss_url` + stored `api_secret`,
+        // and honor the explicit `region` override.
+        let (st_inline, resp_inline) = call_json(
+            &app,
+            "POST",
+            "/api/pt/adapters/preview",
+            Some(&tok),
+            Some(json!({
+                "package_json": pkg_json,
+                "operation": "latest",
+                "cookie": "********",
+                "credentials": {
+                    "settings": {
+                        "region": "inline-us",
+                        "api_secret": "••••••••"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_inline, StatusCode::OK, "resp_inline={resp_inline}");
+        assert_eq!(resp_inline["ok"], true, "resp_inline={resp_inline}");
+        assert_eq!(
+            resp_inline["items"][0]["title"],
+            "https://preview.example.com|https://preview.example.com/rss.php|inline-us|real-stored-secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave27_d4_mcp_search_respects_source_ids_and_d6_open115_budget_key() {
+        let (_dir, state, app, tok) = setup_test_app().await;
+
+        // 1. Mock HexPool gateway to observe whether `subscriptions_search_now` calls it.
+        let hexpool_hits = Arc::new(AtomicUsize::new(0));
+        let hp_hits_srv = hexpool_hits.clone();
+        let mock_hp = Router::new().route(
+            "/hexpool/v1/resources",
+            get(move || {
+                let hits = hp_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "items": [{
+                            "sha1": "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+                            "file_size": 8_589_934_592_i64,
+                            "file_name": "Inception.2010.2160p.HexPool.mkv",
+                            "media_type": "movie",
+                            "tmdb_id": 27205,
+                            "online_holders_count": 3
+                        }],
+                        "total": 1,
+                        "page": 1,
+                        "page_size": 50
+                    }))
+                }
+            }),
+        );
+        let hp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hp_addr = hp_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(hp_listener, mock_hp).await;
+        });
+
+        {
+            let mut next = state.config.read().clone();
+            next.hexpool.enabled = true;
+            next.hexpool.pool_url = format!("http://{hp_addr}");
+            next.hexpool.node_token = "hp-wave27-token".into();
+            next.cookies.daily_budget = 888;
+            next.open_platform.client_id = "client-w27".into();
+
+            let mut acc_with_uid = hexgate_core::config::OpenPlatformAccount {
+                name: "OpenMain".into(),
+                user_id: "123456".into(),
+                enabled: true,
+                role: "main".into(),
+                access_token: "open-tok-1".into(),
+                ..Default::default()
+            };
+            acc_with_uid.extra.insert(
+                "daily_budget".into(),
+                serde_yaml_ng::Value::Number(1500_u64.into()),
+            );
+            let acc_without_uid = hexgate_core::config::OpenPlatformAccount {
+                name: "OpenNoUid".into(),
+                user_id: String::new(),
+                enabled: true,
+                role: "open".into(),
+                access_token: "open-tok-2".into(),
+                ..Default::default()
+            };
+            next.open_platform.accounts.push(acc_with_uid);
+            next.open_platform.accounts.push(acc_without_uid);
+            state.persist_config(None, next).unwrap();
+        }
+
+        // Create movie subscription via MCP.
+        let (st_c, created) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2701,
+                "method": "tools/call",
+                "params": {
+                    "name": "subscriptions_create",
+                    "arguments": { "kind": "movie", "tmdb_id": 27205, "title": "Inception" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK, "created={created}");
+        let created_payload: Value =
+            serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let sub_id = created_payload["id"].as_i64().unwrap();
+
+        // Insert two stored resource_candidates: one from `PT-Allowed`, one from `pt-blocked`.
+        let now_iso = Utc::now().to_rfc3339();
+        state
+            .store
+            .upsert_resource_candidate(&hexgate_db::ResourceCandidateRow {
+                fingerprint: "stored:pt-allowed:inception".into(),
+                source_instance_id: "PT-Allowed".into(),
+                source_kind: "pt".into(),
+                title: "Inception.2010.2160p.UHD.Allowed".into(),
+                download_url: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                tmdb_id: 27205,
+                size_bytes: 12_000_000_000,
+                seeders: Some(25),
+                download_factor: Some(0.0),
+                hit_and_run: Some(false),
+                observed_at: now_iso.clone(),
+                last_seen_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_resource_candidate(&hexgate_db::ResourceCandidateRow {
+                fingerprint: "stored:pt-blocked:inception".into(),
+                source_instance_id: "pt-blocked".into(),
+                source_kind: "pt".into(),
+                title: "Inception.2010.2160p.UHD.Blocked".into(),
+                download_url: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                tmdb_id: 27205,
+                size_bytes: 12_000_000_000,
+                seeders: Some(50),
+                download_factor: Some(0.0),
+                hit_and_run: Some(false),
+                observed_at: now_iso.clone(),
+                last_seen_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Case A: `source_ids_json = ["pt-allowed"]` -> only `PT-Allowed` stored candidate is
+        // included; `pt-blocked` is filtered out and remote HexPool is NOT queried.
+        sqlx::query("UPDATE subscriptions SET source_ids_json = ? WHERE id = ?")
+            .bind(r#"["pt-allowed"]"#)
+            .bind(sub_id)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        let (st_a, res_a) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2702,
+                "method": "tools/call",
+                "params": {
+                    "name": "subscriptions_search_now",
+                    "arguments": { "id": sub_id }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_a, StatusCode::OK, "res_a={res_a}");
+        assert_eq!(res_a["result"]["isError"], false, "res_a={res_a}");
+        let payload_a: Value =
+            serde_json::from_str(res_a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload_a["candidates_found"], 1, "payload_a={payload_a}");
+        assert_eq!(
+            hexpool_hits.load(Ordering::SeqCst),
+            0,
+            "HexPool must not be queried when source_ids_json excludes hexpool"
+        );
+
+        // Case B: `source_ids_json = ["HexPool"]` -> stored PT candidates are excluded and
+        // remote HexPool IS queried (case-insensitively).
+        sqlx::query("UPDATE subscriptions SET source_ids_json = ? WHERE id = ?")
+            .bind(r#"["HexPool"]"#)
+            .bind(sub_id)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        let (st_b, res_b) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2703,
+                "method": "tools/call",
+                "params": {
+                    "name": "subscriptions_search_now",
+                    "arguments": { "id": sub_id }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::OK, "res_b={res_b}");
+        assert_eq!(res_b["result"]["isError"], false, "res_b={res_b}");
+        let payload_b: Value =
+            serde_json::from_str(res_b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hexpool_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(payload_b["candidates_found"], 1, "payload_b={payload_b}");
+
+        // 2. D6-P2-1: MCP `accounts_budget_status` reuses `open115_quota_key_and_budget` for
+        //    Open115 accounts (`uid:<user_id>` / `open:<name>` + per-account or global budget).
+        let (st_bud, res_bud) = call_json(
+            &app,
+            "POST",
+            "/api/mcp",
+            Some(&tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2704,
+                "method": "tools/call",
+                "params": {
+                    "name": "accounts_budget_status",
+                    "arguments": {}
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_bud, StatusCode::OK, "res_bud={res_bud}");
+        assert_eq!(res_bud["result"]["isError"], false, "res_bud={res_bud}");
+        let bud_payload: Value =
+            serde_json::from_str(res_bud["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let accounts = bud_payload["accounts"].as_array().expect("accounts array");
+        let acc_main = accounts
+            .iter()
+            .find(|a| a["name"] == "OpenMain")
+            .expect("OpenMain in accounts_budget_status");
+        assert_eq!(acc_main["quota_key"], "uid:123456");
+        assert_eq!(acc_main["daily_budget"], 1500);
+
+        let acc_no_uid = accounts
+            .iter()
+            .find(|a| a["name"] == "OpenNoUid")
+            .expect("OpenNoUid in accounts_budget_status");
+        assert_eq!(acc_no_uid["quota_key"], "open:OpenNoUid");
+        assert_eq!(acc_no_uid["daily_budget"], 888);
     }
 }

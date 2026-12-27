@@ -675,55 +675,11 @@ fn normalize_system_proxy(proxy: Option<&str>) -> Option<&str> {
     Some(trimmed)
 }
 
-fn is_private_or_local_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000)
-}
-
-/// Returns `true` when `raw` targets a local, loopback, private, link-local, or CGNAT
-/// host/IP that must always bypass any configured outbound HTTP proxy.
+/// Returns `true` when `raw` targets a local, loopback, private, link-local, CGNAT,
+/// Docker/Compose internal, or link-local IPv6 zone host/IP that must always bypass
+/// any configured outbound HTTP proxy.
 pub fn is_private_or_local_url(raw: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
-        return false;
-    };
-    let Some(host_str) = parsed.host_str() else {
-        return false;
-    };
-    let host = host_str
-        .trim()
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.');
-    if host.is_empty() {
-        return false;
-    }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.ends_with(".lan")
-    {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => is_private_or_local_ipv4(v4),
-            std::net::IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    is_private_or_local_ipv4(mapped)
-                } else {
-                    v6.is_loopback()
-                        || v6.is_unspecified()
-                        || (v6.segments()[0] & 0xfe00) == 0xfc00
-                        || (v6.segments()[0] & 0xffc0) == 0xfe80
-                }
-            }
-        };
-    }
-    false
+    hexgate_core::is_private_or_local_url(raw)
 }
 
 #[derive(Clone)]
@@ -5865,6 +5821,110 @@ mod tests {
         assert_eq!(after_clear, "via-local!");
         assert_eq!(local_hits.load(Ordering::SeqCst), 2);
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        proxy_server.abort();
+        local_server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave27_d2_filemanager_local_bypass_covers_docker_and_ipv6_zone() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let local_urls = [
+            "http://openlist:5244/d/movie.mkv",
+            "http://host.docker.internal:5244/d/a.mkv",
+            "http://[fe80::1%eth0]:5244/d/a.mkv",
+            "http://[fe80::1%25eth0]:5244/d/a.mkv",
+        ];
+        for url in local_urls {
+            assert!(
+                is_private_or_local_url(url),
+                "expected local/private bypass for {url}"
+            );
+        }
+        assert!(!is_private_or_local_url("https://cdn.example.com/movie.mkv"));
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits_srv = proxy_hits.clone();
+        let proxy_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let hits = proxy_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nvia-proxy!";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let local_hits = Arc::new(AtomicUsize::new(0));
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_hits_srv = local_hits.clone();
+        let local_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = local_listener.accept().await else {
+                    break;
+                };
+                let hits = local_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nvia-local!";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().await.unwrap();
+        let fm = FileManagerService::new(DriverRegistry::new(), db.store());
+        fm.set_system_proxy(Some(&format!("http://{proxy_addr}")));
+
+        // Control: public URL picks the configured system_proxy client
+        let via_proxy = fm
+            .select_http_client("https://cdn.example.com/movie.mkv", false)
+            .get(format!("http://{local_addr}/probe"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(via_proxy, "via-proxy!");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+
+        // Docker single-label, host.docker.internal, and IPv6 link-local %zone URLs MUST pick
+        // the direct `.no_proxy()` client and bypass `system_proxy`.
+        for (idx, url) in local_urls.iter().enumerate() {
+            let body = fm
+                .select_http_client(url, false)
+                .get(format!("http://{local_addr}/probe"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "via-local!", "url={url} should bypass system_proxy");
+            assert_eq!(
+                proxy_hits.load(Ordering::SeqCst),
+                1,
+                "url={url} must not hit system_proxy"
+            );
+            assert_eq!(local_hits.load(Ordering::SeqCst), idx + 1);
+        }
 
         proxy_server.abort();
         local_server.abort();

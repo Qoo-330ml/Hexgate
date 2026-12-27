@@ -1422,10 +1422,10 @@ impl EmbyMonitorService {
                 });
             }
         }
-        let mut total_upserted = 0usize;
-        for chunk in batch.chunks(500) {
-            total_upserted += self.store.upsert_emby_shadow_episodes_batch(chunk).await?;
-        }
+        let total_upserted = self
+            .store
+            .upsert_emby_shadow_episodes_batch(&batch)
+            .await?;
 
         let stale_deleted = if full {
             self.store
@@ -1627,7 +1627,7 @@ impl EmbyMonitorService {
 
             let base = current_exp
                 .as_deref()
-                .and_then(hexgate_db::parse_compat_timestamp)
+                .and_then(hexgate_db::parse_emby_account_expiry_end)
                 .filter(|dt| *dt > now)
                 .unwrap_or(now);
             let target = (base + ChronoDuration::days(add_days)).to_rfc3339();
@@ -2990,5 +2990,174 @@ mod tests {
             )],
             "episodes whose parent Series lacks TMDB ID must be skipped instead of falling back to episode ProviderIds.Tmdb"
         );
+    }
+
+    #[tokio::test]
+    async fn wave27_d1_batch_add_expiry_bare_date_preserves_exact_local_calendar_days() {
+        use chrono::{Datelike, Local, NaiveDate};
+        use hexgate_db::Database;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let monitor = EmbyMonitorService::new(store.clone());
+        let now_iso = Utc::now().to_rfc3339();
+
+        // Pick a future bare date in January (DST-free across hemispheres) so local calendar
+        // addition +N days has a deterministic expected NaiveDate regardless of host timezone.
+        let initial_date = NaiveDate::from_ymd_opt(Local::now().date_naive().year() + 1, 1, 10)
+            .expect("valid future January date");
+        let initial_bare = initial_date.format("%Y-%m-%d").to_string();
+        let add_days = 7i64;
+
+        sqlx::query(
+            "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, display_name, expires_at, never_expires, enabled, created_at, updated_at) VALUES ('u-bare-expiry', 'alice', 'Alice', ?, 0, 1, ?, ?)",
+        )
+        .bind(&initial_bare)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let updated = monitor
+            .batch_add_expiry(&["u-bare-expiry".to_owned()], add_days)
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let user = monitor
+            .get_user_by_id("u-bare-expiry")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!user.never_expires);
+
+        let expected_date = initial_date + ChronoDuration::days(add_days);
+        assert_eq!(
+            hexgate_db::emby_account_expiry_date_in_tz(user.expires_at.as_deref(), &Local),
+            Some(expected_date),
+            "batch_add_expiry on bare YYYY-MM-DD must advance by exact +{add_days} local calendar days without +1 day drift (got {:?})",
+            user.expires_at
+        );
+
+        let expected_utc = hexgate_db::parse_emby_account_expiry_end(&initial_bare).unwrap()
+            + ChronoDuration::days(add_days);
+        assert_eq!(
+            user.expires_at.as_deref(),
+            Some(expected_utc.to_rfc3339().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn wave27_d1_shadow_sync_preserves_multi_episode_item_across_500_row_boundary() {
+        use hexgate_db::Database;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut episode_items = Vec::with_capacity(500);
+        for ep in 1..=499i64 {
+            episode_items.push(serde_json::json!({
+                "Id": format!("ep-single-{ep:03}"),
+                "Name": format!("Ep {ep}"),
+                "SeriesId": "series-big",
+                "SeriesName": "Big Series",
+                "ParentIndexNumber": 1,
+                "IndexNumber": ep,
+                "Path": format!("/media/big/S01E{ep:03}.mkv")
+            }));
+        }
+        // 500th Emby item expands to 4 shadow rows (episodes 500..=503), straddling the 500-row boundary.
+        episode_items.push(serde_json::json!({
+            "Id": "ep-multi-boundary",
+            "Name": "Multi Ep 500-503",
+            "SeriesId": "series-big",
+            "SeriesName": "Big Series",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 500,
+            "IndexNumberEnd": 503,
+            "Path": "/media/big/S01E500-E503.mkv"
+        }));
+        let episodes_body = Arc::new(
+            serde_json::json!({
+                "Items": episode_items,
+                "TotalRecordCount": 500
+            })
+            .to_string(),
+        );
+        let series_body = Arc::new(
+            serde_json::json!({
+                "Items": [{
+                    "Id": "series-big",
+                    "Name": "Big Series",
+                    "ProviderIds": { "Tmdb": "1399" }
+                }],
+                "TotalRecordCount": 1
+            })
+            .to_string(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let series_body = series_body.clone();
+                let episodes_body = episodes_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body: &str = if req.contains("IncludeItemTypes=Series") {
+                        &series_body
+                    } else if req.contains("IncludeItemTypes=Episode") {
+                        &episodes_body
+                    } else {
+                        r#"{"Items":[],"TotalRecordCount":0}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let monitor = EmbyMonitorService::new(store.clone());
+        monitor.update_emby_config(Some(EmbyConfig {
+            url: format!("http://{addr}"),
+            api_key: "test-api-key".into(),
+            ..Default::default()
+        }));
+
+        let summary = monitor.sync_emby_shadow_episodes(true).await.unwrap();
+        server.abort();
+
+        assert_eq!(summary.series_count, 1);
+        assert_eq!(summary.episodes_upserted, 503);
+
+        let multi_eps: Vec<i64> = sqlx::query_scalar(
+            "SELECT episode_number FROM emby_shadow_episodes WHERE item_id = 'ep-multi-boundary' ORDER BY episode_number ASC",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            multi_eps,
+            vec![500, 501, 502, 503],
+            "multi-episode file straddling the 500-row batch boundary must keep all episodes"
+        );
+
+        let total_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM emby_shadow_episodes")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(total_rows, 503);
     }
 }

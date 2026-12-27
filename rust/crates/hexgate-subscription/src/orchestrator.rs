@@ -34,14 +34,18 @@ use crate::identity::{
     match_candidate_to_pending_units, match_prepared_identity, parse_candidate,
     prepare_media_identity, CandidateIdentityInput, MediaIdentity,
 };
-use crate::ruleset::{evaluate_rule_set_for_media, load_rule_set_by_id, QualitySnapshot};
+use crate::ruleset::{
+    evaluate_rule_set_for_media, is_rule_upgrade, load_rule_set_by_id, snapshot_from_parsed,
+    QualitySnapshot,
+};
 use crate::scorer::CandidateInput;
 use crate::shares::{
     commit_part_state_on_fulfilled, extract_115_share_code, merge_unique_parts,
     revert_part_followup_state, wanted_unit_keys, PartFollowupOptions, ShareCacheManager,
 };
 use crate::smart::{
-    load_smart_memory, quality_vector, smart_eligible, watchable, WantedSelectionState,
+    is_smart_upgrade, load_smart_memory, quality_vector, smart_eligible, watchable,
+    WantedSelectionState,
 };
 use crate::upgrade::resolve_wash_target_remote_file_id;
 
@@ -1207,6 +1211,8 @@ pub struct PtStageUploadRequest {
     pub files: Vec<PtTorrentFile>,
     pub locked_context: LockedMediaContext,
     pub cleanup_staging: bool,
+    #[serde(default)]
+    pub overwrite_existing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2818,7 +2824,19 @@ impl PostDeliveryOrchestrator {
             pol
         };
 
-        let mut ranked_cands: Vec<(f64, ResourceCandidateRow)> = Vec::new();
+        // D3-P1-3: Load upgrade baselines for target units so a stalled wash/upgrade PT download
+        // NEVER gets replaced by a lower- or same-quality candidate.
+        let mut upgrade_baselines: Vec<QualitySnapshot> = Vec::new();
+        for u in &units {
+            if let Some(sel) = load_wanted_selection_state(&self.store, u.id).await?
+                && sel.upgrade_pending
+                && let Some(from_q) = sel.upgrade_from_quality
+            {
+                upgrade_baselines.push(from_q);
+            }
+        }
+
+        let mut ranked_cands: Vec<(f64, ResourceCandidateRow, QualitySnapshot)> = Vec::new();
 
         for cand in candidates {
             let link_kind = classify_resource_link(&cand.download_url, &cand.source_kind);
@@ -2874,7 +2892,23 @@ impl PostDeliveryOrchestrator {
                 f64::from(res_rank * 100 + src_rank * 10)
             };
 
-            ranked_cands.push((score, cand));
+            let incoming_quality = snapshot_from_parsed(&parsed);
+            if !upgrade_baselines.is_empty() {
+                let satisfies_upgrade = if let Some(ref rs) = bound_rule_set {
+                    upgrade_baselines.iter().all(|from_q| {
+                        is_rule_upgrade(&incoming_quality, from_q, &rs.spec, &rs.upgrade_ladder)
+                    })
+                } else {
+                    upgrade_baselines.iter().all(|from_q| {
+                        is_smart_upgrade(&prepared.media, &incoming_quality, from_q, &smart_policy)
+                    })
+                };
+                if !satisfies_upgrade {
+                    continue;
+                }
+            }
+
+            ranked_cands.push((score, cand, incoming_quality));
         }
 
         if ranked_cands.is_empty() {
@@ -2882,7 +2916,7 @@ impl PostDeliveryOrchestrator {
         }
         ranked_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        for (_, alt) in ranked_cands {
+        for (_, alt, alt_quality) in ranked_cands {
             let mut candidate_files = backend
                 .inspect_trial_torrent_files(&old_att.downloader_id, &alt)
                 .await
@@ -2891,26 +2925,40 @@ impl PostDeliveryOrchestrator {
                 candidate_files = extract_torrent_files_from_parsed_json(&alt.parsed_json);
             }
             let has_video_files = candidate_files.iter().any(|f| is_video_file(&f.name));
-            let mut selected_files: Vec<i64> = if !candidate_files.is_empty() {
-                select_pt_torrent_files_for_wanted(&media, &seasons, &units, &candidate_files)
-                    .ok()
-                    .map(|plan| plan.selected_file_indexes)
-                    .unwrap_or_default()
+            let pre_plan = if !candidate_files.is_empty() {
+                select_pt_torrent_files_for_wanted(&media, &seasons, &units, &candidate_files).ok()
             } else {
-                Vec::new()
+                None
             };
+            let mut selected_files: Vec<i64> = pre_plan
+                .as_ref()
+                .map_or_else(Vec::new, |plan| plan.selected_file_indexes.clone());
+            let pre_covers_all = pre_plan.as_ref().is_some_and(|plan| {
+                units
+                    .iter()
+                    .all(|u| plan.matched_wanted_ids.contains(&u.id))
+            });
 
             // D3-P2-1: Intercept `.torrent` containing video files when selective episode matching
-            // yields an empty selection instead of falling back to a full-pack download.
-            if !candidate_files.is_empty() && has_video_files && selected_files.is_empty() {
+            // yields an empty selection or fails to cover all target wanted units (e.g. partial
+            // season pack) instead of falling back to a full-pack or incomplete replacement.
+            if !candidate_files.is_empty()
+                && has_video_files
+                && (selected_files.is_empty() || !pre_covers_all)
+            {
+                let matched_count = pre_plan
+                    .as_ref()
+                    .map_or(0, |plan| plan.matched_wanted_ids.len());
                 let _ = self
                     .store
                     .record_subscription_activity(&SubscriptionActivityRow {
                         subscription_id: sub.id,
                         event_type: "pt_file_mismatch".into(),
                         summary: format!(
-                            "并行试用候选含视频文件（共 {} 个文件）但挑集结果为空，已拦截跳过：{}",
+                            "并行试用候选含视频文件（共 {} 个文件）但仅覆盖 {}/{} 个目标单元，已拦截跳过：{}",
                             candidate_files.len(),
+                            matched_count,
+                            units.len(),
                             alt.title
                         ),
                         ..Default::default()
@@ -2968,20 +3016,30 @@ impl PostDeliveryOrchestrator {
                 && !task.files.is_empty()
             {
                 let live_has_video = task.files.iter().any(|f| is_video_file(&f.name));
-                let live_selected =
-                    select_pt_torrent_files_for_wanted(&media, &seasons, &units, &task.files)
-                        .ok()
-                        .map(|plan| plan.selected_file_indexes)
-                        .unwrap_or_default();
-                if live_has_video && live_selected.is_empty() {
+                let live_plan =
+                    select_pt_torrent_files_for_wanted(&media, &seasons, &units, &task.files).ok();
+                let live_selected = live_plan
+                    .as_ref()
+                    .map_or_else(Vec::new, |plan| plan.selected_file_indexes.clone());
+                let live_covers_all = live_plan.as_ref().is_some_and(|plan| {
+                    units
+                        .iter()
+                        .all(|u| plan.matched_wanted_ids.contains(&u.id))
+                });
+                if live_has_video && (live_selected.is_empty() || !live_covers_all) {
+                    let matched_count = live_plan
+                        .as_ref()
+                        .map_or(0, |plan| plan.matched_wanted_ids.len());
                     let _ = self
                         .store
                         .record_subscription_activity(&SubscriptionActivityRow {
                             subscription_id: sub.id,
                             event_type: "pt_file_mismatch".into(),
                             summary: format!(
-                                "并行试用候选实时元数据含视频文件（共 {} 个）但挑集结果为空，已清理并跳过：{}",
+                                "并行试用候选实时元数据含视频文件（共 {} 个）但仅覆盖 {}/{} 个目标单元，已清理并跳过：{}",
                                 task.files.len(),
+                                matched_count,
+                                units.len(),
                                 alt.title
                             ),
                             ..Default::default()
@@ -3063,6 +3121,9 @@ impl PostDeliveryOrchestrator {
             }
             let selected_files_json =
                 serde_json::to_string(&selected_files).unwrap_or_else(|_| "[]".into());
+            let quality_json = alt_quality
+                .marshal_full_json()
+                .unwrap_or_else(|_| "{}".into());
 
             old_att.status = "replacement_pending".into();
             self.store.save_subscription_attempt(old_att).await?;
@@ -3082,6 +3143,7 @@ impl PostDeliveryOrchestrator {
                     selected_files_json,
                     status: "trial".into(),
                     replaced_attempt_id: Some(old_att.id),
+                    quality_json,
                     ..Default::default()
                 })
                 .await?;
@@ -3130,6 +3192,50 @@ impl PostDeliveryOrchestrator {
         trial_att.failure_reason = reason.to_owned();
         self.store.save_subscription_attempt(trial_att).await?;
         Ok(())
+    }
+
+    async fn resolve_attempt_quality_snapshot(
+        &self,
+        att: &SubscriptionAttemptRow,
+        fallback_title: &str,
+    ) -> Option<QualitySnapshot> {
+        let has_quality_fields = |snap: &QualitySnapshot| {
+            !snap.resolution.is_empty()
+                || !snap.source_tier.is_empty()
+                || !snap.hdr.is_empty()
+                || !snap.video_codec.is_empty()
+        };
+
+        let trimmed = att.quality_json.trim();
+        if !trimmed.is_empty()
+            && trimmed != "{}"
+            && trimmed != "null"
+            && let Ok(snap) = serde_json::from_str::<QualitySnapshot>(trimmed)
+            && has_quality_fields(&snap)
+        {
+            return Some(snap);
+        }
+        if let Some(cid) = att.candidate_id.filter(|&id| id > 0)
+            && let Ok(Some(cand)) = self.store.get_resource_candidate(cid).await
+        {
+            let cand_in = CandidateIdentityInput::from(&cand);
+            let parsed = parse_candidate(&cand_in);
+            let snap = snapshot_from_parsed(&parsed);
+            if has_quality_fields(&snap) {
+                return Some(snap);
+            }
+        }
+        if !fallback_title.trim().is_empty() {
+            let parsed = parse_candidate(&CandidateIdentityInput {
+                title: fallback_title.trim().to_owned(),
+                ..Default::default()
+            });
+            let snap = snapshot_from_parsed(&parsed);
+            if has_quality_fields(&snap) {
+                return Some(snap);
+            }
+        }
+        None
     }
 
     async fn promote_trial_attempt(
@@ -3215,9 +3321,19 @@ impl PostDeliveryOrchestrator {
             return Ok(false);
         }
 
+        let promoted_quality = self
+            .resolve_attempt_quality_snapshot(trial_att, &task.root_name)
+            .await;
+
         trial_att.status = "active".into();
         trial_att.last_downloaded_bytes = task.downloaded_bytes;
         trial_att.stalled_since = None;
+        if let Some(ref snap) = promoted_quality
+            && matches!(trial_att.quality_json.trim(), "" | "{}" | "null")
+            && let Ok(json) = snap.marshal_full_json()
+        {
+            trial_att.quality_json = json;
+        }
         self.store.save_subscription_attempt(trial_att).await?;
 
         for mut u in wanted_units {
@@ -3227,6 +3343,11 @@ impl PostDeliveryOrchestrator {
                 .await?
                 .unwrap_or_default();
             sel.active_attempt_id = Some(trial_att.id);
+            if sel.upgrade_pending
+                && let Some(ref snap) = promoted_quality
+            {
+                sel.upgrade_target_quality = Some(snap.clone());
+            }
             save_wanted_selection_state(&self.store, u.id, Some(&sel)).await?;
         }
 
@@ -3554,6 +3675,7 @@ impl PostDeliveryOrchestrator {
         att.status = "uploading".into();
         self.store.save_subscription_attempt(att).await?;
 
+        let has_upgrade = self.any_unit_has_upgrade(&active_unit_ids).await?;
         let upload_res = backend
             .stage_and_upload(&PtStageUploadRequest {
                 attempt_id: att.id,
@@ -3565,6 +3687,7 @@ impl PostDeliveryOrchestrator {
                 files: full_task.files,
                 locked_context: locked_ctx.clone(),
                 cleanup_staging: self.config.cleanup_staging_after_upload,
+                overwrite_existing: has_upgrade,
             })
             .await;
 
@@ -3594,7 +3717,6 @@ impl PostDeliveryOrchestrator {
             }
         };
 
-        let has_upgrade = self.any_unit_has_upgrade(&active_unit_ids).await?;
         let job_id = self
             .create_locked_pipeline_job(sub, att.id, &locked_ctx, outcome.snapshot_id, has_upgrade)
             .await?;
@@ -3998,6 +4120,23 @@ impl PostDeliveryOrchestrator {
                         att.failure_reason = reason.clone();
                         self.store.save_subscription_attempt(&att).await?;
                         let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+                        if att.delivery_method == "pinned_share"
+                            && let Some(code) = extract_pinned_share_code(&att.candidate_fingerprint)
+                        {
+                            let unit_ids: Vec<i64> =
+                                serde_json::from_str(&att.units_json).unwrap_or_default();
+                            let att_units = self.load_wanted_by_ids(&unit_ids).await?;
+                            let media_kind = att_units
+                                .first()
+                                .map_or("tv", |u| u.kind.as_str());
+                            let keys = wanted_unit_keys(media_kind, &att_units);
+                            if !keys.is_empty() {
+                                let share_cache = ShareCacheManager::new(self.store.clone());
+                                let _ = share_cache
+                                    .record_share_no_match_skip(att.subscription_id, &code, &keys, now)
+                                    .await;
+                            }
+                        }
                     }
                 }
 
@@ -4039,6 +4178,19 @@ impl PostDeliveryOrchestrator {
             att.failure_reason = reason.to_owned();
             self.store.save_subscription_attempt(&att).await?;
             let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
+            // D3-P1-4: Record per-unit skip for failed/blacklisted pinned shares so the
+            // 7-day skip table avoids redundant remote listings without blocking sibling episodes.
+            if att.delivery_method == "pinned_share"
+                && let Some(code) = extract_pinned_share_code(&att.candidate_fingerprint)
+            {
+                let keys = wanted_unit_keys(&w.kind, std::slice::from_ref(w));
+                if !keys.is_empty() {
+                    let share_cache = ShareCacheManager::new(self.store.clone());
+                    let _ = share_cache
+                        .record_share_no_match_skip(w.subscription_id, &code, &keys, Utc::now())
+                        .await;
+                }
+            }
         }
 
         if let Some(s) = sel
@@ -4548,6 +4700,14 @@ fn pick_organized_path(w: &SubscriptionWantedItemRow, insp: &PipelineJobInspecti
 fn same_cloud_path(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.trim().replace('\\', "/").trim_matches('/').to_ascii_lowercase();
     norm(a) == norm(b)
+}
+
+fn extract_pinned_share_code(fingerprint: &str) -> Option<String> {
+    let rest = fingerprint.trim().strip_prefix("pinned:")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    extract_115_share_code(rest).or_else(|| Some(rest.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -11344,5 +11504,870 @@ mod tests {
             .unwrap();
         assert_eq!(sel_after_stale_org.active_attempt_id, Some(trial_id));
         assert_eq!(sel_after_stale_org.pipeline_job_id, Some(777));
+    }
+
+    #[tokio::test]
+    async fn wave27_wash_parallel_trial_rejects_downgrade_and_syncs_upgrade_target_quality() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95427,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Wash Trial Show".into(),
+                original_title: "Wash Trial Show".into(),
+                year: 2024,
+                status: "Returning Series".into(),
+                release_date: "2024-01-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        struct WashTrialBackend {
+            submitted: Mutex<Vec<String>>,
+            deleted: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl PtDeliveryBackend for WashTrialBackend {
+            async fn get_torrent(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(None)
+            }
+            async fn add_trial_torrent(
+                &self,
+                _: &str,
+                candidate: &ResourceCandidateRow,
+                _: &[i64],
+                _: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .push(candidate.fingerprint.clone());
+                Ok(TrialTorrentSubmitResult {
+                    info_hash: candidate.info_hash.clone(),
+                    already_exists: false,
+                })
+            }
+            async fn delete_tasks(&self, _: &str, hashes: &[String], _: bool) -> Result<()> {
+                self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+                unreachable!()
+            }
+            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+                unreachable!()
+            }
+        }
+
+        // Case 1: Smart mode wash from 1080p WEB-DL -> 2160p; 1080p downgrade candidate MUST be skipped,
+        // 2160p REMUX upgrade candidate MUST be selected, and promote_trial_attempt MUST sync
+        // `upgrade_target_quality` from the old 2160p WEB-DL target to 2160p REMUX.
+        let sub_smart_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_smart = store.get_subscription(sub_smart_id).await.unwrap().unwrap();
+
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_smart_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2024-01-01".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: "/tv/Wash Trial Show/S01E01.1080p.WEB-DL.mkv".into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: "stalled_4k_webdl_smart".into(),
+                emby_synced: false,
+                grabbed_at: Some(now.to_rfc3339()),
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let u1_id = store.list_wanted_items(sub_smart_id).await.unwrap()[0].id;
+
+        let old_smart_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_smart_id,
+                candidate_fingerprint: "fp-orig-4k-webdl-smart".into(),
+                units_json: serde_json::to_string(&vec![u1_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb".into(),
+                info_hash: "stalled_4k_webdl_smart".into(),
+                status: "active".into(),
+                created_at: (now - ChronoDuration::minutes(30)).to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let from_1080_webdl = QualitySnapshot {
+            version: 1,
+            resolution: "1080p".into(),
+            source_tier: "web-dl".into(),
+            subtitle_languages: vec!["zh".into()],
+            ..Default::default()
+        };
+        let stale_target_2160_webdl = QualitySnapshot {
+            version: 1,
+            resolution: "2160p".into(),
+            source_tier: "web-dl".into(),
+            subtitle_languages: vec!["zh".into()],
+            ..Default::default()
+        };
+        save_wanted_selection_state(
+            &store,
+            u1_id,
+            Some(&WantedSelectionState {
+                phase: "upgrading".into(),
+                upgrade_pending: true,
+                upgrade_from_storage_id: "115-main".into(),
+                upgrade_from_file_path: "/tv/Wash Trial Show/S01E01.1080p.WEB-DL.mkv".into(),
+                upgrade_from_quality: Some(from_1080_webdl.clone()),
+                upgrade_target_quality: Some(stale_target_2160_webdl),
+                active_attempt_id: Some(old_smart_id),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Only a 1080p WEB-DL candidate (same quality as baseline) exists initially -> MUST NOT start trial!
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-downgrade-1080p-w27".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Wash.Trial.Show.S01E01.2024.1080p.WEB-DL.H264.中字".into(),
+                download_url: "https://pt.example/download.php?id=2701&passkey=abc".into(),
+                tmdb_id: 95427,
+                info_hash: "hash_1080p_downgrade_w27".into(),
+                size_bytes: 2_000_000_000,
+                seeders: Some(80),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let backend = WashTrialBackend {
+            submitted: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+        };
+        let mut old_smart = store
+            .get_subscription_attempt(old_smart_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let started_with_only_1080p = orch
+            .start_parallel_trial_replacement(&mut old_smart, &sub_smart, &backend, now)
+            .await
+            .unwrap();
+        assert!(
+            !started_with_only_1080p,
+            "smart wash trial must reject 1080p candidate that does not upgrade 1080p WEB-DL baseline"
+        );
+        assert!(backend.submitted.lock().unwrap().is_empty());
+
+        // Now add a 2160p REMUX upgrade candidate -> MUST be selected!
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-upgrade-2160p-remux-w27".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Wash.Trial.Show.S01E01.2024.2160p.REMUX.HEVC.HDR10.中字".into(),
+                download_url: "https://pt.example/download.php?id=2702&passkey=abc".into(),
+                tmdb_id: 95427,
+                info_hash: "hash_2160p_remux_w27".into(),
+                size_bytes: 18_000_000_000,
+                seeders: Some(30),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let started_with_4k = orch
+            .start_parallel_trial_replacement(&mut old_smart, &sub_smart, &backend, now)
+            .await
+            .unwrap();
+        assert!(started_with_4k);
+        assert_eq!(
+            *backend.submitted.lock().unwrap(),
+            vec!["fp-upgrade-2160p-remux-w27".to_owned()]
+        );
+
+        let attempts = store
+            .list_subscription_attempts(sub_smart_id, 20)
+            .await
+            .unwrap();
+        let mut trial_smart = attempts
+            .into_iter()
+            .find(|a| a.replaced_attempt_id == Some(old_smart_id))
+            .expect("trial attempt must exist");
+        assert_eq!(trial_smart.status, "trial");
+
+        // Promote trial -> `sel.upgrade_target_quality` MUST sync to 2160p REMUX.
+        let promoted_task = PtTorrentStatus {
+            info_hash: trial_smart.info_hash.clone(),
+            state: "downloading".into(),
+            downloaded_bytes: 12 * 1024 * 1024,
+            download_speed: 2 * 1024 * 1024,
+            save_path: "/downloads/tv".into(),
+            ..Default::default()
+        };
+        let promoted = orch
+            .promote_trial_attempt(&mut trial_smart, &promoted_task, &backend)
+            .await
+            .unwrap();
+        assert!(promoted);
+
+        let sel_after = load_wanted_selection_state(&store, u1_id)
+            .await
+            .unwrap()
+            .expect("selection state must exist after promotion");
+        assert_eq!(sel_after.active_attempt_id, Some(trial_smart.id));
+        assert!(sel_after.upgrade_pending);
+        let synced_target = sel_after
+            .upgrade_target_quality
+            .expect("upgrade_target_quality must be synced on promotion");
+        assert_eq!(synced_target.resolution, "2160p");
+        assert_eq!(synced_target.source_tier, "remux");
+        assert_eq!(
+            *backend.deleted.lock().unwrap(),
+            vec!["stalled_4k_webdl_smart".to_owned()]
+        );
+
+        // Case 2: Rule mode wash with rule set allowing both ["2160p", "1080p"];
+        // 1080p candidate passes rule hard-filter but MUST fail `is_rule_upgrade` against 1080p WEB-DL,
+        // while 2160p Blu-ray candidate passes and syncs `upgrade_target_quality` even when trial
+        // `quality_json` is empty (fallback via `candidate_id`).
+        let rs_id = store
+            .save_subscription_rule_set(&hexgate_db::SubscriptionRuleSetRow {
+                id: 0,
+                name: "Wave27 4K Upgrade Rule".into(),
+                is_default: false,
+                priority: 100,
+                match_rules_json: r#"{"kinds":["tv"]}"#.into(),
+                spec_json: r#"{"resolutions":["2160p","1080p"],"source_tiers":["remux","blu-ray","web-dl"]}"#.into(),
+                upgrade_enabled: true,
+                upgrade_ladder_json: r#"["resolution","source"]"#.into(),
+                cutoff_json: "{}".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let media_rule_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95428,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Wash Trial Show Rule".into(),
+                original_title: "Wash Trial Show Rule".into(),
+                year: 2024,
+                status: "Returning Series".into(),
+                release_date: "2024-01-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_rule_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_rule_id,
+                status: "active".into(),
+                selection_mode: "rule".into(),
+                rule_set_id: Some(rs_id),
+                seasons_json: "[1]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: true,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_rule = store.get_subscription(sub_rule_id).await.unwrap().unwrap();
+
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_rule_id,
+                media_item_id: media_rule_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 2,
+                in_scope: true,
+                air_date: "2024-01-08".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: "/tv/Wash Trial Show Rule/S01E02.1080p.WEB-DL.mkv".into(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: "stalled_4k_rule".into(),
+                emby_synced: false,
+                grabbed_at: Some(now.to_rfc3339()),
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let u2_id = store.list_wanted_items(sub_rule_id).await.unwrap()[0].id;
+        let old_rule_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_rule_id,
+                candidate_fingerprint: "fp-orig-4k-rule".into(),
+                units_json: serde_json::to_string(&vec![u2_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb".into(),
+                info_hash: "stalled_4k_rule".into(),
+                status: "active".into(),
+                created_at: (now - ChronoDuration::minutes(30)).to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        save_wanted_selection_state(
+            &store,
+            u2_id,
+            Some(&WantedSelectionState {
+                phase: "upgrading".into(),
+                upgrade_pending: true,
+                upgrade_from_storage_id: "115-main".into(),
+                upgrade_from_file_path: "/tv/Wash Trial Show Rule/S01E02.1080p.WEB-DL.mkv".into(),
+                upgrade_from_quality: Some(from_1080_webdl),
+                upgrade_target_quality: Some(QualitySnapshot {
+                    version: 1,
+                    resolution: "2160p".into(),
+                    source_tier: "web-dl".into(),
+                    ..Default::default()
+                }),
+                active_attempt_id: Some(old_rule_id),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-rule-1080p-e2".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Wash.Trial.Show.Rule.S01E02.2024.1080p.WEB-DL.H264.中字".into(),
+                download_url: "https://pt.example/download.php?id=2703&passkey=abc".into(),
+                tmdb_id: 95428,
+                info_hash: "hash_rule_1080p_e2".into(),
+                size_bytes: 2_000_000_000,
+                seeders: Some(90),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let backend_rule = WashTrialBackend {
+            submitted: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+        };
+        let mut old_rule = store
+            .get_subscription_attempt(old_rule_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !orch
+                .start_parallel_trial_replacement(&mut old_rule, &sub_rule, &backend_rule, now)
+                .await
+                .unwrap(),
+            "rule mode wash trial must reject 1080p candidate that fails is_rule_upgrade"
+        );
+
+        let bluray_cand = store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-rule-2160p-bluray-e2".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Wash.Trial.Show.Rule.S01E02.2024.2160p.BluRay.HEVC.中字".into(),
+                download_url: "https://pt.example/download.php?id=2704&passkey=abc".into(),
+                tmdb_id: 95428,
+                info_hash: "hash_rule_2160p_bluray_e2".into(),
+                size_bytes: 16_000_000_000,
+                seeders: Some(25),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            orch.start_parallel_trial_replacement(&mut old_rule, &sub_rule, &backend_rule, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            *backend_rule.submitted.lock().unwrap(),
+            vec!["fp-rule-2160p-bluray-e2".to_owned()]
+        );
+
+        let mut trial_rule = store
+            .list_subscription_attempts(sub_rule_id, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.replaced_attempt_id == Some(old_rule_id))
+            .expect("rule trial attempt must exist");
+        assert_eq!(trial_rule.candidate_id, Some(bluray_cand.id));
+        // Clear quality_json to verify promote_trial_attempt fallback via candidate_id.
+        trial_rule.quality_json = "{}".into();
+        store.save_subscription_attempt(&trial_rule).await.unwrap();
+
+        let trial_rule_hash = trial_rule.info_hash.clone();
+        let promoted_rule = orch
+            .promote_trial_attempt(
+                &mut trial_rule,
+                &PtTorrentStatus {
+                    info_hash: trial_rule_hash,
+                    state: "downloading".into(),
+                    downloaded_bytes: 10 * 1024 * 1024,
+                    download_speed: 1024 * 1024,
+                    save_path: "/downloads/tv".into(),
+                    ..Default::default()
+                },
+                &backend_rule,
+            )
+            .await
+            .unwrap();
+        assert!(promoted_rule);
+
+        let sel_rule_after = load_wanted_selection_state(&store, u2_id)
+            .await
+            .unwrap()
+            .expect("rule selection state must exist");
+        let synced_rule_target = sel_rule_after
+            .upgrade_target_quality
+            .expect("rule upgrade_target_quality must sync via candidate_id fallback");
+        assert_eq!(synced_rule_target.resolution, "2160p");
+        assert_eq!(synced_rule_target.source_tier, "blu-ray");
+    }
+
+    #[tokio::test]
+    async fn wave27_parallel_trial_skips_partial_season_pack_and_picks_full_coverage_candidate() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95428,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Multi Ep Pack Show".into(),
+                original_title: "Multi Ep Pack Show".into(),
+                year: 2024,
+                status: "Returning Series".into(),
+                release_date: "2024-02-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub = store.get_subscription(sub_id).await.unwrap().unwrap();
+
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2024-02-01".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: "orig_stalled_multi_w27".into(),
+                emby_synced: false,
+                grabbed_at: Some(now.to_rfc3339()),
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 2,
+                in_scope: true,
+                air_date: "2024-02-08".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: "orig_stalled_multi_w27".into(),
+                emby_synced: false,
+                grabbed_at: Some(now.to_rfc3339()),
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted_items = store.list_wanted_items(sub_id).await.unwrap();
+        let u1_id = wanted_items
+            .iter()
+            .find(|w| w.episode_number == 1)
+            .unwrap()
+            .id;
+        let u2_id = wanted_items
+            .iter()
+            .find(|w| w.episode_number == 2)
+            .unwrap()
+            .id;
+
+        // Candidate 1 (higher score: 2160p REMUX) — pre-submit file list ONLY has E01 (missing E02!)
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-partial-pre-2160p".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Multi.Ep.Pack.Show.S01.Complete.2024.2160p.REMUX.HEVC.中字".into(),
+                download_url: "https://pt.example/download.php?id=2801&passkey=abc".into(),
+                tmdb_id: 95428,
+                info_hash: "hash_partial_pre_2160p".into(),
+                size_bytes: 20_000_000_000,
+                seeders: Some(120),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Candidate 2 (second highest score: 2160p WEB-DL) — pre-submit empty, live metadata ONLY has E01!
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-partial-live-2160p".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Multi.Ep.Pack.Show.S01.Complete.2024.2160p.WEB-DL.HEVC.中字".into(),
+                download_url: "https://pt.example/download.php?id=2802&passkey=abc".into(),
+                tmdb_id: 95428,
+                info_hash: "hash_partial_live_2160p".into(),
+                size_bytes: 12_000_000_000,
+                seeders: Some(80),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Candidate 3 (1080p WEB-DL) — full coverage of [E01, E02] (plus E03 unselected)
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-full-1080p".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Multi.Ep.Pack.Show.S01.Complete.2024.1080p.WEB-DL.H264.中字".into(),
+                download_url: "https://pt.example/download.php?id=2803&passkey=abc".into(),
+                tmdb_id: 95428,
+                info_hash: "hash_full_1080p".into(),
+                size_bytes: 6_000_000_000,
+                seeders: Some(40),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let old_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "fp-orig-multi-w27".into(),
+                units_json: serde_json::to_string(&vec![u1_id, u2_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb".into(),
+                info_hash: "orig_stalled_multi_w27".into(),
+                status: "active".into(),
+                created_at: (now - ChronoDuration::minutes(35)).to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        struct PartialPackTrialBackend {
+            pre_files_by_fp: HashMap<String, Vec<PtTorrentFile>>,
+            live_files_by_hash: HashMap<String, Vec<PtTorrentFile>>,
+            submitted: Mutex<Vec<(String, Vec<i64>)>>,
+            deleted: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl PtDeliveryBackend for PartialPackTrialBackend {
+            async fn inspect_trial_torrent_files(
+                &self,
+                _: &str,
+                candidate: &ResourceCandidateRow,
+            ) -> Result<Vec<PtTorrentFile>> {
+                Ok(self
+                    .pre_files_by_fp
+                    .get(&candidate.fingerprint)
+                    .cloned()
+                    .unwrap_or_default())
+            }
+            async fn get_torrent(
+                &self,
+                _: &str,
+                info_hash: &str,
+                _: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(self.live_files_by_hash.get(info_hash).map(|files| {
+                    PtTorrentStatus {
+                        info_hash: info_hash.to_owned(),
+                        state: "downloading".into(),
+                        files: files.clone(),
+                        ..Default::default()
+                    }
+                }))
+            }
+            async fn add_trial_torrent(
+                &self,
+                _: &str,
+                candidate: &ResourceCandidateRow,
+                selected_files: &[i64],
+                _: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                self.submitted
+                    .lock()
+                    .unwrap()
+                    .push((candidate.fingerprint.clone(), selected_files.to_vec()));
+                Ok(TrialTorrentSubmitResult {
+                    info_hash: candidate.info_hash.clone(),
+                    already_exists: false,
+                })
+            }
+            async fn delete_tasks(&self, _: &str, hashes: &[String], _: bool) -> Result<()> {
+                self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+                unreachable!()
+            }
+            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+                unreachable!()
+            }
+        }
+
+        let mut pre_files_by_fp = HashMap::new();
+        pre_files_by_fp.insert(
+            "fp-partial-pre-2160p".into(),
+            vec![PtTorrentFile {
+                index: 0,
+                name: "Multi.Ep.Pack.Show.S01E01.2160p.mkv".into(),
+                size: 5_000_000_000,
+                ..Default::default()
+            }],
+        );
+        pre_files_by_fp.insert(
+            "fp-full-1080p".into(),
+            vec![
+                PtTorrentFile {
+                    index: 0,
+                    name: "Multi.Ep.Pack.Show.S01E01.1080p.mkv".into(),
+                    size: 1_500_000_000,
+                    ..Default::default()
+                },
+                PtTorrentFile {
+                    index: 1,
+                    name: "Multi.Ep.Pack.Show.S01E02.1080p.mkv".into(),
+                    size: 1_500_000_000,
+                    ..Default::default()
+                },
+                PtTorrentFile {
+                    index: 2,
+                    name: "Multi.Ep.Pack.Show.S01E03.1080p.mkv".into(),
+                    size: 1_500_000_000,
+                    ..Default::default()
+                },
+            ],
+        );
+
+        let mut live_files_by_hash = HashMap::new();
+        live_files_by_hash.insert(
+            "hash_partial_live_2160p".into(),
+            vec![PtTorrentFile {
+                index: 0,
+                name: "Multi.Ep.Pack.Show.S01E01.2160p.WEB-DL.mkv".into(),
+                size: 3_000_000_000,
+                ..Default::default()
+            }],
+        );
+
+        let backend = PartialPackTrialBackend {
+            pre_files_by_fp,
+            live_files_by_hash,
+            submitted: Mutex::new(Vec::new()),
+            deleted: Mutex::new(Vec::new()),
+        };
+
+        let mut old_att = store
+            .get_subscription_attempt(old_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let started = orch
+            .start_parallel_trial_replacement(&mut old_att, &sub, &backend, now)
+            .await
+            .unwrap();
+        assert!(started);
+
+        // Pre-submit partial pack was never submitted; live partial pack was submitted then deleted;
+        // full-coverage pack was submitted with exact [0, 1] selection for [E01, E02].
+        assert_eq!(
+            *backend.submitted.lock().unwrap(),
+            vec![
+                ("fp-partial-live-2160p".into(), vec![]),
+                ("fp-full-1080p".into(), vec![0, 1]),
+            ]
+        );
+        assert_eq!(
+            *backend.deleted.lock().unwrap(),
+            vec!["hash_partial_live_2160p".to_owned()]
+        );
+
+        let trial = store
+            .list_subscription_attempts(sub_id, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.replaced_attempt_id == Some(old_att_id))
+            .expect("full-coverage trial attempt must be created");
+        assert_eq!(trial.candidate_fingerprint, "fp-full-1080p");
+        assert_eq!(trial.selected_files_json, "[0,1]");
+
+        let (acts, _) = store
+            .list_subscription_activities(sub_id, 20, 0)
+            .await
+            .unwrap();
+        let mismatch_count = acts
+            .iter()
+            .filter(|a| a.event_type == "pt_file_mismatch")
+            .count();
+        assert!(
+            mismatch_count >= 2,
+            "both pre-submit and live partial packs must emit pt_file_mismatch activities"
+        );
     }
 }

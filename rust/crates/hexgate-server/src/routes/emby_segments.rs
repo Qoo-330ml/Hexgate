@@ -4526,14 +4526,11 @@ async fn sync_emby_shadow_episodes_parity_locked(
         .filter(|r| !existing_keys.contains(&(r.tmdb_id, r.season_number, r.episode_number)))
         .count();
 
-    let mut total_upserted = 0usize;
-    for chunk in batch.chunks(500) {
-        total_upserted += state
-            .store
-            .upsert_emby_shadow_episodes_batch(chunk)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    let total_upserted = state
+        .store
+        .upsert_emby_shadow_episodes_batch(&batch)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let stale = if effective_full {
         let stale_ep = state

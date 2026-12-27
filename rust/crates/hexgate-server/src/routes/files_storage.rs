@@ -263,7 +263,11 @@ async fn list_storages(_auth: AdminAuth, State(state): State<AppState>) -> Respo
     let mut seen = HashSet::new();
 
     for inst in &cfg.plugins.instances {
-        if inst.normalized_category() != "storage" {
+        let effective_category = state
+            .plugin_host
+            .resolve_external_category(&inst.plugin_type)
+            .unwrap_or_else(|| inst.normalized_category().to_owned());
+        if effective_category != "storage" {
             continue;
         }
         let id = if inst.id.trim().is_empty() {
@@ -11200,6 +11204,91 @@ mod tests {
         assert_eq!(
             *p115_drv.deleted.lock().unwrap(),
             vec![vec!["fid_115_1".to_owned()]]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave27_d4_list_storages_includes_external_storage_plugin_with_empty_or_other_category()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(&base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = crate::routes::build_router(state.clone());
+        let tok = crate::auth::issue_admin_token(&state.jwt_secret(), "admin").unwrap();
+
+        let drivers_dir = state.data_dir().join("plugins").join("drivers");
+        let sources_dir = state.data_dir().join("plugins").join("sources");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+        std::fs::create_dir_all(&sources_dir).unwrap();
+
+        let drv_bin = drivers_dir.join("hexgate-driver-extstorage");
+        std::fs::write(&drv_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&drv_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let src_bin = sources_dir.join("hexgate-source-extsrc");
+        std::fs::write(&src_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&src_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.plugins.instances = vec![
+                PluginInstanceConfig {
+                    id: "ext-empty-cat".into(),
+                    name: "External Empty Cat".into(),
+                    plugin_type: "extstorage".into(),
+                    category: String::new(),
+                    enabled: true,
+                    base_url: "https://ext1.example.org".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "ext-other-cat".into(),
+                    name: "External Other Cat".into(),
+                    plugin_type: "extstorage".into(),
+                    category: "other".into(),
+                    enabled: false,
+                    base_url: "https://ext2.example.org".into(),
+                    ..Default::default()
+                },
+                PluginInstanceConfig {
+                    id: "ext-source-other".into(),
+                    name: "External Source".into(),
+                    plugin_type: "extsrc".into(),
+                    category: "other".into(),
+                    enabled: true,
+                    base_url: "https://src.example.org".into(),
+                    ..Default::default()
+                },
+            ];
+        }
+
+        let (st, body) = get_json(&app, "/api/storages", &tok).await;
+        assert_eq!(st, StatusCode::OK, "list_storages failed: {body}");
+        let storages = body["storages"]
+            .as_array()
+            .expect("response must include storages array");
+        let ids: Vec<&str> = storages
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&"ext-empty-cat"),
+            "external storage plugin with empty category must appear in list_storages, got: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"ext-other-cat"),
+            "external storage plugin with 'other' category must appear in list_storages, got: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"ext-source-other"),
+            "external source plugin must not appear in list_storages, got: {ids:?}"
         );
     }
 }

@@ -604,6 +604,38 @@ impl PinnedShareWatcher {
             sub.target_storage_id.trim().to_owned()
         };
 
+        // D3-P1-4: Collect blacklisted pinned-share attempts per `(share_key, wanted_id)` so a
+        // failed/SNAPSHOT_MISSING transfer never loops every 30 minutes while keeping sibling
+        // non-blacklisted episodes in the same multi-episode share eligible.
+        let mut blacklisted_share_units: HashMap<String, HashSet<i64>> = HashMap::new();
+        let mut blacklisted_whole_shares: HashSet<String> = HashSet::new();
+        for att in self
+            .store
+            .list_subscription_attempts(subscription_id, 200)
+            .await?
+        {
+            if !att.blacklisted {
+                continue;
+            }
+            if att.delivery_method != "pinned_share"
+                && !att.candidate_fingerprint.trim().starts_with("pinned:")
+            {
+                continue;
+            }
+            let Some(key) = extract_pinned_fingerprint_key(&att.candidate_fingerprint) else {
+                continue;
+            };
+            let unit_ids: Vec<i64> = serde_json::from_str(&att.units_json).unwrap_or_default();
+            if unit_ids.is_empty() {
+                blacklisted_whole_shares.insert(key);
+            } else {
+                blacklisted_share_units
+                    .entry(key)
+                    .or_default()
+                    .extend(unit_ids);
+            }
+        }
+
         for sh in &mut shares {
             if pending.is_empty() {
                 break;
@@ -612,7 +644,20 @@ impl PinnedShareWatcher {
                 continue;
             }
             let share_code = extract_115_share_code(&sh.url).unwrap_or_default();
-            let unit_keys = wanted_unit_keys(&media.kind, &pending);
+            let share_key = normalize_pinned_share_key(&share_code, &sh.url);
+            if blacklisted_whole_shares.contains(&share_key) {
+                continue;
+            }
+            let blacklisted_units = blacklisted_share_units.get(&share_key);
+            let eligible_pending: Vec<SubscriptionWantedItemRow> = pending
+                .iter()
+                .filter(|w| !blacklisted_units.is_some_and(|set| set.contains(&w.id)))
+                .cloned()
+                .collect();
+            if eligible_pending.is_empty() {
+                continue;
+            }
+            let unit_keys = wanted_unit_keys(&media.kind, &eligible_pending);
 
             // 1. Check 7-day skip table before making any remote list call (unless forced).
             if !force_check
@@ -710,7 +755,7 @@ impl PinnedShareWatcher {
             };
 
             let mut satisfied_parts: HashMap<i64, Vec<i32>> = HashMap::new();
-            for w in &pending {
+            for w in &eligible_pending {
                 if let Some(st) =
                     crate::orchestrator::load_wanted_selection_state(&self.store, w.id).await?
                     && !st.fulfilled_parts.is_empty()
@@ -721,7 +766,7 @@ impl PinnedShareWatcher {
             let (selected_fids, matched_units) = match_share_files_to_wanted_with_satisfied_parts(
                 &media.kind,
                 &entries,
-                &pending,
+                &eligible_pending,
                 &seasons,
                 &satisfied_parts,
             );
@@ -1378,6 +1423,23 @@ pub fn plan_part_followup_candidates(
 
     plans.sort_by_key(|p| (p.season_number, p.episode_number, p.missing_part_num));
     plans
+}
+
+fn normalize_pinned_share_key(share_code: &str, share_url: &str) -> String {
+    let code = share_code.trim().to_ascii_lowercase();
+    if !code.is_empty() {
+        code
+    } else {
+        share_url.trim().to_ascii_lowercase()
+    }
+}
+
+fn extract_pinned_fingerprint_key(fingerprint: &str) -> Option<String> {
+    let rest = fingerprint.trim().strip_prefix("pinned:")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    extract_115_share_code(rest).or_else(|| Some(rest.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -2275,6 +2337,387 @@ mod tests {
                 "fp-bound-dian",
                 "hexpool:0123456789abcdef0123456789abcdef01234567"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn wave27_pinned_share_watcher_skips_blacklisted_unit_without_blocking_sibling_episodes() {
+        use crate::orchestrator::{
+            PipelineJobInspection, PostDeliveryOrchestrator, WashCleanupBackend,
+            WashDeletionRequest,
+        };
+        use hexgate_core::SubscriptionConfig;
+        use std::sync::Mutex;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 95429,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Pinned Blacklist Show".into(),
+                original_title: "Pinned Blacklist Show".into(),
+                year: 2024,
+                status: "Returning Series".into(),
+                release_date: "2024-03-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: true,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: Some(0),
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: String::new(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2024-03-01".into(),
+                status: "wanted".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "tv".into(),
+                season_number: 1,
+                episode_number: 2,
+                in_scope: true,
+                air_date: "2024-03-08".into(),
+                status: "wanted".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: String::new(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let wanted_items = store.list_wanted_items(sub_id).await.unwrap();
+        let e1_id = wanted_items
+            .iter()
+            .find(|w| w.episode_number == 1)
+            .unwrap()
+            .id;
+        let e2_id = wanted_items
+            .iter()
+            .find(|w| w.episode_number == 2)
+            .unwrap()
+            .id;
+
+        // Bind a multi-episode pinned share.
+        save_pinned_shares(
+            &store,
+            sub_id,
+            &[PinnedShare {
+                url: "https://115cdn.com/s/sw_multi_w27?password=abcd".into(),
+                receive_code: "abcd".into(),
+                provider: "115".into(),
+                status: "active".into(),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+        // Simulate E01 having been transferred earlier from `sw_multi_w27` into organizing state
+        // with a pipeline job that entered `needs_review` due to `snapshot_id=0` (SNAPSHOT_MISSING).
+        let failed_att_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "pinned:sw_multi_w27".into(),
+                units_json: serde_json::to_string(&vec![e1_id]).unwrap(),
+                delivery_method: "pinned_share".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                selected_files_json: r#"["f-e01"]"#.into(),
+                pipeline_job_id: Some(9027),
+                status: "imported".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut e1_org = store.get_wanted_item(e1_id).await.unwrap().unwrap();
+        e1_org.status = "organizing".into();
+        e1_org.current_storage_id = "115-main".into();
+        e1_org.current_file_path = "/Inbox/Pinned Blacklist Show".into();
+        store.upsert_wanted_item(&e1_org).await.unwrap();
+        crate::orchestrator::save_wanted_selection_state(
+            &store,
+            e1_id,
+            Some(&WantedSelectionState {
+                active_attempt_id: Some(failed_att_id),
+                pipeline_job_id: Some(9027),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        struct NeedsReviewSnapshotMissingBackend;
+        #[async_trait]
+        impl WashCleanupBackend for NeedsReviewSnapshotMissingBackend {
+            async fn inspect_pipeline_job(&self, _job_id: i64) -> Result<PipelineJobInspection> {
+                Ok(PipelineJobInspection {
+                    status: "needs_review".into(),
+                    used_organizer: true,
+                    organized_files: Vec::new(),
+                    error_message: "SNAPSHOT_MISSING: snapshot_id=0".into(),
+                })
+            }
+            async fn enqueue_wash_deletion(&self, _req: &WashDeletionRequest) -> Result<i64> {
+                Ok(0)
+            }
+        }
+
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let poll_rep = orch
+            .poll_organizing_wanted(&NeedsReviewSnapshotMissingBackend, now)
+            .await
+            .unwrap();
+        assert_eq!(poll_rep.normal_reverted, 1);
+
+        let att_after_rollback = store
+            .get_subscription_attempt(failed_att_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(att_after_rollback.blacklisted);
+        assert_eq!(
+            store.get_wanted_item(e1_id).await.unwrap().unwrap().status,
+            "wanted"
+        );
+        // Rollback must only record `s1e1` in `subscription_share_skips`, NOT `s1e2`.
+        let skip_cache = ShareCacheManager::new(store.clone());
+        assert!(
+            skip_cache
+                .is_share_skipped_for_units(sub_id, "sw_multi_w27", &["s1e1".to_owned()])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !skip_cache
+                .is_share_skipped_for_units(sub_id, "sw_multi_w27", &["s1e2".to_owned()])
+                .await
+                .unwrap()
+        );
+
+        struct RecordingShareBackend {
+            entries_by_url: HashMap<String, Vec<ShareFileEntry>>,
+            fetch_urls: Mutex<Vec<String>>,
+            transferred: Mutex<Vec<(String, Vec<String>)>>,
+        }
+        #[async_trait]
+        impl ShareListFetcher for RecordingShareBackend {
+            async fn list_share_files(
+                &self,
+                _storage_id: &str,
+                share_url: &str,
+                _receive_code: &str,
+            ) -> Result<ShareListFetchStatus> {
+                self.fetch_urls.lock().unwrap().push(share_url.to_owned());
+                let entries = self
+                    .entries_by_url
+                    .get(share_url)
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(ShareListFetchStatus::Ok {
+                    title: "Pinned Blacklist Show S01".into(),
+                    entries,
+                })
+            }
+        }
+        #[async_trait]
+        impl ShareTransferBackend for RecordingShareBackend {
+            async fn transfer_share(&self, req: &ShareTransferRequest) -> Result<ShareTransferOutcome> {
+                self.transferred
+                    .lock()
+                    .unwrap()
+                    .push((req.share_url.clone(), req.file_ids.clone()));
+                Ok(ShareTransferOutcome {
+                    remote_path: format!("/Inbox/{}", req.canonical_title),
+                    pipeline_job_id: Some(9028),
+                    transferred_files: req.file_ids.len(),
+                })
+            }
+        }
+
+        let mut entries_by_url = HashMap::new();
+        entries_by_url.insert(
+            "https://115cdn.com/s/sw_multi_w27?password=abcd".into(),
+            vec![
+                ShareFileEntry {
+                    id: "f-e01".into(),
+                    name: "Pinned.Blacklist.Show.S01E01.2160p.WEB-DL.mkv".into(),
+                    path: "Pinned.Blacklist.Show.S01E01.2160p.WEB-DL.mkv".into(),
+                    size: 4_000_000_000,
+                    is_dir: false,
+                },
+                ShareFileEntry {
+                    id: "f-e02".into(),
+                    name: "Pinned.Blacklist.Show.S01E02.2160p.WEB-DL.mkv".into(),
+                    path: "Pinned.Blacklist.Show.S01E02.2160p.WEB-DL.mkv".into(),
+                    size: 4_000_000_000,
+                    is_dir: false,
+                },
+            ],
+        );
+        entries_by_url.insert(
+            "https://115cdn.com/s/sw_backup_w27?password=efgh".into(),
+            vec![ShareFileEntry {
+                id: "f-backup-e01".into(),
+                name: "Pinned.Blacklist.Show.S01E01.2160p.WEB-DL.mkv".into(),
+                path: "Pinned.Blacklist.Show.S01E01.2160p.WEB-DL.mkv".into(),
+                size: 4_200_000_000,
+                is_dir: false,
+            }],
+        );
+        let backend = RecordingShareBackend {
+            entries_by_url,
+            fetch_urls: Mutex::new(Vec::new()),
+            transferred: Mutex::new(Vec::new()),
+        };
+
+        let watcher = PinnedShareWatcher::new(store.clone());
+
+        // Pass 1: Both E01 (blacklisted on sw_multi_w27) and E02 (clean) are wanted.
+        // Watcher MUST skip E01 and transfer ONLY E02 from sw_multi_w27!
+        let r1 = watcher
+            .watch_subscription_pinned_shares(
+                sub_id,
+                &backend,
+                &backend,
+                false,
+                now + ChronoDuration::minutes(30),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.transferred_units, 1);
+        assert_eq!(
+            *backend.transferred.lock().unwrap(),
+            vec![(
+                "https://115cdn.com/s/sw_multi_w27?password=abcd".into(),
+                vec!["f-e02".into()]
+            )]
+        );
+        assert_eq!(
+            store.get_wanted_item(e1_id).await.unwrap().unwrap().status,
+            "wanted"
+        );
+        assert_eq!(
+            store.get_wanted_item(e2_id).await.unwrap().unwrap().status,
+            "organizing"
+        );
+
+        // Pass 2 (even with force_check = true and 30 days later after skip TTL expiry):
+        // Only E01 remains pending -> sw_multi_w27 MUST NOT be listed or transferred again!
+        backend.fetch_urls.lock().unwrap().clear();
+        backend.transferred.lock().unwrap().clear();
+        let r2 = watcher
+            .watch_subscription_pinned_shares(
+                sub_id,
+                &backend,
+                &backend,
+                true,
+                now + ChronoDuration::days(30),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.checked_shares, 0);
+        assert_eq!(r2.transferred_units, 0);
+        assert!(backend.fetch_urls.lock().unwrap().is_empty());
+        assert!(backend.transferred.lock().unwrap().is_empty());
+
+        // Pass 3: Pinning a different backup share `sw_backup_w27` MUST still allow E01 to transfer.
+        save_pinned_shares(
+            &store,
+            sub_id,
+            &[
+                PinnedShare {
+                    url: "https://115cdn.com/s/sw_multi_w27?password=abcd".into(),
+                    receive_code: "abcd".into(),
+                    provider: "115".into(),
+                    status: "active".into(),
+                    ..Default::default()
+                },
+                PinnedShare {
+                    url: "https://115cdn.com/s/sw_backup_w27?password=efgh".into(),
+                    receive_code: "efgh".into(),
+                    provider: "115".into(),
+                    status: "active".into(),
+                    ..Default::default()
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let r3 = watcher
+            .watch_subscription_pinned_shares(
+                sub_id,
+                &backend,
+                &backend,
+                false,
+                now + ChronoDuration::days(30) + ChronoDuration::minutes(30),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.transferred_units, 1);
+        assert_eq!(
+            *backend.transferred.lock().unwrap(),
+            vec![(
+                "https://115cdn.com/s/sw_backup_w27?password=efgh".into(),
+                vec!["f-backup-e01".into()]
+            )]
         );
     }
 }

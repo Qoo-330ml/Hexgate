@@ -2550,6 +2550,38 @@ fn effective_cookiecloud_config(cfg: &HexgateConfig) -> Option<PtCookieSyncConfi
     None
 }
 
+fn collect_changed_pt_cookie_instance_ids(
+    before: &[PluginInstanceConfig],
+    after: &[PluginInstanceConfig],
+) -> Vec<String> {
+    let effective_cookie = |i: &PluginInstanceConfig| -> String {
+        let t = i.token.trim();
+        if !t.is_empty() {
+            t.to_owned()
+        } else {
+            plugin_extra_string(i, "cookie")
+        }
+    };
+    let before_map: HashMap<&str, String> = before
+        .iter()
+        .filter(|i| i.plugin_type.trim().eq_ignore_ascii_case("pt"))
+        .map(|i| (i.id.as_str(), effective_cookie(i)))
+        .collect();
+    after
+        .iter()
+        .filter(|i| i.plugin_type.trim().eq_ignore_ascii_case("pt"))
+        .filter(|inst| {
+            before_map
+                .get(inst.id.as_str())
+                .is_none_or(|prev| prev.as_str() != effective_cookie(inst))
+        })
+        .filter_map(|inst| {
+            let id = inst.id.trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        })
+        .collect()
+}
+
 async fn run_cookiecloud_sync_once(state: &AppState) -> bool {
     let (sync_cfg, proxy) = {
         let cfg = state.config.read();
@@ -2591,6 +2623,7 @@ async fn run_cookiecloud_sync_once(state: &AppState) -> bool {
     for attempt in 0..2 {
         let rev = state.config_revision();
         let mut next_cfg = state.config_snapshot();
+        let before_instances = next_cfg.plugins.instances.clone();
         let report = cookiesync::sync_cookies_to_pt_instances(
             &mut next_cfg.plugins.instances,
             &payload,
@@ -2602,8 +2635,27 @@ async fn run_cookiecloud_sync_once(state: &AppState) -> bool {
             debug!("CookieCloud periodic sync found no PT cookie updates");
             return true;
         }
+        let after_instances = next_cfg.plugins.instances.clone();
         match state.persist_config(Some(&rev), next_cfg) {
             Ok(_) => {
+                crate::routes::hexpool_pt_mcp::mark_pt_cookies_updated(
+                    state,
+                    &before_instances,
+                    &after_instances,
+                )
+                .await;
+                let changed_ids =
+                    collect_changed_pt_cookie_instance_ids(&before_instances, &after_instances);
+                let filled_rss = if !changed_ids.is_empty() {
+                    crate::routes::hexpool_pt_mcp::autofill_pt_rss_for_instances(
+                        state,
+                        &changed_ids,
+                        false,
+                    )
+                    .await
+                } else {
+                    HashMap::new()
+                };
                 state.emit_system_log(
                     "info",
                     "pt",
@@ -2615,7 +2667,13 @@ async fn run_cookiecloud_sync_once(state: &AppState) -> bool {
                     ),
                     Some(json!(report)),
                 );
-                state.emit_topic_event("subscriptions", json!({ "cookiecloud_sync": report }));
+                state.emit_topic_event(
+                    "subscriptions",
+                    json!({
+                        "cookiecloud_sync": report,
+                        "rss_discovered_count": filled_rss.len(),
+                    }),
+                );
                 return true;
             }
             Err(e) if attempt == 0 => {
@@ -2701,6 +2759,21 @@ fn plugin_extra_i64(inst: &PluginInstanceConfig, key: &str, default: i64) -> i64
         .unwrap_or(default)
 }
 
+fn resolve_pt_instance_proxy(inst: &PluginInstanceConfig, global_proxy: Option<&str>) -> String {
+    let p = plugin_extra_string(inst, "proxy_url");
+    if !p.is_empty() {
+        return p;
+    }
+    let p2 = plugin_extra_string(inst, "proxy");
+    if !p2.is_empty() {
+        return p2;
+    }
+    if hexgate_core::is_private_or_local_url(&inst.base_url) {
+        return "direct".to_owned();
+    }
+    global_proxy.unwrap_or("").trim().to_owned()
+}
+
 fn build_pt_source_from_instance(
     state: &AppState,
     inst: &PluginInstanceConfig,
@@ -2723,19 +2796,7 @@ fn build_pt_source_from_instance(
     let token = inst.token.trim().to_owned();
     let cookie = extra_str("cookie");
     let api_key = extra_str("api_key");
-    let effective_proxy = {
-        let p = extra_str("proxy_url");
-        if !p.is_empty() {
-            p
-        } else {
-            let p2 = extra_str("proxy");
-            if !p2.is_empty() {
-                p2
-            } else {
-                global_proxy.unwrap_or("").to_owned()
-            }
-        }
-    };
+    let effective_proxy = resolve_pt_instance_proxy(inst, global_proxy);
     let rss_url = {
         let custom = extra_str("rss_url");
         if !custom.is_empty() {
@@ -2744,13 +2805,24 @@ fn build_pt_source_from_instance(
             extra_str("auto_rss_url")
         }
     };
+    let driver = {
+        let d = extra_str("driver");
+        if !d.is_empty() {
+            d
+        } else if inst.plugin_type.trim().eq_ignore_ascii_case("torznab") {
+            "torznab".to_owned()
+        } else {
+            String::new()
+        }
+    };
     let mut cfg = PtSourceConfig {
         id: id.to_owned(),
         site_id: {
             let s = extra_str("site_id");
             if !s.is_empty() { s } else { id.to_owned() }
         },
-        driver: extra_str("driver"),
+        driver,
+        auth_type: extra_str("auth_type"),
         base_url: inst.base_url.clone(),
         api_url: extra_str("api_url"),
         token,
@@ -3848,40 +3920,77 @@ async fn run_pt_keepalive_sweep_inner(state: &AppState, force_all: bool) -> (usi
             None
         };
 
-        let (site_id, _site_name, preset_mode, checkin_supported, _inactivity_days) =
-            if let Some(ref pt_src) = pt_src_opt {
-                (
-                    pt_src.preset().id.clone(),
-                    pt_src.preset().name.clone(),
-                    pt_src.preset().effective_keepalive_mode().to_owned(),
-                    pt_src.preset().supports_checkin(),
-                    pt_src.preset().effective_inactivity_days(),
-                )
+        let explicit_cookie = plugin_extra_string(inst, "cookie");
+        let explicit_api_key = plugin_extra_string(inst, "api_key");
+        let auth_type = plugin_extra_string(inst, "auth_type");
+
+        let (
+            site_id,
+            _site_name,
+            mut preset_mode,
+            mut checkin_supported,
+            _inactivity_days,
+            effective_driver,
+        ) = if let Some(ref pt_src) = pt_src_opt {
+            (
+                pt_src.preset().id.clone(),
+                pt_src.preset().name.clone(),
+                pt_src.preset().effective_keepalive_mode().to_owned(),
+                pt_src.preset().supports_checkin(),
+                pt_src.preset().effective_inactivity_days(),
+                pt_src.preset().driver.clone(),
+            )
+        } else {
+            let sid = {
+                let s = plugin_extra_string(inst, "site_id");
+                if !s.is_empty() { s } else { inst.id.clone() }
+            };
+            let sname = if !inst.name.trim().is_empty() {
+                inst.name.trim().to_owned()
             } else {
-                let sid = {
-                    let s = plugin_extra_string(inst, "site_id");
-                    if !s.is_empty() { s } else { inst.id.clone() }
-                };
-                let sname = if !inst.name.trim().is_empty() {
-                    inst.name.trim().to_owned()
+                sid.clone()
+            };
+            let drv = {
+                let d = plugin_extra_string(inst, "driver");
+                if !d.is_empty() {
+                    d.to_ascii_lowercase()
+                } else if inst.plugin_type.trim().eq_ignore_ascii_case("torznab") {
+                    "torznab".to_owned()
                 } else {
-                    sid.clone()
-                };
-                let drv = plugin_extra_string(inst, "driver").to_ascii_lowercase();
-                let mode = if drv == "mteam_api" || sid.eq_ignore_ascii_case("mteam") {
+                    hexgate_sources::ptcatalog::DRIVER_NEXUSPHP.to_owned()
+                }
+            };
+            let mode =
+                if drv == "mteam_api" || drv == "torznab" || sid.eq_ignore_ascii_case("mteam") {
                     "manual_only".to_owned()
                 } else {
                     "web_visit".to_owned()
                 };
-                (sid, sname, mode, false, 60)
-            };
+            (sid, sname, mode, false, 60, drv)
+        };
 
-        let has_web_cookie =
-            !inst.token.trim().is_empty() || !plugin_extra_string(inst, "cookie").is_empty();
+        // Wave 27 D4-P1-2: Non-preset API-key sites (`auth_type ∈ {"apikey","api_key","token"}`)
+        // and Torznab indexers MUST always be treated as `manual_only` so `inst.token` is never
+        // sent as a browser Cookie during keepalive/check-in sweeps.
+        if hexgate_sources::is_api_key_pt_config(
+            &effective_driver,
+            &auth_type,
+            !explicit_cookie.is_empty(),
+            !explicit_api_key.is_empty(),
+        ) {
+            preset_mode = "manual_only".to_owned();
+            checkin_supported = false;
+        }
+
+        let has_web_cookie = if preset_mode.eq_ignore_ascii_case("manual_only") {
+            !explicit_cookie.is_empty()
+        } else {
+            !inst.token.trim().is_empty() || !explicit_cookie.is_empty()
+        };
         let has_cookie = if preset_mode.eq_ignore_ascii_case("web_visit") {
             has_web_cookie
         } else {
-            has_web_cookie || !plugin_extra_string(inst, "api_key").is_empty()
+            has_web_cookie || !explicit_api_key.is_empty() || !inst.token.trim().is_empty()
         };
 
         let want_keepalive = inst.enabled && should_run_pt_keepalive(inst, &preset_mode);
@@ -7438,6 +7547,17 @@ async fn try_plan_pt_scheme_b(
     if !cfg.organizer.share_transfer.auto_organize || local_sources.is_empty() {
         return None;
     }
+    // Wave 27 D3-P1-1: Wash replacement (`overwrite_existing == true`) MUST fall back to Scheme A
+    // so the cloud organizer performs safe overwrite replacement instead of Scheme B `ConflictMode::Skip`
+    // silently skipping a same-named target file or destructively deleting before upload.
+    if req.overwrite_existing {
+        debug!(
+            attempt_id = req.attempt_id,
+            tmdb_id = req.locked_context.tmdb_id,
+            "PT Scheme B skipped for overwrite_existing wash replacement; falling back to Scheme A"
+        );
+        return None;
+    }
     let media_type = normalized_media_type(&req.locked_context.media_type);
     if !req.locked_context.is_locked()
         || req.locked_context.tmdb_id <= 0
@@ -7865,19 +7985,22 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                 }
             }
 
-            if hash.trim().is_empty() && paused_for_selection {
+            let needs_file_selection =
+                paused_for_selection || (already_exists && !selected.is_empty());
+
+            if hash.trim().is_empty() && needs_file_selection {
                 warn!(
                     downloader = %downloader_id,
                     title = %candidate_title,
                     already_exists,
-                    "trial torrent submitted paused for selective download but info_hash could not be resolved"
+                    "trial torrent requires file selection but info_hash could not be resolved"
                 );
                 return Err(HexError::Other(format!(
-                    "trial torrent submitted paused on {downloader_id} but info_hash could not be resolved for file selection"
+                    "trial torrent submitted on {downloader_id} requires file selection but info_hash could not be resolved"
                 )));
             }
 
-            if paused_for_selection {
+            if needs_file_selection {
                 // Short-poll task detail until the torrent file list is populated (or unsupported in mocks).
                 let mut detail_files: Option<Vec<hexgate_sources::DownloaderFile>> = None;
                 for attempt in 0..4usize {
@@ -7898,10 +8021,11 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                     }
                 }
 
-                // D3-P1-1: For pre-existing torrents (`already_exists == true`), NEVER destructively
-                // deselect existing files, NEVER resume, and NEVER delete. Compute an additive union
-                // of currently selected files and wanted indices, skipping when already covered or
-                // when the existing file list cannot be inspected.
+                // D3-P1-1 / Wave 27 D3-P1-2: For pre-existing torrents (`already_exists == true`),
+                // NEVER destructively deselect existing files, NEVER resume, and NEVER delete.
+                // Compute an additive union of currently selected files and wanted indices (even
+                // when `selected.len() == total_files`), skipping when already covered or when
+                // the existing file list cannot be inspected.
                 let target_selection: Option<Vec<usize>> = if already_exists {
                     if let Some(files) = detail_files.as_deref() {
                         let currently_selected: BTreeSet<usize> = files
@@ -7974,7 +8098,7 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                     }
 
                     if selection_applied {
-                        if !already_exists {
+                        if !already_exists && paused_for_selection {
                             dl.resume(std::slice::from_ref(&hash)).await?;
                         }
                     } else {
@@ -7990,6 +8114,7 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                             "trial torrent file selection failed; refusing to resume torrent"
                         );
                         if !already_exists
+                            && paused_for_selection
                             && let Err(del_err) = dl.delete(std::slice::from_ref(&hash), true).await
                         {
                             warn!(
@@ -8430,6 +8555,74 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                                         }
                                     }
                                 }
+                                // Wave 27 D3-P1-1: If Scheme B skipped any existing same-named
+                                // cloud file, require an explicit local-vs-remote SHA-1 match for
+                                // every skipped target before backfilling metadata; reject any
+                                // mismatch or missing remote SHA-1 so we never report fake success
+                                // pointing at a different existing cloud file.
+                                if summary.skipped_existing > 0 {
+                                    let freshly_uploaded_targets: HashSet<String> = summary
+                                        .uploaded_files
+                                        .iter()
+                                        .filter(|u| !u.skipped_existing)
+                                        .map(|u| {
+                                            normalize_cloud_path(&u.remote_path)
+                                                .to_ascii_lowercase()
+                                        })
+                                        .collect();
+                                    let mut verified_skipped = 0usize;
+                                    for (local_path, rec) in
+                                        group.paths.iter().zip(group.records.iter())
+                                    {
+                                        if freshly_uploaded_targets
+                                            .contains(&rec.remote_target_path.to_ascii_lowercase())
+                                        {
+                                            continue;
+                                        }
+                                        verified_skipped += 1;
+                                        let name_key =
+                                            rec.remote_file_name.trim().to_ascii_lowercase();
+                                        let remote_sha1 = remote_meta_by_name
+                                            .get(&name_key)
+                                            .map(|(_, _, sha)| sha.trim())
+                                            .unwrap_or("");
+                                        if remote_sha1.is_empty() {
+                                            upload_err = Some(HexError::Other(format!(
+                                                "PT Scheme B skipped existing file without verifiable remote SHA-1 ({}): refusing to backfill existing cloud metadata",
+                                                rec.remote_target_path
+                                            )));
+                                            break;
+                                        }
+                                        let local_sha1 =
+                                            match compute_local_file_sha1_hex(local_path).await {
+                                                Ok(s) => s,
+                                                Err(e) => {
+                                                    upload_err = Some(HexError::Other(format!(
+                                                        "PT Scheme B failed to compute local SHA-1 for skipped file {}: {e}",
+                                                        rec.remote_target_path
+                                                    )));
+                                                    break;
+                                                }
+                                            };
+                                        if !remote_sha1.eq_ignore_ascii_case(&local_sha1) {
+                                            upload_err = Some(HexError::Other(format!(
+                                                "PT Scheme B skipped existing file SHA-1 mismatch ({}): local={local_sha1}, remote={remote_sha1}",
+                                                rec.remote_target_path
+                                            )));
+                                            break;
+                                        }
+                                    }
+                                    if upload_err.is_some() {
+                                        break;
+                                    }
+                                    if verified_skipped == 0 {
+                                        upload_err = Some(HexError::Other(format!(
+                                            "PT Scheme B reported skipped_existing={} in {remote_dir} without matching local target records",
+                                            summary.skipped_existing
+                                        )));
+                                        break;
+                                    }
+                                }
                                 let cache_driver_name = {
                                     let s = normalize_storage_id(&req.storage_id).trim();
                                     if !s.is_empty() {
@@ -8641,6 +8834,23 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
             })
         })
     }
+}
+
+async fn compute_local_file_sha1_hex(path: &Path) -> Result<String> {
+    use sha1::{Digest as _, Sha1};
+    use tokio::io::AsyncReadExt as _;
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha1::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Real `WashCleanupBackend` bridging `organizer_records` & `pending_deletions`.
@@ -14290,6 +14500,7 @@ mod tests {
             let file_size = std::fs::metadata(local_path)
                 .map(|m| m.len() as i64)
                 .unwrap_or(0);
+            let file_sha1 = compute_local_file_sha1_hex(local_path).await.unwrap_or_default();
             let dir_path = self.dir_path_for_id(remote_dir_id);
             let full_path = if dir_path == "/" {
                 format!("/{remote_name}")
@@ -14309,6 +14520,7 @@ mod tests {
                     is_dir: false,
                     size: file_size,
                     pick_code: pc.clone(),
+                    sha1: file_sha1.clone(),
                     ..Default::default()
                 },
             );
@@ -14317,7 +14529,7 @@ mod tests {
                 rapid: false,
                 file_name: remote_name.to_owned(),
                 file_size,
-                sha1: String::new(),
+                sha1: file_sha1,
                 remote_dir_id: remote_dir_id.to_owned(),
                 pick_code: Some(pc),
             })
@@ -17038,6 +17250,7 @@ mod tests {
                 }],
                 locked_context: locked_ctx.clone(),
                 cleanup_staging: true,
+                overwrite_existing: false,
             })
             .await
             .unwrap();
@@ -17144,6 +17357,7 @@ mod tests {
                 }],
                 locked_context: locked_ctx,
                 cleanup_staging: true,
+                overwrite_existing: false,
             })
             .await
             .unwrap();
@@ -17558,6 +17772,7 @@ mod tests {
                 ],
                 locked_context: locked_ctx.clone(),
                 cleanup_staging: true,
+                overwrite_existing: false,
             })
             .await;
         assert!(partial_err.is_err(), "partial Scheme B failure MUST fail instead of marking fulfilled");
@@ -17585,6 +17800,7 @@ mod tests {
                 }],
                 locked_context: locked_ctx.clone(),
                 cleanup_staging: true,
+                overwrite_existing: false,
             })
             .await
             .unwrap();
@@ -17655,6 +17871,7 @@ mod tests {
                 }],
                 locked_context: locked_ctx,
                 cleanup_staging: false, // Even when cleanup_staging=false, errors MUST clean up!
+                overwrite_existing: false,
             })
             .await;
         assert!(scheme_a_err.is_err());
@@ -20082,6 +20299,7 @@ mod tests {
                 }],
                 selected_file_indexes: vec![0],
                 locked_context: LockedMediaContext::default(),
+                overwrite_existing: false,
             })
             .await
             .expect("PT Scheme A ephemeral upload must succeed while slot #0 is busy");
@@ -20105,6 +20323,7 @@ mod tests {
                 }],
                 selected_file_indexes: vec![0],
                 locked_context: LockedMediaContext::locked("movie", 438631, "Dune").with_year(2021),
+                overwrite_existing: false,
             })
             .await
             .expect("PT Scheme B ephemeral upload must succeed while slot #0 is busy");
@@ -23818,5 +24037,562 @@ mod tests {
             "already-selected wanted files must skip set_file_selection"
         );
         assert!(resumed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wave27_d3_scheme_b_falls_back_when_overwrite_existing_and_rejects_mismatched_skip() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let dl_dir = dir.path().join("pt_dl");
+        let show_dir = dl_dir.join("Severance.S02.1080p");
+        let stage_dir = dir.path().join("pt_stage");
+        std::fs::create_dir_all(&show_dir).unwrap();
+        let local_ep = show_dir.join("Severance.S02E01.1080p.WEB-DL.H264.mkv");
+        let payload = b"new-remux-version-bytes";
+        std::fs::write(&local_ep, payload).unwrap();
+        let real_local_sha1 = compute_local_file_sha1_hex(&local_ep).await.unwrap();
+
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let cloud_drv = Arc::new(
+            InMemoryCloudDriver::new(Vec::new())
+                .with_account_name("115")
+                .with_dir("/HexGate收件箱", "d_inbox"),
+        );
+        state.drivers.register("115", cloud_drv.clone());
+        {
+            let mut cfg = state.config.write();
+            cfg.organizer.share_transfer.auto_organize = true;
+            cfg.organizer.share_transfer.save_path = "/HexGate收件箱".into();
+            cfg.tv.0.clear();
+            cfg.organizer.tasks = vec![OrganizerTaskConfig {
+                name: "Cloud Org".into(),
+                enabled: true,
+                task_type: "cloud".into(),
+                driver_name: "115".into(),
+                source_path: "/HexGate收件箱".into(),
+                movie_dest_path: "/Movies".into(),
+                tv_dest_path: "/TV".into(),
+                auto_generate_strm: false,
+                ..Default::default()
+            }];
+        }
+
+        let cfg_snap = state.config_snapshot();
+        let base_files = vec![PtTorrentFile {
+            index: 0,
+            name: "Severance.S02.1080p/Severance.S02E01.1080p.WEB-DL.H264.mkv".into(),
+            size: payload.len() as i64,
+            selected: true,
+            progress: 1.0,
+        }];
+        let normal_ctx = LockedMediaContext::locked("tv", 95396, "Severance").with_year(2022);
+
+        // (a) overwrite_existing == true MUST bypass Scheme B and fall back to Scheme A inbox upload.
+        let wash_req = PtStageUploadRequest {
+            attempt_id: 2701,
+            storage_id: "115".into(),
+            downloader_id: "qb-w27".into(),
+            save_path: dl_dir.to_string_lossy().into_owned(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            selected_file_indexes: vec![0],
+            files: base_files.clone(),
+            locked_context: normal_ctx.clone(),
+            cleanup_staging: true,
+            overwrite_existing: true,
+        };
+        assert!(
+            try_plan_pt_scheme_b(
+                &state,
+                &cfg_snap,
+                &wash_req,
+                "/HexGate收件箱",
+                std::slice::from_ref(&local_ep),
+            )
+            .await
+            .is_none(),
+            "try_plan_pt_scheme_b must return None when overwrite_existing == true"
+        );
+
+        let backend = ServerPtDeliveryBackend {
+            state: state.clone(),
+        };
+        let wash_out = backend.stage_and_upload(&wash_req).await.unwrap();
+        assert_eq!(
+            wash_out.remote_path, "/HexGate收件箱/pt_attempt_2701",
+            "wash replacement must fall back to Scheme A inbox path"
+        );
+        let wash_snap = state
+            .store
+            .get_share_transfer_snapshot(wash_out.snapshot_id)
+            .await
+            .unwrap()
+            .expect("Scheme A fallback snapshot must exist");
+        assert_eq!(wash_snap.share_code, "pt_stage:2701");
+
+        // Discover the exact Scheme B destination path for overwrite_existing == false.
+        let normal_req = PtStageUploadRequest {
+            attempt_id: 2702,
+            storage_id: "115".into(),
+            downloader_id: "qb-w27".into(),
+            save_path: dl_dir.to_string_lossy().into_owned(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            selected_file_indexes: vec![0],
+            files: base_files,
+            locked_context: normal_ctx,
+            cleanup_staging: true,
+            overwrite_existing: false,
+        };
+        let (_, _, plan) = try_plan_pt_scheme_b(
+            &state,
+            &cfg_snap,
+            &normal_req,
+            "/HexGate收件箱",
+            std::slice::from_ref(&local_ep),
+        )
+        .await
+        .expect("normal locked request should plan Scheme B");
+        let pf = plan.files.iter().find(|f| !f.skip).unwrap();
+        let planned_dir = normalize_cloud_path(&pf.remote_dir);
+        let planned_name = pf.remote_file_name.clone();
+        let planned_target = normalize_cloud_path(&pf.remote_target_path);
+
+        // (b) Pre-existing same-named cloud file with mismatched SHA-1 -> upload skips it, and
+        //     Scheme B MUST reject with error instead of backfilling stale cloud metadata.
+        cloud_drv
+            .dirs
+            .lock()
+            .unwrap()
+            .insert(planned_dir.clone(), "d_s2_conflict".into());
+        cloud_drv.files.lock().unwrap().insert(
+            "f_old_conflict".into(),
+            VfsFile {
+                id: "f_old_conflict".into(),
+                parent_id: "d_s2_conflict".into(),
+                name: planned_name,
+                path: planned_target,
+                is_dir: false,
+                size: 999,
+                pick_code: "pc_old_conflict".into(),
+                sha1: "0000000000000000000000000000000000000000".into(),
+                ..Default::default()
+            },
+        );
+        let mismatch_err = backend.stage_and_upload(&normal_req).await;
+        assert!(
+            mismatch_err.is_err(),
+            "Scheme B must reject skipped_existing when remote SHA-1 mismatches local SHA-1"
+        );
+        assert!(
+            mismatch_err
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-1 mismatch"),
+            "error should clearly report SHA-1 mismatch"
+        );
+        assert!(
+            !stage_dir.join("pt_direct_2702").exists(),
+            "Scheme B stage_root must be cleaned up on mismatch rejection"
+        );
+
+        // (c) When existing cloud file SHA-1 genuinely matches local SHA-1, Scheme B verifies and succeeds.
+        {
+            let mut files = cloud_drv.files.lock().unwrap();
+            let entry = files.get_mut("f_old_conflict").unwrap();
+            entry.sha1 = real_local_sha1.clone();
+            entry.size = payload.len() as i64;
+        }
+        let matching_req = PtStageUploadRequest {
+            attempt_id: 2703,
+            ..normal_req
+        };
+        let matching_out = backend.stage_and_upload(&matching_req).await.unwrap();
+        assert_eq!(matching_out.remote_path, planned_dir);
+        let ok_snap = state
+            .store
+            .get_share_transfer_snapshot(matching_out.snapshot_id)
+            .await
+            .unwrap()
+            .expect("matching SHA-1 Scheme B snapshot must exist");
+        assert_eq!(ok_snap.share_code, "pt_direct:2703");
+        assert!(ok_snap.files_json.contains("f_old_conflict"));
+        assert!(ok_snap.files_json.contains(&real_local_sha1));
+    }
+
+    #[tokio::test]
+    async fn wave27_d3_add_trial_torrent_already_exists_full_selection_unions_without_resume() {
+        type SelectionCalls = Arc<Mutex<Vec<Vec<usize>>>>;
+        type DetailFiles = Arc<Mutex<Vec<hexgate_sources::DownloaderFile>>>;
+
+        struct FullSelAlreadyExistsMockDl {
+            detail_files: DetailFiles,
+            selection_calls: SelectionCalls,
+            selection_ok: AtomicBool,
+            resumed: Arc<Mutex<Vec<String>>>,
+            deleted: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl DownloaderClient for FullSelAlreadyExistsMockDl {
+            fn id(&self) -> &str {
+                "qb-w27-full"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> Result<Vec<hexgate_sources::DownloaderTask>> {
+                Ok(Vec::new())
+            }
+            async fn add_url(
+                &self,
+                _url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn add_url_with_options(
+                &self,
+                url: &str,
+                _opts: &AddTorrentOptions,
+            ) -> Result<hexgate_sources::downloaders::SubmitTorrentResult> {
+                let ih = hexgate_sources::extract_magnet_info_hash(url).unwrap_or_default();
+                Ok(hexgate_sources::downloaders::SubmitTorrentResult {
+                    info_hash: ih,
+                    name: "ExistingFullSeasonPack".into(),
+                    already_exists: true,
+                })
+            }
+            async fn get_task_detail(
+                &self,
+                hash: &str,
+                _include_files: bool,
+                _include_trackers: bool,
+                _include_peers: bool,
+            ) -> Result<Option<hexgate_sources::DownloaderTask>> {
+                Ok(Some(hexgate_sources::DownloaderTask {
+                    hash: hash.to_owned(),
+                    info_hash: hash.to_owned(),
+                    files: self.detail_files.lock().unwrap().clone(),
+                    ..Default::default()
+                }))
+            }
+            async fn set_file_selection(
+                &self,
+                _hash: &str,
+                selected_indices: &[usize],
+            ) -> Result<bool> {
+                self.selection_calls
+                    .lock()
+                    .unwrap()
+                    .push(selected_indices.to_vec());
+                Ok(self.selection_ok.load(Ordering::SeqCst))
+            }
+            async fn pause(&self, _hashes: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn resume(&self, hashes: &[String]) -> Result<()> {
+                self.resumed.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn delete(&self, hashes: &[String], _delete_files: bool) -> Result<()> {
+                self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+        }
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let detail_files = Arc::new(Mutex::new(vec![
+            hexgate_sources::DownloaderFile {
+                index: 0,
+                name: "S01E01.mkv".into(),
+                size: 1_000_000,
+                progress: 1.0,
+                priority: 1,
+                selected: true,
+            },
+            hexgate_sources::DownloaderFile {
+                index: 1,
+                name: "S01E02.mkv".into(),
+                size: 1_000_000,
+                progress: 0.0,
+                priority: 0,
+                selected: false,
+            },
+            hexgate_sources::DownloaderFile {
+                index: 2,
+                name: "S01E03.mkv".into(),
+                size: 1_000_000,
+                progress: 0.0,
+                priority: 0,
+                selected: false,
+            },
+        ]));
+        let selection_calls = Arc::new(Mutex::new(Vec::new()));
+        let resumed = Arc::new(Mutex::new(Vec::new()));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let dl = Arc::new(FullSelAlreadyExistsMockDl {
+            detail_files: detail_files.clone(),
+            selection_calls: selection_calls.clone(),
+            selection_ok: AtomicBool::new(true),
+            resumed: resumed.clone(),
+            deleted: deleted.clone(),
+        });
+        state.downloaders.insert("qb-w27-full".into(), dl.clone());
+
+        let backend = ServerPtDeliveryBackend { state };
+        let btih = "1122334455667788990011223344556677889900";
+        let cand = ResourceCandidateRow {
+            title: "ExistingFullSeasonPack".into(),
+            download_url: String::new(),
+            info_hash: btih.into(),
+            ..Default::default()
+        };
+
+        // Case 1: selected.len() == total_files (3 == 3), so `paused_for_selection == false`,
+        // yet `already_exists == true` has only file 0 selected -> MUST perform additive union [0, 1, 2]
+        // without ever calling `resume` or `delete`.
+        let res = backend
+            .add_trial_torrent("qb-w27-full", &cand, &[0, 1, 2], 3)
+            .await
+            .unwrap();
+        assert_eq!(res.info_hash, btih);
+        assert!(res.already_exists);
+        assert_eq!(
+            *selection_calls.lock().unwrap(),
+            vec![vec![0, 1, 2]],
+            "already_exists with full selection must still union-select missing files"
+        );
+        assert!(
+            resumed.lock().unwrap().is_empty(),
+            "already_exists torrent must NEVER be resumed"
+        );
+        assert!(
+            deleted.lock().unwrap().is_empty(),
+            "already_exists torrent must NEVER be deleted"
+        );
+
+        // Case 2: Existing torrent has file 2 selected while caller passes selected=[0, 1] with
+        // total_files=2 -> union must preserve file 2 (`[0, 1, 2]`), never deselecting it.
+        {
+            let mut f = detail_files.lock().unwrap();
+            f[0].selected = false;
+            f[1].selected = false;
+            f[2].selected = true;
+        }
+        selection_calls.lock().unwrap().clear();
+        let res2 = backend
+            .add_trial_torrent("qb-w27-full", &cand, &[0, 1], 2)
+            .await
+            .unwrap();
+        assert!(res2.already_exists);
+        assert_eq!(*selection_calls.lock().unwrap(), vec![vec![0, 1, 2]]);
+        assert!(resumed.lock().unwrap().is_empty());
+        assert!(deleted.lock().unwrap().is_empty());
+
+        // Case 3: Selection failure on already_exists must return Err and still NEVER delete or resume.
+        dl.selection_ok.store(false, Ordering::SeqCst);
+        let err = backend
+            .add_trial_torrent("qb-w27-full", &cand, &[0, 1, 2], 3)
+            .await;
+        assert!(err.is_err());
+        assert!(resumed.lock().unwrap().is_empty());
+        assert!(
+            deleted.lock().unwrap().is_empty(),
+            "already_exists torrent must NEVER be deleted on selection failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave27_d4_scheduler_pt_source_local_direct_and_api_key_keepalive_manual_only() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let state_dir = state.data_dir().join("plugins").join("state");
+
+        // 1. Proxy resolution: explicit instance proxy > private/local URL ("direct") > global proxy
+        let local_inst = PluginInstanceConfig {
+            id: "pt-local-torznab".into(),
+            name: "LocalProwlarr".into(),
+            plugin_type: "torznab".into(),
+            base_url: "http://127.0.0.1:9696/1/api".into(),
+            token: "local-tz-key".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_pt_instance_proxy(&local_inst, Some("http://127.0.0.1:7890")),
+            "direct",
+            "local/private PT base_url must bypass global proxy via direct"
+        );
+
+        let mut local_override = local_inst;
+        local_override.extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("http://10.0.0.9:8080".into()),
+        );
+        assert_eq!(
+            resolve_pt_instance_proxy(&local_override, Some("http://127.0.0.1:7890")),
+            "http://10.0.0.9:8080",
+            "explicit instance proxy_url must take precedence over local direct"
+        );
+
+        let public_inst = PluginInstanceConfig {
+            id: "pt-public".into(),
+            name: "PublicPT".into(),
+            plugin_type: "pt".into(),
+            base_url: "https://tracker.example.com".into(),
+            token: "c_secure_uid=1".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_pt_instance_proxy(&public_inst, Some("http://127.0.0.1:7890")),
+            "http://127.0.0.1:7890",
+            "public PT base_url without instance proxy must inherit global proxy"
+        );
+
+        // 2. build_pt_source_from_instance forwards auth_type and forces manual_only on API-key sites
+        let mut custom_api_inst = PluginInstanceConfig {
+            id: "pt-nonpreset-apikey".into(),
+            name: "CustomApiPT".into(),
+            plugin_type: "pt".into(),
+            base_url: "https://custom-api.example.com".into(),
+            token: "secret-api-key-never-cookie".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        custom_api_inst.extra.insert(
+            "auth_type".into(),
+            serde_yaml_ng::Value::String("apikey".into()),
+        );
+        let built_api = build_pt_source_from_instance(
+            &state,
+            &custom_api_inst,
+            &state_dir,
+            Some("http://127.0.0.1:7890"),
+        )
+        .expect("custom API-key PT source should build");
+        assert_eq!(built_api.preset().effective_keepalive_mode(), "manual_only");
+        assert!(!built_api.preset().supports_checkin());
+
+        // 3. collect_changed_pt_cookie_instance_ids returns only newly created or cookie-updated PT IDs
+        let mut updated_public = public_inst.clone();
+        updated_public.token = "c_secure_uid=2".into();
+        let created_pt = PluginInstanceConfig {
+            id: "pt-new-site".into(),
+            name: "NewSite".into(),
+            plugin_type: "pt".into(),
+            base_url: "https://new.example.com".into(),
+            token: "c_secure_uid=9".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let changed_ids = collect_changed_pt_cookie_instance_ids(
+            &[public_inst, custom_api_inst.clone()],
+            &[updated_public, custom_api_inst, created_pt],
+        );
+        assert_eq!(changed_ids, vec!["pt-public", "pt-new-site"]);
+
+        // 4. run_pt_keepalive_sweep_inner treats non-preset API-key (`apikey`/`token`) and `torznab`
+        //    instances as `manual_only`, making ZERO HTTP requests and never sending `inst.token` as Cookie.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let local_base = format!("http://{addr}");
+
+        {
+            let mut cfg = state.config.write();
+            let mut api_site = PluginInstanceConfig {
+                id: "pt-sweep-apikey".into(),
+                name: "SweepApiKey".into(),
+                plugin_type: "pt".into(),
+                base_url: local_base.clone(),
+                token: "never-send-as-cookie-1".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            api_site.extra.insert(
+                "auth_type".into(),
+                serde_yaml_ng::Value::String("apikey".into()),
+            );
+            api_site
+                .extra
+                .insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+            api_site
+                .extra
+                .insert("auto_checkin".into(), serde_yaml_ng::Value::Bool(true));
+
+            let mut token_site = PluginInstanceConfig {
+                id: "pt-sweep-token".into(),
+                name: "SweepToken".into(),
+                plugin_type: "pt".into(),
+                base_url: local_base.clone(),
+                token: "never-send-as-cookie-2".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            token_site.extra.insert(
+                "auth_type".into(),
+                serde_yaml_ng::Value::String("token".into()),
+            );
+            token_site
+                .extra
+                .insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+
+            let mut tz_site = PluginInstanceConfig {
+                id: "pt-sweep-torznab".into(),
+                name: "SweepTorznab".into(),
+                plugin_type: "torznab".into(),
+                base_url: local_base,
+                token: "never-send-as-cookie-3".into(),
+                enabled: true,
+                ..Default::default()
+            };
+            tz_site
+                .extra
+                .insert("keepalive_enabled".into(), serde_yaml_ng::Value::Bool(true));
+
+            cfg.plugins.instances = vec![api_site, token_site, tz_site];
+        }
+
+        let (ka_runs, ck_runs) = run_pt_keepalive_sweep(&state).await;
+        server_task.abort();
+
+        assert_eq!(ka_runs, 0, "API-key and torznab instances must not run keepalive");
+        assert_eq!(ck_runs, 0, "API-key and torznab instances must not run auto checkin");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "zero HTTP requests should be sent for API-key/torznab sites"
+        );
+        let raw_ka = state
+            .store
+            .get_internal_state_json(STATE_KEY_PT_KEEPALIVE)
+            .await
+            .unwrap()
+            .unwrap();
+        let ka_json: Value = serde_json::from_str(&raw_ka).unwrap();
+        assert_eq!(ka_json["last_summary"]["manual_only"], 3);
     }
 }

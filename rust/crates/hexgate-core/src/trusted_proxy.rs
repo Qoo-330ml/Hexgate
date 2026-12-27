@@ -365,6 +365,106 @@ pub fn resolve_client_ip(
     (remote_ip.to_string(), true)
 }
 
+/// Returns `true` if `ip` is loopback, RFC1918 private, link-local, unspecified, CGNAT
+/// (`100.64.0.0/10`, e.g. Tailscale/carrier-grade NAT), IPv6 ULA (`fc00::/7`), or IPv6 link-local
+/// (`fe80::/10`). IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unmapped first.
+pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match unmap_ip(ip) {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Extract the lowercase host (without brackets, port, trailing dot, or IPv6 `%zone` suffix)
+/// from an absolute URL (`scheme://[userinfo@]host[:port][/...]`).
+fn extract_url_host(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let (scheme, rest) = s.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    if hostport.is_empty() || hostport.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let host_raw = if let Some(inner) = hostport.strip_prefix('[') {
+        let end = inner.find(']')?;
+        let ipv6_with_zone = &inner[..end];
+        // Strip RFC 6874 percent-encoded zone ID (`%25eth0`) or raw `%eth0`.
+        ipv6_with_zone
+            .split_once("%25")
+            .or_else(|| ipv6_with_zone.split_once('%'))
+            .map_or(ipv6_with_zone, |(h, _)| h)
+    } else if let Some((h, port)) = hostport.rsplit_once(':') {
+        if !h.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            hostport
+        }
+    } else {
+        hostport
+    };
+    let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Unified private/local URL detection shared across STRM, FileManager, CookieCloud, PT/PanSou
+/// sources, and plugin runtime proxy isolation. Matches:
+/// - Loopback / private / link-local / unspecified / CGNAT (`100.64.0.0/10`) IPv4 and
+///   loopback / unspecified / ULA (`fc00::/7`) / link-local (`fe80::/10`) / IPv4-mapped IPv6
+///   (with `%zone` / `%25zone` stripped);
+/// - `localhost`, `host.docker.internal`, `*.localhost`, `*.local`, `*.internal`, `*.lan`;
+/// - Single-label Docker/Compose internal service hostnames (e.g. `http://emby:8096`,
+///   `http://openlist:5244/d/movie.mkv`).
+pub fn is_private_or_local_url(raw: &str) -> bool {
+    let Some(host) = extract_url_host(raw) else {
+        return false;
+    };
+    if host == "localhost"
+        || host == "host.docker.internal"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_private_or_local_ip(ip);
+    }
+    // Single-label internal service name (e.g. Docker Compose service "emby", "openlist", "qb").
+    !host.contains('.') && !host.contains(':')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +572,54 @@ mod tests {
             ),
             ("192.168.10.6".into(), true)
         );
+    }
+
+    #[test]
+    fn wave27_d2_is_private_or_local_url_covers_docker_cgnat_ipv6_zone_and_rejects_public() {
+        for local_url in [
+            "http://127.0.0.1:8096",
+            "http://localhost:8096/emby",
+            "http://sub.localhost:9117",
+            "http://host.docker.internal:8096",
+            "http://emby.internal:8096",
+            "http://nas.local:5244",
+            "http://nas.lan:8080/dav",
+            "http://emby:8096",
+            "http://openlist:5244/d/movie.mkv",
+            "http://user:pass@qbittorrent:8080/api/v2",
+            "http://10.0.0.5:9117",
+            "http://172.17.0.2:8096",
+            "http://192.168.1.50:9696",
+            "http://100.64.12.34:8096",
+            "http://100.127.255.1:8096",
+            "http://169.254.1.2:8080",
+            "http://[::1]:8096",
+            "http://[fd00::1]:8096",
+            "http://[fe80::1%eth0]:8096",
+            "http://[fe80::1%25eth0]:8096",
+            "http://[::ffff:192.168.1.10]:8096",
+        ] {
+            assert!(
+                is_private_or_local_url(local_url),
+                "expected local/private URL to match: {local_url}"
+            );
+        }
+
+        for public_url in [
+            "",
+            "not-a-url",
+            "https://115.com/webapi",
+            "https://api.themoviedb.org/3/movie/1",
+            "https://1.1.1.1/dns-query",
+            "https://8.8.8.8",
+            "http://100.63.255.255:8080",
+            "http://100.128.0.1:8080",
+            "https://[2606:4700:4700::1111]/",
+        ] {
+            assert!(
+                !is_private_or_local_url(public_url),
+                "expected public/invalid URL NOT to match: {public_url}"
+            );
+        }
     }
 }

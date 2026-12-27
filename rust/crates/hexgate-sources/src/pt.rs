@@ -29,8 +29,8 @@ use crate::ptadapter::{
     self, AdapterCredentials, AdapterItem, AdapterPackage, ExecutionInput, RuntimeOptions,
 };
 use crate::ptcatalog::{
-    load_site_config, SitePreset, DRIVER_CUSTOM_SCRIPT, DRIVER_MTEAM_API, DRIVER_NEXUSPHP,
-    DRIVER_TORZNAB, KEEPALIVE_MODE_MANUAL_ONLY,
+    load_site_config, SitePreset, AUTH_API_KEY, AUTH_COOKIE, DRIVER_CUSTOM_SCRIPT,
+    DRIVER_MTEAM_API, DRIVER_NEXUSPHP, DRIVER_TORZNAB, KEEPALIVE_MODE_MANUAL_ONLY,
 };
 use crate::{
     configure_http_client, DiagnoseCheck, ResourceSource, SearchQuery, SourceActionResponse,
@@ -2950,15 +2950,57 @@ pub fn resolve_announcement_confirm_action(
 // 5. Full PtSource (NexusPHP + M-Team API + Torznab + RSS + Keepalive/Checkin)
 // ============================================================================
 
+/// Return `true` when `auth_type` explicitly specifies an API-key / token authentication mode
+/// (`"apikey"`, `"api_key"`, or `"token"`, trimmed and ASCII case-insensitive).
+pub fn is_api_key_auth_type(auth_type: &str) -> bool {
+    let normalized = auth_type.trim();
+    normalized.eq_ignore_ascii_case(AUTH_API_KEY)
+        || normalized.eq_ignore_ascii_case("api_key")
+        || normalized.eq_ignore_ascii_case("token")
+}
+
+/// Shared predicate to determine whether a PT source configuration uses API-key authentication
+/// rather than browser Cookie authentication.
+///
+/// Matches:
+/// - explicit API-key `auth_type` (`"apikey"` / `"api_key"` / `"token"`);
+/// - inherently API-key drivers (`"mteam_api"` / `"torznab"`);
+/// - custom/unspecified drivers when an explicit `api_key` is provided without an explicit
+///   `cookie` and `auth_type` is not `"cookie"` (excluding cookie-only web drivers `nexusphp`
+///   and `web_visit`).
+pub fn is_api_key_pt_config(
+    driver: &str,
+    auth_type: &str,
+    has_explicit_cookie: bool,
+    has_explicit_api_key: bool,
+) -> bool {
+    if is_api_key_auth_type(auth_type) {
+        return true;
+    }
+    let drv = driver.trim();
+    if drv.eq_ignore_ascii_case(DRIVER_MTEAM_API) || drv.eq_ignore_ascii_case(DRIVER_TORZNAB) {
+        return true;
+    }
+    if auth_type.trim().eq_ignore_ascii_case(AUTH_COOKIE) {
+        return false;
+    }
+    let is_web_cookie_driver =
+        drv.eq_ignore_ascii_case(DRIVER_NEXUSPHP) || drv.eq_ignore_ascii_case("web_visit");
+    !is_web_cookie_driver && has_explicit_api_key && !has_explicit_cookie
+}
+
 /// Configuration for a full-featured PT site instance.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PtSourceConfig {
     pub id: String,
     #[serde(default)]
     pub site_id: String,
-    /// Optional driver override: `"nexusphp"` | `"mteam_api"` | `"torznab"`
+    /// Optional driver override: `"nexusphp"` | `"mteam_api"` | `"torznab"` | `"custom_script"`
     #[serde(default)]
     pub driver: String,
+    /// Optional auth mode override: `"cookie"` | `"apikey"` | `"api_key"` | `"token"`.
+    #[serde(default)]
+    pub auth_type: String,
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
@@ -3223,43 +3265,69 @@ impl PtSource {
         let token = cfg.token.trim().to_owned();
         let explicit_cookie = cfg.cookie.trim().to_owned();
         let explicit_api_key = cfg.api_key.trim().to_owned();
-        let (cookie, api_key) =
-            if preset.driver.eq_ignore_ascii_case(DRIVER_MTEAM_API) {
-                let resolved_api_key = if !explicit_api_key.is_empty() {
-                    explicit_api_key
-                } else {
-                    token
-                };
-                (String::new(), resolved_api_key)
-            } else if preset.driver.eq_ignore_ascii_case(DRIVER_TORZNAB) {
-                let resolved_api_key = if !explicit_api_key.is_empty() {
-                    explicit_api_key
-                } else {
-                    token
-                };
-                (explicit_cookie, resolved_api_key)
-            } else if is_custom_script {
-                let resolved_cookie = if !explicit_cookie.is_empty() {
-                    explicit_cookie
-                } else {
-                    token.clone()
-                };
-                let resolved_api_key = if !explicit_api_key.is_empty() {
-                    explicit_api_key
-                } else {
-                    token
-                };
-                (resolved_cookie, resolved_api_key)
+        let cfg_auth_type = cfg.auth_type.trim();
+        let is_mteam_api = preset.driver.eq_ignore_ascii_case(DRIVER_MTEAM_API);
+        let is_torznab = preset.driver.eq_ignore_ascii_case(DRIVER_TORZNAB);
+        let auth_type_for_detect = if !cfg_auth_type.is_empty() {
+            cfg_auth_type
+        } else if is_api_key_auth_type(&preset.auth_type) {
+            preset.auth_type.trim()
+        } else {
+            ""
+        };
+        let is_api_key_mode = is_api_key_pt_config(
+            &preset.driver,
+            auth_type_for_detect,
+            !explicit_cookie.is_empty(),
+            !explicit_api_key.is_empty(),
+        );
+        if is_api_key_mode {
+            preset.auth_type = AUTH_API_KEY.to_owned();
+            preset.keepalive_mode = KEEPALIVE_MODE_MANUAL_ONLY.to_owned();
+            if let Some(ck) = &mut preset.checkin {
+                ck.supported = false;
+            }
+        } else if cfg_auth_type.eq_ignore_ascii_case(AUTH_COOKIE) {
+            preset.auth_type = AUTH_COOKIE.to_owned();
+        }
+
+        let (cookie, api_key) = if is_torznab || (is_custom_script && is_api_key_mode) {
+            // Torznab or API-key / token-based custom_script: `token` falls back ONLY to `api_key`,
+            // never copied into `cookie` (while preserving any explicitly configured `cookie`).
+            let resolved_api_key = if !explicit_api_key.is_empty() {
+                explicit_api_key
             } else {
-                // nexusphp / web_visit / cookie-based web drivers:
-                // only read browser Cookie from `cookie` or fallback `token`, NEVER `api_key`.
-                let resolved_cookie = if !explicit_cookie.is_empty() {
-                    explicit_cookie
-                } else {
-                    token
-                };
-                (resolved_cookie, String::new())
+                token
             };
+            (explicit_cookie, resolved_api_key)
+        } else if is_custom_script {
+            // Cookie-based (or unspecified auth_type without explicit api_key) custom_script:
+            // `token` falls back ONLY to `cookie`, never copied into `api_key`.
+            let resolved_cookie = if !explicit_cookie.is_empty() {
+                explicit_cookie
+            } else {
+                token
+            };
+            (resolved_cookie, explicit_api_key)
+        } else if is_mteam_api || is_api_key_mode {
+            // M-Team API or non-preset API-key site (explicit auth_type = apikey/api_key/token):
+            // NEVER inject `token` or `api_key` into HTTP `Cookie` header.
+            let resolved_api_key = if !explicit_api_key.is_empty() {
+                explicit_api_key
+            } else {
+                token
+            };
+            (String::new(), resolved_api_key)
+        } else {
+            // nexusphp / web_visit / cookie-based web drivers:
+            // only read browser Cookie from `cookie` or fallback `token`, NEVER `api_key`.
+            let resolved_cookie = if !explicit_cookie.is_empty() {
+                explicit_cookie
+            } else {
+                token
+            };
+            (resolved_cookie, String::new())
+        };
 
         let feed_mode = match cfg.feed_mode.trim().to_ascii_lowercase().as_str() {
             "rss_only" => "rss_only",
@@ -4494,7 +4562,12 @@ impl PtSource {
         let checkin_supported = self.preset.supports_checkin();
 
         if mode == KEEPALIVE_MODE_MANUAL_ONLY
-            || self.preset.driver.eq_ignore_ascii_case(DRIVER_MTEAM_API)
+            || is_api_key_pt_config(
+                &self.preset.driver,
+                &self.preset.auth_type,
+                !self.cookie.is_empty(),
+                !self.api_key.is_empty(),
+            )
         {
             return PtKeepaliveResult {
                 ok: true,
@@ -4689,7 +4762,15 @@ impl PtSource {
     pub async fn checkin(&self) -> PtCheckinResult {
         let now_rfc = Utc::now().to_rfc3339();
         let mode = self.preset.effective_keepalive_mode();
-        if mode == KEEPALIVE_MODE_MANUAL_ONLY || !self.preset.supports_checkin() {
+        if mode == KEEPALIVE_MODE_MANUAL_ONLY
+            || is_api_key_pt_config(
+                &self.preset.driver,
+                &self.preset.auth_type,
+                !self.cookie.is_empty(),
+                !self.api_key.is_empty(),
+            )
+            || !self.preset.supports_checkin()
+        {
             return PtCheckinResult {
                 ok: false,
                 status: "unsupported".into(),
@@ -6783,6 +6864,157 @@ function download(ctx) {
         .unwrap();
         assert!(cs_separated.cookie.is_empty());
         assert_eq!(cs_separated.api_key, "cs-key");
+
+        srv.abort();
+    }
+
+    #[test]
+    fn wave27_b4_custom_script_credential_isolation_and_auth_type_helpers() {
+        // 1. Shared helper semantics
+        assert!(is_api_key_auth_type("apikey"));
+        assert!(is_api_key_auth_type("api_key"));
+        assert!(is_api_key_auth_type("token"));
+        assert!(is_api_key_auth_type("  API_KEY "));
+        assert!(!is_api_key_auth_type("cookie"));
+        assert!(!is_api_key_auth_type(""));
+
+        assert!(is_api_key_pt_config(DRIVER_MTEAM_API, "", false, false));
+        assert!(is_api_key_pt_config(DRIVER_TORZNAB, "", true, false));
+        assert!(is_api_key_pt_config(DRIVER_CUSTOM_SCRIPT, "api_key", false, false));
+        assert!(is_api_key_pt_config(DRIVER_CUSTOM_SCRIPT, "", false, true));
+        assert!(is_api_key_pt_config(DRIVER_NEXUSPHP, "token", false, false));
+        assert!(!is_api_key_pt_config(DRIVER_NEXUSPHP, "", false, true));
+        assert!(!is_api_key_pt_config(DRIVER_CUSTOM_SCRIPT, "cookie", false, true));
+        assert!(!is_api_key_pt_config(DRIVER_CUSTOM_SCRIPT, "", false, false));
+
+        // 2. Cookie-auth custom_script (unspecified or explicit cookie auth_type):
+        //    token populates cookie ONLY, never api_key.
+        let cs_cookie_default = PtSource::from_config(PtSourceConfig {
+            id: "cs-cookie-default".into(),
+            driver: DRIVER_CUSTOM_SCRIPT.into(),
+            base_url: "https://example.invalid".into(),
+            token: "uid=1; pass=abc".into(),
+            api_key: String::new(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cs_cookie_default.cookie, "uid=1; pass=abc");
+        assert!(cs_cookie_default.api_key.is_empty());
+        let opts_cookie = cs_cookie_default.custom_script_opts();
+        assert_eq!(opts_cookie.credentials.cookie, "uid=1; pass=abc");
+        assert!(opts_cookie.credentials.api_key.is_empty());
+
+        let cs_cookie_explicit = PtSource::from_config(PtSourceConfig {
+            id: "cs-cookie-explicit".into(),
+            driver: DRIVER_CUSTOM_SCRIPT.into(),
+            auth_type: "cookie".into(),
+            base_url: "https://example.invalid".into(),
+            token: "uid=1; pass=abc".into(),
+            api_key: String::new(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cs_cookie_explicit.cookie, "uid=1; pass=abc");
+        assert!(cs_cookie_explicit.api_key.is_empty());
+
+        // 3. API-Key-auth custom_script: token populates api_key ONLY, never cookie.
+        let cs_api_key = PtSource::from_config(PtSourceConfig {
+            id: "cs-api-key".into(),
+            driver: DRIVER_CUSTOM_SCRIPT.into(),
+            auth_type: "api_key".into(),
+            base_url: "https://example.invalid".into(),
+            token: "sk-secret".into(),
+            cookie: String::new(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cs_api_key.api_key, "sk-secret");
+        assert!(cs_api_key.cookie.is_empty());
+        let opts_api = cs_api_key.custom_script_opts();
+        assert_eq!(opts_api.credentials.api_key, "sk-secret");
+        assert!(opts_api.credentials.cookie.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wave27_b4_non_preset_api_key_and_torznab_keepalive_never_send_cookie() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let captured = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cap_srv = captured.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let cap = cap_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    cap.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. Non-preset API-key site (default nexusphp driver overridden by auth_type = "api_key")
+        let non_preset_api = PtSource::from_config(PtSourceConfig {
+            id: "non-preset-api-pt".into(),
+            auth_type: "api_key".into(),
+            base_url: format!("http://{addr}"),
+            token: "sk-nonpreset-secret".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(non_preset_api.cookie.is_empty());
+        assert_eq!(non_preset_api.api_key, "sk-nonpreset-secret");
+        let ka_api = non_preset_api.keepalive().await;
+        assert!(ka_api.ok && ka_api.skipped);
+        assert_eq!(ka_api.status, "manual_only");
+        let ck_api = non_preset_api.checkin().await;
+        assert!(!ck_api.ok);
+        assert_eq!(ck_api.status, "unsupported");
+
+        // 2. Torznab site (even with explicit cookie) must skip web keepalive / checkin
+        let tz_src = PtSource::from_config(PtSourceConfig {
+            id: "tz-keepalive-guard".into(),
+            driver: DRIVER_TORZNAB.into(),
+            base_url: format!("http://{addr}/api"),
+            token: "tz-secret-key".into(),
+            cookie: "cf_clearance=abc".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(tz_src.api_key, "tz-secret-key");
+        let ka_tz = tz_src.keepalive().await;
+        assert!(ka_tz.ok && ka_tz.skipped);
+        assert_eq!(ka_tz.status, "manual_only");
+        let ck_tz = tz_src.checkin().await;
+        assert!(!ck_tz.ok);
+        assert_eq!(ck_tz.status, "unsupported");
+
+        // 3. API-key custom_script (auth_type = "token") must skip web keepalive
+        let cs_token = PtSource::from_config(PtSourceConfig {
+            id: "cs-token-guard".into(),
+            driver: DRIVER_CUSTOM_SCRIPT.into(),
+            auth_type: "token".into(),
+            base_url: format!("http://{addr}"),
+            token: "tok-secret".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cs_token.cookie.is_empty());
+        assert_eq!(cs_token.api_key, "tok-secret");
+        let ka_cs = cs_token.keepalive().await;
+        assert!(ka_cs.ok && ka_cs.skipped);
+        assert_eq!(ka_cs.status, "manual_only");
+
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "API-key / Torznab sites must never send HTTP keepalive or checkin requests"
+        );
 
         srv.abort();
     }

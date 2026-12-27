@@ -875,13 +875,21 @@ impl EconomyService {
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
 
+        // Wave 27 D5-P2-4 / D1-P2-1: Align check-in VIP status with the shared local-timezone
+        // expiry helper so accounts expiring today remain VIP for the full calendar day.
+        let has_expiry = user
+            .expires_at
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let is_vip = user.never_expires
+            || (has_expiry
+                && !hexgate_db::is_emby_account_expired(
+                    user.expires_at.as_deref(),
+                    false,
+                    now_local,
+                ));
+
         if existing_rec.is_some() || user.last_checkin_date == today {
-            let is_vip = user.never_expires
-                || user
-                    .expires_at
-                    .as_deref()
-                    .and_then(hexgate_db::parse_compat_timestamp)
-                    .is_some_and(|exp| exp > now_utc);
             tx.commit()
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
@@ -910,13 +918,6 @@ impl EconomyService {
         } else {
             cfg.checkin_base_min
         };
-
-        let is_vip = user.never_expires
-            || user
-                .expires_at
-                .as_deref()
-                .and_then(hexgate_db::parse_compat_timestamp)
-                .is_some_and(|exp| exp > now_utc);
 
         // Compute highest applicable multiplier: VIP multiplier or user-group multiplier.
         let mut effective_mult = if is_vip {
@@ -1784,7 +1785,7 @@ impl EconomyService {
             };
             let base = fresh_exp
                 .as_deref()
-                .and_then(hexgate_db::parse_compat_timestamp)
+                .and_then(hexgate_db::parse_emby_account_expiry_end)
                 .filter(|dt| *dt > done_now)
                 .unwrap_or(done_now);
             let new_exp = (base + ChronoDuration::days(days)).to_rfc3339();
@@ -1888,7 +1889,7 @@ impl EconomyService {
                 let days = item.duration_days.max(1);
                 let base = current_expires_at
                     .as_deref()
-                    .and_then(hexgate_db::parse_compat_timestamp)
+                    .and_then(hexgate_db::parse_emby_account_expiry_end)
                     .filter(|dt| *dt > now)
                     .unwrap_or(now);
                 let new_exp = (base + ChronoDuration::days(days)).to_rfc3339();
@@ -2401,7 +2402,7 @@ impl EconomyService {
                     .flatten();
                     let base = fresh_exp
                         .as_deref()
-                        .and_then(hexgate_db::parse_compat_timestamp)
+                        .and_then(hexgate_db::parse_emby_account_expiry_end)
                         .filter(|dt| *dt > fin_now)
                         .unwrap_or(fin_now);
                     let new_exp = (base + ChronoDuration::days(days)).to_rfc3339();
@@ -2863,7 +2864,7 @@ impl EconomyService {
         .flatten();
         let base = current_exp
             .as_deref()
-            .and_then(hexgate_db::parse_compat_timestamp)
+            .and_then(hexgate_db::parse_emby_account_expiry_end)
             .filter(|dt| *dt > now)
             .unwrap_or(now);
         let new_exp = (base + ChronoDuration::days(buffer_days.max(0))).to_rfc3339();
@@ -3301,7 +3302,7 @@ impl EconomyService {
         .flatten();
         let base = current_exp
             .as_deref()
-            .and_then(hexgate_db::parse_compat_timestamp)
+            .and_then(hexgate_db::parse_emby_account_expiry_end)
             .filter(|dt| *dt > now)
             .unwrap_or(now);
         let new_exp = (base + ChronoDuration::days(effective_buffer_days)).to_rfc3339();
@@ -5261,10 +5262,9 @@ impl EconomyService {
         };
 
         if cfg.enabled && cfg.daily_grace_cost > 0 {
-            type ExpiredRow = (String, String, i64, String, i64, Option<String>);
+            type ExpiredRow = (String, String, String);
             let candidates: Vec<ExpiredRow> = sqlx::query_as(
-                r#"SELECT emby_user_id, emby_user_name, granules, expires_at,
-                          grace_deducted_days, grace_started_at
+                r#"SELECT emby_user_id, emby_user_name, expires_at
                    FROM emby_user_accounts
                    WHERE enabled = 1
                      AND never_expires = 0
@@ -5285,7 +5285,7 @@ impl EconomyService {
                 active_bans.into_iter().map(|(u,)| u).collect();
 
             let emby = self.emby_client();
-            for (uid, uname, balance, expires_at, grace_days, grace_started_at) in candidates {
+            for (uid, uname, expires_at) in candidates {
                 // Match Go `internal/economy/grace.go` & `EmbyUserAccountExpired`:
                 // bare `YYYY-MM-DD` dates are interpreted directly as local calendar dates;
                 // only accounts strictly before today's local date enter grace deduction.
@@ -5309,122 +5309,188 @@ impl EconomyService {
                     continue;
                 }
 
-                if grace_days < cfg.max_grace_days && balance >= cfg.daily_grace_cost {
-                    match self
-                        .adjust_granules(&AdjustGranulesRequest {
-                            emby_user_id: uid.clone(),
-                            emby_user_name: uname.clone(),
-                            delta: -cfg.daily_grace_cost,
-                            tx_type: TX_TYPE_GRACE_DEDUCT.into(),
-                            related_type: "grace_day".into(),
-                            related_id: today.clone(),
-                            related_order_id: String::new(),
-                            idempotency_key: idem_key,
-                            note: format!(
-                                "会员到期保号扣分（第 {}/{} 天）",
-                                grace_days + 1,
-                                cfg.max_grace_days
-                            ),
-                            operator: "system".into(),
-                            allow_clamp_to_zero: false,
-                        })
-                        .await
-                    {
-                        Ok((bal_after, true, _)) => {
-                            let new_days = grace_days + 1;
-                            let started_val = grace_started_at
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| now_iso.clone());
-                            let _ = sqlx::query(
-                                "UPDATE emby_user_accounts SET grace_deducted_days = ?, grace_started_at = ?, updated_at = ? WHERE emby_user_id = ?",
-                            )
-                            .bind(new_days)
-                            .bind(&started_val)
-                            .bind(&now_iso)
-                            .bind(&uid)
-                            .execute(self.store.pool())
-                            .await;
-                            sum.grace_deducted += 1;
-                            if new_days >= cfg.grace_warn_day {
-                                sum.grace_warned += 1;
-                                let warn_msg = format!(
-                                    "用户 {} 宽限扣分已达 {}/{} 天，耗尽后将自动封禁",
-                                    uname, new_days, cfg.max_grace_days
-                                );
-                                sum.warnings.push(warn_msg.clone());
-                                sum.day25_warnings.push(GraceAlertUser {
-                                    emby_user_id: uid.clone(),
-                                    emby_user_name: uname.clone(),
-                                    grace_days: new_days,
-                                    max_grace_days: cfg.max_grace_days,
-                                    remaining_granules: bal_after,
-                                    reason: warn_msg,
-                                });
-                            }
-                            continue;
-                        }
-                        Ok((_, false, _)) => continue,
-                        Err(HexError::InvalidInput(_)) => {
-                            // Balance dropped concurrently -> fall through to auto-ban
-                        }
-                        Err(_) => {
-                            sum.errors += 1;
-                            continue;
-                        }
-                    }
-                }
-
-                // D5-P1-2: Acquire per-user lock and re-verify live account & ban state before
-                // auto-banning so concurrent renewals, permanent upgrades, manual disables, or
-                // admin/risk bans are never clobbered.
+                // Wave 27 D5-P1-1: Acquire the per-user lock ONCE before live grace-deduct
+                // re-verification and reuse the same guard if the user falls through to auto-ban
+                // (never re-acquire `user_unban_lock(&uid)` to avoid deadlock).
                 let user_lock = self.user_unban_lock(&uid);
                 let _user_guard = user_lock.lock().await;
 
-                type FreshGraceAccount = (bool, bool, Option<String>, i64, i64);
-                let fresh_acct: Option<FreshGraceAccount> = sqlx::query_as(
-                    r#"SELECT enabled, never_expires, expires_at, granules, grace_deducted_days
+                // Single `BEGIN IMMEDIATE` transaction for live re-check + atomic deduction +
+                // `grace_deducted_days` increment.
+                let Ok(mut grace_tx) = self.store.begin_immediate().await else {
+                    sum.errors += 1;
+                    continue;
+                };
+
+                let tx_already_today: i64 = match sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM wallet_transactions WHERE idempotency_key = ?",
+                )
+                .bind(&idem_key)
+                .fetch_one(&mut *grace_tx)
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        drop(grace_tx);
+                        sum.errors += 1;
+                        continue;
+                    }
+                };
+                if tx_already_today > 0 {
+                    drop(grace_tx);
+                    continue;
+                }
+
+                type LiveGraceAccount = (bool, bool, Option<String>, i64, i64, Option<String>);
+                let live_acct: Option<LiveGraceAccount> = match sqlx::query_as(
+                    r#"SELECT enabled, never_expires, expires_at, granules,
+                              grace_deducted_days, grace_started_at
                        FROM emby_user_accounts
                        WHERE emby_user_id = ?"#,
                 )
                 .bind(&uid)
-                .fetch_optional(self.store.pool())
+                .fetch_optional(&mut *grace_tx)
                 .await
-                .map_err(|e| HexError::Other(e.to_string()))?;
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        drop(grace_tx);
+                        sum.errors += 1;
+                        continue;
+                    }
+                };
                 let Some((
-                    fresh_enabled,
-                    fresh_never_expires,
-                    fresh_expires_at,
-                    fresh_balance,
-                    fresh_grace_days,
-                )) = fresh_acct
+                    live_enabled,
+                    live_never_expires,
+                    live_expires_at,
+                    live_balance,
+                    live_grace_days,
+                    live_grace_started_at,
+                )) = live_acct
                 else {
+                    drop(grace_tx);
                     continue;
                 };
-                if !fresh_enabled || fresh_never_expires {
-                    continue;
-                }
-                if !hexgate_db::is_emby_account_expired(
-                    fresh_expires_at.as_deref(),
-                    false,
-                    now_local,
-                ) {
-                    continue;
-                }
-                if fresh_grace_days < cfg.max_grace_days && fresh_balance >= cfg.daily_grace_cost {
-                    continue;
-                }
-                let has_active_ban: Option<(i64,)> = sqlx::query_as(
-                    "SELECT 1 FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 LIMIT 1",
-                )
-                .bind(&uid)
-                .fetch_optional(self.store.pool())
-                .await
-                .map_err(|e| HexError::Other(e.to_string()))?;
-                if has_active_ban.is_some() {
+                if !live_enabled
+                    || live_never_expires
+                    || !hexgate_db::is_emby_account_expired(
+                        live_expires_at.as_deref(),
+                        false,
+                        now_local,
+                    )
+                {
+                    drop(grace_tx);
                     continue;
                 }
 
+                let live_active_ban: Option<(i64,)> = match sqlx::query_as(
+                    "SELECT 1 FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 LIMIT 1",
+                )
+                .bind(&uid)
+                .fetch_optional(&mut *grace_tx)
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        drop(grace_tx);
+                        sum.errors += 1;
+                        continue;
+                    }
+                };
+                if live_active_ban.is_some() {
+                    drop(grace_tx);
+                    continue;
+                }
+
+                if live_grace_days < cfg.max_grace_days && live_balance >= cfg.daily_grace_cost {
+                    let deduct_req = AdjustGranulesRequest {
+                        emby_user_id: uid.clone(),
+                        emby_user_name: uname.clone(),
+                        delta: -cfg.daily_grace_cost,
+                        tx_type: TX_TYPE_GRACE_DEDUCT.into(),
+                        related_type: "grace_day".into(),
+                        related_id: today.clone(),
+                        related_order_id: String::new(),
+                        idempotency_key: idem_key,
+                        note: format!(
+                            "会员到期保号扣分（第 {}/{} 天）",
+                            live_grace_days + 1,
+                            cfg.max_grace_days
+                        ),
+                        operator: "system".into(),
+                        allow_clamp_to_zero: false,
+                    };
+                    match adjust_granules_tx(&mut grace_tx, &deduct_req, &now_iso).await {
+                        Ok((bal_after, true, _)) => {
+                            let new_days = live_grace_days + 1;
+                            let started_fallback = live_grace_started_at
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&now_iso);
+                            let update_res = sqlx::query(
+                                "UPDATE emby_user_accounts SET grace_deducted_days = ?, grace_started_at = COALESCE(NULLIF(TRIM(grace_started_at), ''), ?), updated_at = ? WHERE emby_user_id = ?",
+                            )
+                            .bind(new_days)
+                            .bind(started_fallback)
+                            .bind(&now_iso)
+                            .bind(&uid)
+                            .execute(&mut *grace_tx)
+                            .await;
+                            match update_res {
+                                Ok(_) => match grace_tx.commit().await {
+                                    Ok(()) => {
+                                        sum.grace_deducted += 1;
+                                        if new_days >= cfg.grace_warn_day {
+                                            sum.grace_warned += 1;
+                                            let warn_msg = format!(
+                                                "用户 {} 宽限扣分已达 {}/{} 天，耗尽后将自动封禁",
+                                                uname, new_days, cfg.max_grace_days
+                                            );
+                                            sum.warnings.push(warn_msg.clone());
+                                            sum.day25_warnings.push(GraceAlertUser {
+                                                emby_user_id: uid.clone(),
+                                                emby_user_name: uname.clone(),
+                                                grace_days: new_days,
+                                                max_grace_days: cfg.max_grace_days,
+                                                remaining_granules: bal_after,
+                                                reason: warn_msg,
+                                            });
+                                        }
+                                    }
+                                    Err(_) => {
+                                        sum.errors += 1;
+                                    }
+                                },
+                                Err(_) => {
+                                    drop(grace_tx);
+                                    sum.errors += 1;
+                                }
+                            }
+                            continue;
+                        }
+                        Ok((_, false, _)) => {
+                            // Idempotency key already present -> never double-increment grace days.
+                            drop(grace_tx);
+                            continue;
+                        }
+                        Err(HexError::InvalidInput(_)) => {
+                            // Balance dropped concurrently -> release tx and fall through to auto-ban.
+                            drop(grace_tx);
+                        }
+                        Err(_) => {
+                            drop(grace_tx);
+                            sum.errors += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    // Grace exhausted or insufficient balance -> release tx before Emby HTTP call.
+                    drop(grace_tx);
+                }
+
                 // Grace exhausted or insufficient balance -> auto-ban on Emby & local DB
+                // (reusing `_user_guard` acquired above).
                 let mut disabled_remote = false;
                 if let Some(ref client) = emby {
                     if client.set_user_disabled(&uid, true).await.is_err() {
@@ -5447,6 +5513,8 @@ impl EconomyService {
 
                 // Wave 26 D5-P1-1: Re-verify account eligibility and active ban state inside
                 // `BEGIN IMMEDIATE` before committing `expired_grace_exhausted` + `enabled = 0`.
+                // Wave 27 D5-P2-2: Compensate remote Emby disable on any DB error inside `ban_tx`.
+                type FreshGraceAccount = (bool, bool, Option<String>, i64, i64);
                 let tx_acct: Option<FreshGraceAccount> = match sqlx::query_as(
                     r#"SELECT enabled, never_expires, expires_at, granules, grace_deducted_days
                        FROM emby_user_accounts
@@ -5459,6 +5527,9 @@ impl EconomyService {
                     Ok(v) => v,
                     Err(_) => {
                         drop(ban_tx);
+                        if disabled_remote && let Some(ref client) = emby {
+                            let _ = client.set_user_disabled(&uid, false).await;
+                        }
                         sum.errors += 1;
                         continue;
                     }
@@ -5473,6 +5544,9 @@ impl EconomyService {
                     Ok(v) => v,
                     Err(_) => {
                         drop(ban_tx);
+                        if disabled_remote && let Some(ref client) = emby {
+                            let _ = client.set_user_disabled(&uid, false).await;
+                        }
                         sum.errors += 1;
                         continue;
                     }
@@ -5550,18 +5624,33 @@ impl EconomyService {
                         .bind(&uid)
                         .execute(&mut *ban_tx)
                         .await;
-                        if disable_res.is_ok() && ban_tx.commit().await.is_ok() {
-                            sum.auto_banned += 1;
-                            sum.day30_banned.push(GraceAlertUser {
-                                emby_user_id: uid.clone(),
-                                emby_user_name: uname.clone(),
-                                grace_days: tx_grace_days,
-                                max_grace_days: cfg.max_grace_days,
-                                remaining_granules: tx_granules,
-                                reason: ban_msg,
-                            });
-                        } else {
-                            sum.errors += 1;
+                        match disable_res {
+                            Ok(_) => match ban_tx.commit().await {
+                                Ok(()) => {
+                                    sum.auto_banned += 1;
+                                    sum.day30_banned.push(GraceAlertUser {
+                                        emby_user_id: uid.clone(),
+                                        emby_user_name: uname.clone(),
+                                        grace_days: tx_grace_days,
+                                        max_grace_days: cfg.max_grace_days,
+                                        remaining_granules: tx_granules,
+                                        reason: ban_msg,
+                                    });
+                                }
+                                Err(_) => {
+                                    if disabled_remote && let Some(ref client) = emby {
+                                        let _ = client.set_user_disabled(&uid, false).await;
+                                    }
+                                    sum.errors += 1;
+                                }
+                            },
+                            Err(_) => {
+                                drop(ban_tx);
+                                if disabled_remote && let Some(ref client) = emby {
+                                    let _ = client.set_user_disabled(&uid, false).await;
+                                }
+                                sum.errors += 1;
+                            }
                         }
                     }
                     Ok(_) => {
@@ -5570,6 +5659,9 @@ impl EconomyService {
                     }
                     Err(_) => {
                         drop(ban_tx);
+                        if disabled_remote && let Some(ref client) = emby {
+                            let _ = client.set_user_disabled(&uid, false).await;
+                        }
                         sum.errors += 1;
                     }
                 }
@@ -10008,5 +10100,451 @@ mod tests {
 
         assert_eq!(eco.get_user_balance("u-buyer").await.unwrap(), 240);
         assert_eq!(eco.get_user_balance("u-inviter").await.unwrap(), 200);
+    }
+
+    #[tokio::test]
+    async fn wave27_d5_grace_deduct_rechecks_live_state_under_lock_and_atomic_days() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+
+        let cfg = EconomySettings {
+            enabled: true,
+            daily_grace_cost: 15,
+            max_grace_days: 30,
+            grace_warn_day: 25,
+            ..Default::default()
+        };
+
+        let now_local = Local::now();
+        let expired_ts = (Utc::now() - ChronoDuration::days(3)).to_rfc3339();
+        let future_ts = (Utc::now() + ChronoDuration::days(30)).to_rfc3339();
+
+        for (uid, days) in [
+            ("u-w27-renewed", 2_i64),
+            ("u-w27-permanent", 3_i64),
+            ("u-w27-dropped-bal", 0_i64),
+            ("u-w27-normal", 4_i64),
+        ] {
+            eco.ensure_user_account(uid, uid).await.unwrap();
+            sqlx::query(
+                "UPDATE emby_user_accounts SET enabled = 1, never_expires = 0, expires_at = ?, granules = 100, grace_deducted_days = ?, grace_started_at = NULL WHERE emby_user_id = ?",
+            )
+            .bind(&expired_ts)
+            .bind(days)
+            .bind(uid)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+
+        // Hold per-user locks before spawning the grace pass so the worker snapshots stale
+        // candidate rows first, then blocks on each user's lock while concurrent mutations run.
+        let lock_renewed = eco.user_unban_lock("u-w27-renewed");
+        let lock_perm = eco.user_unban_lock("u-w27-permanent");
+        let lock_drop = eco.user_unban_lock("u-w27-dropped-bal");
+        let guard_renewed = lock_renewed.lock().await;
+        let guard_perm = lock_perm.lock().await;
+        let guard_drop = lock_drop.lock().await;
+
+        let eco_task = eco.clone();
+        let cfg_task = cfg.clone();
+        let pass_handle = tokio::spawn(async move {
+            eco_task
+                .run_grace_and_expiry_pass_at(&cfg_task, now_local)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 1. Concurrent renewal resets grace counter & extends expiry
+        sqlx::query(
+            "UPDATE emby_user_accounts SET expires_at = ?, grace_deducted_days = 0, grace_started_at = NULL WHERE emby_user_id = 'u-w27-renewed'",
+        )
+        .bind(&future_ts)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // 2. Concurrent permanent upgrade sets never_expires = 1
+        sqlx::query(
+            "UPDATE emby_user_accounts SET never_expires = 1 WHERE emby_user_id = 'u-w27-permanent'",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // 3. Concurrent spend drops balance to 0 -> must fall through to auto-ban without deadlock
+        sqlx::query("UPDATE emby_user_accounts SET granules = 0 WHERE emby_user_id = 'u-w27-dropped-bal'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        drop(guard_renewed);
+        drop(guard_perm);
+        drop(guard_drop);
+
+        let sum = pass_handle.await.unwrap().unwrap();
+        assert_eq!(sum.expired_scanned, 4);
+        assert_eq!(sum.grace_deducted, 1);
+        assert_eq!(sum.auto_banned, 1);
+        assert_eq!(sum.errors, 0);
+
+        // Renewed user: untouched balance and grace counter
+        let (bal_ren, days_ren, started_ren): (i64, i64, Option<String>) = sqlx::query_as(
+            "SELECT granules, grace_deducted_days, grace_started_at FROM emby_user_accounts WHERE emby_user_id = 'u-w27-renewed'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(bal_ren, 100);
+        assert_eq!(days_ren, 0);
+        assert!(started_ren.is_none());
+
+        // Permanent user: untouched balance and grace counter
+        let (bal_perm, days_perm): (i64, i64) = sqlx::query_as(
+            "SELECT granules, grace_deducted_days FROM emby_user_accounts WHERE emby_user_id = 'u-w27-permanent'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(bal_perm, 100);
+        assert_eq!(days_perm, 3);
+
+        // Dropped-balance user: cleanly auto-banned reusing the same per-user lock
+        let (drop_enabled,): (bool,) = sqlx::query_as(
+            "SELECT enabled FROM emby_user_accounts WHERE emby_user_id = 'u-w27-dropped-bal'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(!drop_enabled);
+        let (drop_reason, drop_active): (String, i64) = sqlx::query_as(
+            "SELECT reason, active FROM emby_user_ban_states WHERE emby_user_id = 'u-w27-dropped-bal'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(drop_reason, BAN_REASON_EXPIRED_GRACE);
+        assert_eq!(drop_active, 1);
+
+        // Normal user: deducted atomically once; same-day rerun is idempotent
+        let (bal_norm, days_norm, started_norm): (i64, i64, Option<String>) = sqlx::query_as(
+            "SELECT granules, grace_deducted_days, grace_started_at FROM emby_user_accounts WHERE emby_user_id = 'u-w27-normal'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(bal_norm, 85);
+        assert_eq!(days_norm, 5);
+        assert!(started_norm.as_deref().is_some_and(|s| !s.is_empty()));
+
+        let rerun = eco
+            .run_grace_and_expiry_pass_at(&cfg, now_local)
+            .await
+            .unwrap();
+        assert_eq!(rerun.grace_deducted, 0);
+        let (bal_after_rerun, days_after_rerun): (i64, i64) = sqlx::query_as(
+            "SELECT granules, grace_deducted_days FROM emby_user_accounts WHERE emby_user_id = 'u-w27-normal'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(bal_after_rerun, 85);
+        assert_eq!(days_after_rerun, 5);
+    }
+
+    #[tokio::test]
+    async fn wave27_d5_grace_auto_ban_db_error_compensates_remote_emby_enable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let policy_calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_srv = policy_calls.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_part = header_end
+                        .map(|end| String::from_utf8_lossy(&raw[end..]).into_owned())
+                        .unwrap_or_default();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let uid = path
+                        .strip_prefix("/Users/")
+                        .and_then(|s| s.split('/').next())
+                        .and_then(|s| s.split('?').next())
+                        .unwrap_or("")
+                        .to_owned();
+                    let (status, body) =
+                        if first_line.starts_with("POST ") && path.contains("/Policy") {
+                            let is_disabled = serde_json::from_str::<serde_json::Value>(&body_part)
+                                .ok()
+                                .and_then(|v| v.get("IsDisabled").and_then(|b| b.as_bool()))
+                                .unwrap_or(false);
+                            calls.lock().unwrap().push((uid, is_disabled));
+                            ("204 No Content", "")
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"Id":"u-w27-db-err","Policy":{"IsDisabled":false}}"#,
+                            )
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let eco = EconomyService::with_emby(
+            store.clone(),
+            EmbyConfig {
+                url: format!("http://{addr}"),
+                api_key: "test-key".into(),
+                ..Default::default()
+            },
+        );
+        let cfg = EconomySettings {
+            enabled: true,
+            daily_grace_cost: 15,
+            max_grace_days: 30,
+            ..Default::default()
+        };
+
+        let expired_ts = (Utc::now() - ChronoDuration::days(3)).to_rfc3339();
+        eco.ensure_user_account("u-w27-db-err", "db_err")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET enabled = 1, never_expires = 0, expires_at = ?, granules = 0 WHERE emby_user_id = 'u-w27-db-err'",
+        )
+        .bind(&expired_ts)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        // Force a SQLite error during `ban_tx` ban-state upsert.
+        sqlx::query(
+            r#"CREATE TRIGGER fail_w27_ban_upsert
+               BEFORE INSERT ON emby_user_ban_states
+               WHEN NEW.emby_user_id = 'u-w27-db-err'
+               BEGIN
+                   SELECT RAISE(ABORT, 'simulated ban upsert failure');
+               END"#,
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let sum = eco
+            .run_grace_and_expiry_pass_at(&cfg, Local::now())
+            .await
+            .unwrap();
+        assert_eq!(sum.auto_banned, 0);
+        assert_eq!(sum.errors, 1);
+
+        let uid_calls: Vec<bool> = policy_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(u, _)| u == "u-w27-db-err")
+            .map(|(_, d)| *d)
+            .collect();
+        assert_eq!(
+            uid_calls,
+            vec![true, false],
+            "DB error inside ban_tx must immediately compensate remote Emby disable"
+        );
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave27_d5_daily_checkin_same_day_rfc3339_expiry_is_vip() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+
+        eco.save_economy_settings(&EconomySettings {
+            enabled: true,
+            checkin_base_min: 10,
+            checkin_base_max: 10,
+            checkin_vip_multiplier: 2.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let today_start_utc = local_day_start_utc(Local::now());
+        // RFC3339 timestamp on TODAY's local calendar date but already <= now_utc:
+        // must still count as VIP for the full local calendar day.
+        let same_day_rfc3339 = today_start_utc.to_rfc3339();
+        let yesterday_rfc3339 = (today_start_utc - ChronoDuration::seconds(1)).to_rfc3339();
+
+        eco.ensure_user_account("u-w27-vip-today", "vip_today")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET expires_at = ?, never_expires = 0 WHERE emby_user_id = 'u-w27-vip-today'",
+        )
+        .bind(&same_day_rfc3339)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        eco.ensure_user_account("u-w27-exp-yday", "exp_yday")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET expires_at = ?, never_expires = 0 WHERE emby_user_id = 'u-w27-exp-yday'",
+        )
+        .bind(&yesterday_rfc3339)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        eco.ensure_user_account("u-w27-no-exp", "no_exp")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET expires_at = NULL, never_expires = 0 WHERE emby_user_id = 'u-w27-no-exp'",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let r_today = eco
+            .daily_checkin_detailed("u-w27-vip-today", "vip_today")
+            .await
+            .unwrap();
+        assert!(!r_today.already_checked_in);
+        assert!(r_today.is_vip);
+        assert_eq!(r_today.base_reward, 10);
+        assert_eq!(r_today.vip_bonus, 10);
+        assert_eq!(r_today.total_reward, 20);
+
+        // Idempotent second check-in path must also report is_vip = true
+        let r_today_dup = eco
+            .daily_checkin_detailed("u-w27-vip-today", "vip_today")
+            .await
+            .unwrap();
+        assert!(r_today_dup.already_checked_in);
+        assert!(r_today_dup.is_vip);
+
+        let r_yday = eco
+            .daily_checkin_detailed("u-w27-exp-yday", "exp_yday")
+            .await
+            .unwrap();
+        assert!(!r_yday.is_vip);
+        assert_eq!(r_yday.vip_bonus, 0);
+        assert_eq!(r_yday.total_reward, 10);
+
+        let r_no_exp = eco
+            .daily_checkin_detailed("u-w27-no-exp", "no_exp")
+            .await
+            .unwrap();
+        assert!(!r_no_exp.is_vip);
+        assert_eq!(r_no_exp.vip_bonus, 0);
+        assert_eq!(r_no_exp.total_reward, 10);
+    }
+
+    #[tokio::test]
+    async fn wave27_d1_bare_date_renewal_uses_local_expiry_end_without_utc_drift() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+
+        eco.save_economy_settings(&EconomySettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        eco.seed_default_shop_items().await.unwrap();
+
+        eco.ensure_user_account("u-w27-bare-renew", "bare_renew")
+            .await
+            .unwrap();
+        eco.admin_airdrop(&["u-w27-bare-renew".into()], 1000, "seed", "admin")
+            .await
+            .unwrap();
+
+        // Use a fixed mid-January future bare date so no timezone on Earth crosses a DST boundary
+        // during the +7 day extension.
+        let target_base_date = NaiveDate::from_ymd_opt(2035, 1, 10).unwrap();
+        let bare_date = target_base_date.format("%Y-%m-%d").to_string();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET enabled = 1, never_expires = 0, expires_at = ? WHERE emby_user_id = 'u-w27-bare-renew'",
+        )
+        .bind(&bare_date)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        eco.redeem_shop_item_by_id("u-w27-bare-renew", "shop_renew_7d")
+            .await
+            .unwrap();
+
+        let (updated_exp,): (Option<String>,) = sqlx::query_as(
+            "SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = 'u-w27-bare-renew'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let actual_utc = updated_exp
+            .as_deref()
+            .and_then(hexgate_db::parse_compat_timestamp)
+            .expect("valid renewed expires_at");
+        let expected_base = hexgate_db::parse_emby_account_expiry_end(&bare_date)
+            .expect("bare date must parse in local tz");
+        let expected_utc = expected_base + ChronoDuration::days(7);
+
+        assert_eq!(actual_utc, expected_utc);
+        assert_eq!(
+            actual_utc.with_timezone(&Local).date_naive(),
+            target_base_date + ChronoDuration::days(7),
+            "bare YYYY-MM-DD renewal must not drift by +1 calendar day on UTC+ hosts"
+        );
     }
 }

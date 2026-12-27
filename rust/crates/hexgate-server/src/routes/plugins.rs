@@ -2298,6 +2298,20 @@ fn extra_vec_str(inst: &PluginInstanceConfig, key: &str) -> Vec<String> {
     }
 }
 
+fn resolve_inst_target_url(inst: &PluginInstanceConfig) -> String {
+    let base = inst.base_url.trim();
+    if !base.is_empty() {
+        return base.to_owned();
+    }
+    for key in ["api_url", "base_url", "url", "rss_url"] {
+        let val = extra_str(inst, key);
+        if !val.is_empty() {
+            return val;
+        }
+    }
+    String::new()
+}
+
 fn effective_proxy(state: &AppState, inst: &PluginInstanceConfig) -> String {
     let p = extra_str(inst, "proxy_url");
     if !p.is_empty() {
@@ -2306,6 +2320,10 @@ fn effective_proxy(state: &AppState, inst: &PluginInstanceConfig) -> String {
     let p2 = extra_str(inst, "proxy");
     if !p2.is_empty() {
         return p2;
+    }
+    let target_url = resolve_inst_target_url(inst);
+    if !target_url.is_empty() && hexgate_core::is_private_or_local_url(&target_url) {
+        return "direct".to_owned();
     }
     state.config.read().system.proxy.clone()
 }
@@ -2396,6 +2414,23 @@ fn build_dian115_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Dian115Co
     Dian115Config::from_plugin_instance(inst, proxy_opt, Some(state_dir)).unwrap_or_default()
 }
 
+fn build_pansou_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PanSouConfig {
+    PanSouConfig {
+        id: if inst.id.trim().is_empty() {
+            "pansou".into()
+        } else {
+            inst.id.clone()
+        },
+        base_url: inst.base_url.clone(),
+        token: inst.token.clone(),
+        cloud_types: extra_vec_str(inst, "cloud_types"),
+        feed_keywords: extra_vec_str(inst, "feed_keywords"),
+        proxy_url: effective_proxy(state, inst),
+        insecure_tls: inst.insecure_tls,
+        timeout_sec: extra_u64(inst, "timeout_sec", 20),
+    }
+}
+
 fn build_pt_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PtSourceConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
     let raw_kind = inst.plugin_type.trim().to_ascii_lowercase();
@@ -2415,6 +2450,7 @@ fn build_pt_cfg(state: &AppState, inst: &PluginInstanceConfig) -> PtSourceConfig
                 String::new()
             }
         },
+        auth_type: extra_str(inst, "auth_type"),
         base_url: inst.base_url.clone(),
         api_url: extra_str(inst, "api_url"),
         token: inst.token.trim().to_owned(),
@@ -2957,16 +2993,8 @@ async fn run_instance_connectivity_test(
             }
         }
         "pansou" => {
-            let cfg = PanSouConfig {
-                id: "test-pansou".into(),
-                base_url: inst.base_url.clone(),
-                token: inst.token.clone(),
-                cloud_types: extra_vec_str(&inst, "cloud_types"),
-                feed_keywords: extra_vec_str(&inst, "feed_keywords"),
-                proxy_url: effective_proxy(&state, &inst),
-                insecure_tls: inst.insecure_tls,
-                timeout_sec: extra_u64(&inst, "timeout_sec", 20),
-            };
+            let mut cfg = build_pansou_cfg(&state, &inst);
+            cfg.id = "test-pansou".into();
             match PanSouSource::from_config(cfg) {
                 Ok(src) => src
                     .diagnose()
@@ -7089,6 +7117,30 @@ async fn instance_action_typed(
         .unwrap_or_else(|| raw.clone());
     let norm = normalize_plugin_type(&plugin_id);
     if norm == "115" {
+        if let Ok((client, _)) = state.plugin_host.ensure_client(&norm).await {
+            let found_inst = state
+                .config
+                .read()
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == instance_id)
+                .cloned();
+            if let Some(inst) = found_inst {
+                let cfg_json =
+                    build_remote_instance_config_json(&state, &inst, &inst.id, &norm);
+                if let Err(e) = client.upsert_instance(&inst.id, &cfg_json).await {
+                    return map_hex_error_response(e);
+                }
+            }
+            return match client
+                .execute_instance_action_long(&instance_id, &action, params)
+                .await
+            {
+                Ok(val) => api_ok(val),
+                Err(e) => map_hex_error_response(e),
+            };
+        }
         return dispatch_p115_action(&state, Some(&instance_id), &action, &params).await;
     }
     let Some(inst) = state
@@ -15896,5 +15948,310 @@ srv.serve_forever()
                 .any(|o| o["value"] == "extsrc-1" || o["value"] == "extdl-1"),
             "external source/downloader must not appear in form-options storages: {body_opts}"
         );
+    }
+
+    #[tokio::test]
+    async fn wave27_d4_effective_proxy_isolates_local_pt_pansou_and_passes_auth_type() {
+        let (_dir, state, _, _) = test_app_and_token().await;
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "http://127.0.0.1:7890".into();
+        }
+
+        // 1. Local loopback PT/Torznab without explicit proxy resolves to "direct" and preserves auth_type.
+        let mut local_pt_extra = BTreeMap::new();
+        local_pt_extra.insert(
+            "auth_type".into(),
+            serde_yaml_ng::Value::String("apikey".into()),
+        );
+        let local_pt = PluginInstanceConfig {
+            id: "pt-local".into(),
+            name: "Local Jackett".into(),
+            plugin_type: "torznab".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab/".into(),
+            extra: local_pt_extra,
+            ..Default::default()
+        };
+        let local_pt_cfg = build_pt_cfg(&state, &local_pt);
+        assert_eq!(local_pt_cfg.proxy_url, "direct");
+        assert_eq!(local_pt_cfg.auth_type, "apikey");
+        assert_eq!(local_pt_cfg.driver, "torznab");
+
+        // 2. Docker single-label service PT URL without explicit proxy resolves to "direct".
+        let docker_pt = PluginInstanceConfig {
+            id: "pt-docker".into(),
+            name: "Docker Prowlarr".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://prowlarr:9696/1/api".into(),
+            ..Default::default()
+        };
+        let docker_pt_cfg = build_pt_cfg(&state, &docker_pt);
+        assert_eq!(docker_pt_cfg.proxy_url, "direct");
+        assert!(docker_pt_cfg.auth_type.is_empty());
+
+        // 3. LAN IP specified via extra["api_url"] with empty base_url also resolves to "direct".
+        let mut lan_api_extra = BTreeMap::new();
+        lan_api_extra.insert(
+            "api_url".into(),
+            serde_yaml_ng::Value::String("http://192.168.10.20:9117/api".into()),
+        );
+        let lan_api_pt = PluginInstanceConfig {
+            id: "pt-lan-api".into(),
+            name: "LAN API PT".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: String::new(),
+            extra: lan_api_extra,
+            ..Default::default()
+        };
+        assert_eq!(build_pt_cfg(&state, &lan_api_pt).proxy_url, "direct");
+
+        // 4. Public PT URL still inherits system.proxy and forwards auth_type.
+        let mut pub_pt_extra = BTreeMap::new();
+        pub_pt_extra.insert(
+            "auth_type".into(),
+            serde_yaml_ng::Value::String("cookie".into()),
+        );
+        let pub_pt = PluginInstanceConfig {
+            id: "pt-public".into(),
+            name: "Public PT".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://kp.m-team.cc".into(),
+            extra: pub_pt_extra,
+            ..Default::default()
+        };
+        let pub_pt_cfg = build_pt_cfg(&state, &pub_pt);
+        assert_eq!(pub_pt_cfg.proxy_url, "http://127.0.0.1:7890");
+        assert_eq!(pub_pt_cfg.auth_type, "cookie");
+
+        // 5. Explicit instance proxy_url overrides local isolation.
+        let mut explicit_extra = BTreeMap::new();
+        explicit_extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("http://127.0.0.1:1080".into()),
+        );
+        let explicit_pt = PluginInstanceConfig {
+            id: "pt-explicit".into(),
+            name: "Explicit Proxy PT".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://prowlarr:9696/1/api".into(),
+            extra: explicit_extra,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_pt_cfg(&state, &explicit_pt).proxy_url,
+            "http://127.0.0.1:1080"
+        );
+
+        // 6. PanSou local & Docker addresses resolve to "direct", while public PanSou inherits system.proxy.
+        let local_pansou = PluginInstanceConfig {
+            id: "pansou-local".into(),
+            name: "Local PanSou".into(),
+            plugin_type: "pansou".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://127.0.0.1:8888".into(),
+            ..Default::default()
+        };
+        assert_eq!(build_pansou_cfg(&state, &local_pansou).proxy_url, "direct");
+
+        let docker_pansou = PluginInstanceConfig {
+            id: "pansou-docker".into(),
+            name: "Docker PanSou".into(),
+            plugin_type: "pansou".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://pansou:8888".into(),
+            ..Default::default()
+        };
+        assert_eq!(build_pansou_cfg(&state, &docker_pansou).proxy_url, "direct");
+
+        let pub_pansou = PluginInstanceConfig {
+            id: "pansou-public".into(),
+            name: "Public PanSou".into(),
+            plugin_type: "pansou".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://pansou.example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_pansou_cfg(&state, &pub_pansou).proxy_url,
+            "http://127.0.0.1:7890"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave27_d4_instance_action_typed_forwards_external_115_override() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, state, app, tok) = test_app_and_token().await;
+        let drivers_dir = state.plugin_host.install_root().join("drivers");
+        std::fs::create_dir_all(&drivers_dir).unwrap();
+
+        let bin_path = drivers_dir.join("hexgate-driver-115");
+        let script = r#"#!/usr/bin/env python3
+import http.server, json, os, signal, socketserver, sys, threading
+
+sock = None
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    if args[i] == "-socket":
+        sock = args[i + 1]; i += 2
+    elif args[i] == "-state-dir":
+        i += 2
+    else:
+        i += 1
+if os.path.exists(sock):
+    os.unlink(sock)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+    def _send_json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return {}
+    def do_GET(self):
+        if self.path == "/v1/health":
+            self._send_json({
+                "status": "ok",
+                "plugin_id": "115",
+                "api_version": "vfs.v1",
+                "boot_id": "boot-115-ext-1",
+                "instances": 0,
+            })
+        elif self.path == "/v1/manifest":
+            self._send_json({
+                "id": "115",
+                "category": "storage",
+                "display_name": "External 115 Override",
+                "version": "9.0.0",
+                "api_version": "vfs.v1",
+                "capabilities": ["vfs_read"],
+            })
+        else:
+            self._send_json({})
+    def do_PUT(self):
+        _ = self._read_json()
+        self._send_json({"ok": True})
+    def do_POST(self):
+        payload = self._read_json()
+        self._send_json({
+            "ok": True,
+            "message": "handled by external 115 override",
+            "data": {
+                "source": "external_115_override",
+                "path": self.path,
+                "params": payload.get("params", {}),
+            },
+        })
+
+class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+srv = UnixServer(sock, Handler)
+signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+srv.serve_forever()
+"#;
+        std::fs::write(&bin_path, script).unwrap();
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+
+        {
+            let mut next = state.config.read().clone();
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "115-ext-1".into(),
+                name: "115 External".into(),
+                plugin_type: "115".into(),
+                category: "storage".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        state.plugin_host.start_plugin("115").await.unwrap();
+
+        // 1. Configured 115 instance action routes to external 115 override instead of builtin dispatch_p115_action.
+        let (st_ext, _, raw_ext) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/instances/115-ext-1/actions/custom_override_ping",
+            Some(&tok),
+            Some(json!({ "params": { "probe": "hello" } })),
+        )
+        .await;
+        assert_eq!(st_ext, StatusCode::OK, "raw_ext={raw_ext}");
+        let body_ext: Value = serde_json::from_str(&raw_ext).unwrap();
+        assert_eq!(body_ext["ok"], true, "body_ext={body_ext}");
+        assert_eq!(
+            body_ext["data"]["source"], "external_115_override",
+            "body_ext={body_ext}"
+        );
+        assert_eq!(
+            body_ext["data"]["path"], "/v1/instances/115-ext-1/actions/custom_override_ping",
+            "body_ext={body_ext}"
+        );
+        assert_eq!(body_ext["data"]["params"]["probe"], "hello");
+
+        // 2. Unlisted 115 instance id also routes to external 115 override when override is active.
+        let (st_unlisted, _, raw_unlisted) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/instances/115-legacy-only/actions/custom_override_ping",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_unlisted, StatusCode::OK, "raw_unlisted={raw_unlisted}");
+        let body_unlisted: Value = serde_json::from_str(&raw_unlisted).unwrap();
+        assert_eq!(
+            body_unlisted["data"]["source"], "external_115_override",
+            "body_unlisted={body_unlisted}"
+        );
+
+        // 3. Removing external override falls back to builtin dispatch_p115_action.
+        let _ = state.plugin_host.stop_plugin("115").await;
+        let _ = std::fs::remove_file(&bin_path);
+        let (st_builtin, _, raw_builtin) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/115/instances/115-ext-1/actions/coplay_status",
+            Some(&tok),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_builtin, StatusCode::OK, "raw_builtin={raw_builtin}");
+        let body_builtin: Value = serde_json::from_str(&raw_builtin).unwrap();
+        assert_eq!(body_builtin["ok"], true, "body_builtin={body_builtin}");
+        assert!(
+            body_builtin["data"].get("enabled").is_some(),
+            "builtin coplay_status should return data.enabled: {body_builtin}"
+        );
+
+        state.plugin_host.stop_all().await;
     }
 }

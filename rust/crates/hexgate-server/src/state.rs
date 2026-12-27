@@ -2606,67 +2606,12 @@ fn is_known_source_plugin_type(plugin_id: &str) -> bool {
     )
 }
 
-fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_private_or_local_ip(std::net::IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
-                || (seg0 & 0xff0f) == 0xff02
-                || (seg0 & 0xff0f) == 0xff01
-        }
-    }
-}
-
-/// Mirror Go `isPrivateOrLocalBaseURL`: returns `true` for localhost, `.local`/`.lan`/`.internal`
-/// hostnames, and loopback/private/link-local/unspecified IP literals so global `system.proxy` is
-/// never injected for LAN/local plugin targets.
+/// Mirror Go `isPrivateOrLocalBaseURL`: delegates to [`hexgate_core::is_private_or_local_url`]
+/// (localhost, `.local`/`.lan`/`.internal`, single-label Docker service names, CGNAT, and
+/// loopback/private/link-local/unspecified IP literals including IPv6 zones) so global
+/// `system.proxy` is never injected for LAN/local plugin targets.
 pub(crate) fn is_private_or_local_base_url(raw: &str) -> bool {
-    let s = raw.trim();
-    if s.is_empty() {
-        return false;
-    }
-    let Ok(parsed) = url::Url::parse(s) else {
-        return false;
-    };
-    let Some(host_raw) = parsed.host_str() else {
-        return false;
-    };
-    let host = host_raw
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host.is_empty() {
-        return false;
-    }
-    if host == "localhost"
-        || host == "host.docker.internal"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".lan")
-        || host.ends_with(".internal")
-    {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return is_private_or_local_ip(ip);
-    }
-    false
+    hexgate_core::is_private_or_local_url(raw)
 }
 
 fn json_map_trimmed_str(map: &serde_json::Map<String, Value>, key: &str) -> String {
@@ -2732,6 +2677,64 @@ pub(crate) fn resolve_local_aware_storage_proxy(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+/// Resolve the effective `proxy_url` for built-in `pt` / `torznab` / `pansou` / `anime` sources:
+/// - Instance explicit `extra["proxy_url"]` / `extra["proxy"]` takes highest precedence
+///   (`direct`/`none`/`off` normalized to `"direct"`).
+/// - Otherwise, if the target URL (`inst.base_url`, or fallback `extra["base_url"]`/`url`/`api_url`/`custom_rss_url`)
+///   is local/private/Docker/CGNAT (`hexgate_core::is_private_or_local_url`), returns `"direct"`
+///   so global `system.proxy` is never injected into LAN/Docker services.
+/// - Otherwise falls back to global `system.proxy` (or `""` if unconfigured).
+pub(crate) fn resolve_local_aware_source_proxy(
+    inst: &PluginInstanceConfig,
+    global_proxy: Option<&str>,
+) -> String {
+    let explicit = {
+        let p = yaml_extra_str(inst, "proxy_url");
+        if !p.is_empty() {
+            p
+        } else {
+            yaml_extra_str(inst, "proxy")
+        }
+    };
+    if !explicit.is_empty() {
+        if is_direct_proxy_override(&explicit) {
+            return "direct".to_owned();
+        }
+        return explicit;
+    }
+    let target_base_url = {
+        let b = inst.base_url.trim();
+        if !b.is_empty() {
+            b.to_owned()
+        } else {
+            let eb = yaml_extra_str(inst, "base_url");
+            if !eb.is_empty() {
+                eb
+            } else {
+                let eu = yaml_extra_str(inst, "url");
+                if !eu.is_empty() {
+                    eu
+                } else {
+                    let ea = yaml_extra_str(inst, "api_url");
+                    if !ea.is_empty() {
+                        ea
+                    } else {
+                        yaml_extra_str(inst, "custom_rss_url")
+                    }
+                }
+            }
+        }
+    };
+    if hexgate_core::is_private_or_local_url(&target_base_url) {
+        return "direct".to_owned();
+    }
+    global_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn resolve_instance_target_base_url(
@@ -5586,6 +5589,7 @@ impl AppState {
         }
 
         // 2. Resource sources (all 5 sources via `from_config`)
+        let source_proxy = resolve_local_aware_source_proxy(inst, global_proxy);
         let maybe_source: Option<Arc<dyn ResourceSource>> = match kind.as_str() {
             "pansou" if !inst.base_url.trim().is_empty() => {
                 let cfg = PanSouConfig {
@@ -5594,7 +5598,7 @@ impl AppState {
                     token: inst.token.clone(),
                     cloud_types: extra_vec_str("cloud_types"),
                     feed_keywords: extra_vec_str("feed_keywords"),
-                    proxy_url: effective_proxy.clone(),
+                    proxy_url: source_proxy,
                     insecure_tls: inst.insecure_tls,
                     timeout_sec: extra_u64("timeout_sec", 20),
                 };
@@ -5701,7 +5705,7 @@ impl AppState {
                     exclude_keywords: extra_vec_str("exclude_keywords"),
                     nyaa_category: extra_str("nyaa_category"),
                     nyaa_filter: extra_str("nyaa_filter"),
-                    proxy_url: effective_proxy.clone(),
+                    proxy_url: source_proxy,
                     insecure_tls: inst.insecure_tls,
                     timeout_sec: extra_u64("timeout_sec", 20),
                 };
@@ -5717,6 +5721,7 @@ impl AppState {
                 let token = inst.token.trim().to_owned();
                 let cookie = extra_str("cookie");
                 let api_key = extra_str("api_key");
+                let auth_type = extra_str("auth_type");
                 let driver_hint = {
                     let d = extra_str("driver");
                     if !d.is_empty() {
@@ -5737,6 +5742,7 @@ impl AppState {
                             id: id.to_owned(),
                             site_id: site_id.clone(),
                             driver: DRIVER_CUSTOM_SCRIPT.to_owned(),
+                            auth_type,
                             base_url: inst.base_url.clone(),
                             api_url: extra_str("api_url"),
                             token: token.clone(),
@@ -5750,7 +5756,7 @@ impl AppState {
                                 true,
                             ),
                             user_agent: extra_str("user_agent"),
-                            proxy_url: effective_proxy,
+                            proxy_url: source_proxy,
                             insecure_tls: inst.insecure_tls,
                             state_dir: Some(state_dir.to_path_buf()),
                             site_config_yaml: extra_str("site_config_yaml"),
@@ -5786,6 +5792,7 @@ impl AppState {
                             id: id.to_owned(),
                             site_id: site_id.clone(),
                             driver: driver_hint.clone(),
+                            auth_type,
                             base_url: inst.base_url.clone(),
                             api_url: extra_str("api_url"),
                             token: token.clone(),
@@ -5799,7 +5806,7 @@ impl AppState {
                                 true,
                             ),
                             user_agent: extra_str("user_agent"),
-                            proxy_url: effective_proxy,
+                            proxy_url: source_proxy,
                             insecure_tls: inst.insecure_tls,
                             state_dir: Some(state_dir.to_path_buf()),
                             site_config_yaml: extra_str("site_config_yaml"),
@@ -10417,6 +10424,204 @@ UnixServer(sock, Handler).serve_forever()
             shared_cap,
             Some(500),
             "same-UID Cookie daily_budget=500 must never be clobbered down to Open115 fallback 100"
+        );
+    }
+
+    #[test]
+    fn wave27_d2_is_private_or_local_base_url_covers_docker_cgnat_and_ipv6_zone() {
+        // Single-label Docker / Compose internal service names
+        assert!(is_private_or_local_base_url("http://prowlarr:9696"));
+        assert!(is_private_or_local_base_url("http://pansou:8888/api/search"));
+        assert!(is_private_or_local_base_url("http://openlist:5244"));
+
+        // CGNAT 100.64.0.0/10 (Tailscale / carrier-grade NAT)
+        assert!(is_private_or_local_base_url("http://100.64.0.1:9696"));
+        assert!(is_private_or_local_base_url("http://100.127.255.254:8080"));
+        assert!(!is_private_or_local_base_url("http://100.128.0.1:8080"));
+
+        // IPv6 link-local with RFC 6874 percent-encoded or raw zone ID
+        assert!(is_private_or_local_base_url("http://[fe80::1%25eth0]:9696"));
+        assert!(is_private_or_local_base_url("http://[fe80::1%eth0]:8888"));
+
+        // Public endpoints & empty strings remain false
+        assert!(!is_private_or_local_base_url("https://indexer.example.com"));
+        assert!(!is_private_or_local_base_url("https://mikanani.me"));
+        assert!(!is_private_or_local_base_url(""));
+        assert!(!is_private_or_local_base_url("   "));
+    }
+
+    #[tokio::test]
+    async fn wave27_d2_local_source_proxy_direct_and_pt_auth_type_registration() {
+        let global_proxy = Some("http://127.0.0.1:7890");
+
+        // 1. Local/Docker/CGNAT/IPv6-zone pt / torznab / pansou / anime instances resolve to "direct"
+        //    even when global `system.proxy` is configured.
+        let local_pt = PluginInstanceConfig {
+            id: "pt-docker".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://prowlarr:9696".into(),
+            ..Default::default()
+        };
+        let local_torznab = PluginInstanceConfig {
+            id: "torznab-cgnat".into(),
+            plugin_type: "torznab".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://100.64.10.2:9117".into(),
+            ..Default::default()
+        };
+        let local_pansou = PluginInstanceConfig {
+            id: "pansou-ipv6".into(),
+            plugin_type: "pansou".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://[fe80::1%25eth0]:8888".into(),
+            ..Default::default()
+        };
+        let local_anime = PluginInstanceConfig {
+            id: "anime-docker".into(),
+            plugin_type: "anime".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "http://rsshub:1200".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_local_aware_source_proxy(&local_pt, global_proxy),
+            "direct"
+        );
+        assert_eq!(
+            resolve_local_aware_source_proxy(&local_torznab, global_proxy),
+            "direct"
+        );
+        assert_eq!(
+            resolve_local_aware_source_proxy(&local_pansou, global_proxy),
+            "direct"
+        );
+        assert_eq!(
+            resolve_local_aware_source_proxy(&local_anime, global_proxy),
+            "direct"
+        );
+
+        // 2. Explicit instance proxy takes precedence even on a local URL.
+        let mut explicit_extra = BTreeMap::new();
+        explicit_extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("http://127.0.0.1:9999".into()),
+        );
+        let local_explicit = PluginInstanceConfig {
+            extra: explicit_extra,
+            ..local_pansou
+        };
+        assert_eq!(
+            resolve_local_aware_source_proxy(&local_explicit, global_proxy),
+            "http://127.0.0.1:9999"
+        );
+
+        // 3. Public source without explicit proxy inherits global `system.proxy`; explicit direct overrides it.
+        let public_pt = PluginInstanceConfig {
+            id: "pt-public".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://pt.example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_local_aware_source_proxy(&public_pt, global_proxy),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(resolve_local_aware_source_proxy(&public_pt, None), "");
+
+        let mut direct_extra = BTreeMap::new();
+        direct_extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("off".into()),
+        );
+        let public_direct = PluginInstanceConfig {
+            extra: direct_extra,
+            ..public_pt
+        };
+        assert_eq!(
+            resolve_local_aware_source_proxy(&public_direct, global_proxy),
+            "direct"
+        );
+
+        // 4. End-to-end `sync_runtime_from_config` with a malformed global proxy sentinel:
+        //    local pansou/torznab/pt/anime receive `"direct"` and register cleanly, while a public
+        //    pansou inherits the malformed global proxy and fails initialization.
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let mut pt_extra = BTreeMap::new();
+        pt_extra.insert(
+            "auth_type".into(),
+            serde_yaml_ng::Value::String("apikey".into()),
+        );
+        pt_extra.insert(
+            "api_key".into(),
+            serde_yaml_ng::Value::String("secret-api-key".into()),
+        );
+        let pt_with_auth = PluginInstanceConfig {
+            extra: pt_extra,
+            ..local_pt
+        };
+        let public_pansou = PluginInstanceConfig {
+            id: "pansou-public-fail".into(),
+            plugin_type: "pansou".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://pansou.example.com".into(),
+            ..Default::default()
+        };
+
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "://invalid-global-proxy".into();
+            cfg.plugins.instances = vec![
+                pt_with_auth,
+                local_torznab,
+                PluginInstanceConfig {
+                    id: "pansou-docker".into(),
+                    plugin_type: "pansou".into(),
+                    category: "source".into(),
+                    enabled: true,
+                    base_url: "http://pansou:8888".into(),
+                    ..Default::default()
+                },
+                local_anime,
+                public_pansou,
+            ];
+        }
+        state.sync_runtime_from_config().unwrap();
+
+        assert!(
+            state.sources.contains_key("pt-docker"),
+            "local PT instance must bypass malformed system.proxy via direct"
+        );
+        assert!(
+            state.sources.contains_key("torznab-cgnat"),
+            "CGNAT torznab instance must bypass malformed system.proxy via direct"
+        );
+        assert!(
+            state.sources.contains_key("pansou-docker"),
+            "Docker pansou instance must bypass malformed system.proxy via direct"
+        );
+        assert!(
+            state.sources.contains_key("anime-docker"),
+            "Docker anime instance must bypass malformed system.proxy via direct"
+        );
+        assert!(
+            !state.sources.contains_key("pansou-public-fail"),
+            "public pansou instance must inherit system.proxy (failing on sentinel)"
         );
     }
 }

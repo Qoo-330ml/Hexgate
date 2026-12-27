@@ -635,62 +635,111 @@ impl Store {
         if episodes.is_empty() {
             return Ok(0);
         }
-        let now = now_iso();
-        with_busy_retry(|| async {
-            let mut tx = self.begin_immediate().await?;
-            // Delete stale mappings by item_id first so reused Emby items never leave orphan rows.
-            let mut seen_items = BTreeSet::new();
-            for ep in episodes {
-                let item_id = ep.item_id.trim();
-                if !item_id.is_empty() && seen_items.insert(item_id.to_string()) {
-                    sqlx::query("DELETE FROM emby_shadow_episodes WHERE item_id = ?")
-                        .bind(item_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(db_err)?;
+        const TARGET_BATCH_SIZE: usize = 500;
+
+        // Group rows by trimmed `item_id` so multi-episode single files (which share one `item_id`)
+        // are NEVER split across two `DELETE FROM emby_shadow_episodes WHERE item_id = ?`
+        // transactions when batching large syncs.
+        let mut group_order: Vec<String> = Vec::new();
+        let mut groups: std::collections::HashMap<String, Vec<&EmbyShadowEpisodeRow>> =
+            std::collections::HashMap::new();
+        let mut empty_id_rows: Vec<&EmbyShadowEpisodeRow> = Vec::new();
+        for ep in episodes {
+            let item_id = ep.item_id.trim();
+            if item_id.is_empty() {
+                empty_id_rows.push(ep);
+            } else {
+                groups
+                    .entry(item_id.to_owned())
+                    .or_insert_with(|| {
+                        group_order.push(item_id.to_owned());
+                        Vec::new()
+                    })
+                    .push(ep);
+            }
+        }
+
+        let mut chunks: Vec<Vec<&EmbyShadowEpisodeRow>> = Vec::new();
+        let mut current: Vec<&EmbyShadowEpisodeRow> = Vec::new();
+        for key in group_order {
+            if let Some(rows) = groups.remove(&key) {
+                if !current.is_empty() && current.len() + rows.len() > TARGET_BATCH_SIZE {
+                    chunks.push(std::mem::take(&mut current));
                 }
+                current.extend(rows);
             }
-            for ep in episodes {
-                let seen_at = if ep.seen_at.trim().is_empty() {
-                    now.clone()
-                } else {
-                    ep.seen_at.clone()
-                };
-                sqlx::query(
-                    r#"INSERT INTO emby_shadow_episodes
-                       (item_id, series_id, series_name, tmdb_id, season_number, episode_number,
-                        path, emby_date_created, emby_date_last_saved, seen_at, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(tmdb_id, season_number, episode_number) DO UPDATE SET
-                         item_id = excluded.item_id,
-                         series_id = excluded.series_id,
-                         series_name = excluded.series_name,
-                         path = excluded.path,
-                         emby_date_created = excluded.emby_date_created,
-                         emby_date_last_saved = excluded.emby_date_last_saved,
-                         seen_at = excluded.seen_at,
-                         updated_at = excluded.updated_at"#,
-                )
-                .bind(ep.item_id.trim())
-                .bind(ep.series_id.trim())
-                .bind(&ep.series_name)
-                .bind(ep.tmdb_id)
-                .bind(ep.season_number)
-                .bind(ep.episode_number)
-                .bind(&ep.path)
-                .bind(&ep.emby_date_created)
-                .bind(&ep.emby_date_last_saved)
-                .bind(&seen_at)
-                .bind(&now)
-                .bind(&now)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+        }
+        for row in empty_id_rows {
+            if current.len() >= TARGET_BATCH_SIZE {
+                chunks.push(std::mem::take(&mut current));
             }
-            tx.commit().await.map_err(db_err)?;
-            Ok(episodes.len())
-        })
-        .await
+            current.push(row);
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+
+        let now = now_iso();
+        let mut total_written = 0usize;
+        for chunk in chunks {
+            let written = with_busy_retry(|| async {
+                let mut tx = self.begin_immediate().await?;
+                // Delete stale mappings by item_id first so reused Emby items never leave orphan rows.
+                let mut seen_items = BTreeSet::new();
+                for ep in &chunk {
+                    let item_id = ep.item_id.trim();
+                    if !item_id.is_empty() && seen_items.insert(item_id.to_string()) {
+                        sqlx::query("DELETE FROM emby_shadow_episodes WHERE item_id = ?")
+                            .bind(item_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                    }
+                }
+                for ep in &chunk {
+                    let seen_at = if ep.seen_at.trim().is_empty() {
+                        now.clone()
+                    } else {
+                        ep.seen_at.clone()
+                    };
+                    sqlx::query(
+                        r#"INSERT INTO emby_shadow_episodes
+                           (item_id, series_id, series_name, tmdb_id, season_number, episode_number,
+                            path, emby_date_created, emby_date_last_saved, seen_at, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(tmdb_id, season_number, episode_number) DO UPDATE SET
+                             item_id = excluded.item_id,
+                             series_id = excluded.series_id,
+                             series_name = excluded.series_name,
+                             path = excluded.path,
+                             emby_date_created = excluded.emby_date_created,
+                             emby_date_last_saved = excluded.emby_date_last_saved,
+                             seen_at = excluded.seen_at,
+                             updated_at = excluded.updated_at"#,
+                    )
+                    .bind(ep.item_id.trim())
+                    .bind(ep.series_id.trim())
+                    .bind(&ep.series_name)
+                    .bind(ep.tmdb_id)
+                    .bind(ep.season_number)
+                    .bind(ep.episode_number)
+                    .bind(&ep.path)
+                    .bind(&ep.emby_date_created)
+                    .bind(&ep.emby_date_last_saved)
+                    .bind(&seen_at)
+                    .bind(&now)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                }
+                tx.commit().await.map_err(db_err)?;
+                Ok(chunk.len())
+            })
+            .await?;
+            total_written += written;
+        }
+        Ok(total_written)
     }
 
     pub async fn delete_emby_shadow_episodes_by_item_id(&self, item_id: &str) -> Result<u64> {
@@ -1853,5 +1902,65 @@ mod tests {
         assert_eq!(row_requeued.priority, 95);
         assert_eq!(row_requeued.attempts, 0);
         assert_ne!(row_requeued.updated_at, "2020-01-01T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn wave27_d1_upsert_emby_shadow_episodes_batch_preserves_multi_episode_across_500_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Database::open(&dir.path().join("shadow_multi_ep.db"))
+            .await
+            .unwrap();
+        let store = db.store();
+
+        // 499 single-episode items + 2 rows sharing `item_id = "ep-multi"` crossing index 499..500.
+        let mut rows = Vec::with_capacity(502);
+        for i in 1..=499_i64 {
+            rows.push(EmbyShadowEpisodeRow {
+                item_id: format!("single-{i}"),
+                series_id: "series-1".into(),
+                series_name: "Test Show".into(),
+                tmdb_id: 9001,
+                season_number: 1,
+                episode_number: i,
+                path: format!("/tv/S01E{i:03}.mkv"),
+                seen_at: "2026-12-27T00:00:00Z".into(),
+                ..Default::default()
+            });
+        }
+        rows.push(EmbyShadowEpisodeRow {
+            item_id: "ep-multi".into(),
+            series_id: "series-1".into(),
+            series_name: "Test Show".into(),
+            tmdb_id: 9001,
+            season_number: 2,
+            episode_number: 1,
+            path: "/tv/S02E01-E02.mkv".into(),
+            seen_at: "2026-12-27T00:00:00Z".into(),
+            ..Default::default()
+        });
+        rows.push(EmbyShadowEpisodeRow {
+            item_id: "ep-multi".into(),
+            series_id: "series-1".into(),
+            series_name: "Test Show".into(),
+            tmdb_id: 9001,
+            season_number: 2,
+            episode_number: 2,
+            path: "/tv/S02E01-E02.mkv".into(),
+            seen_at: "2026-12-27T00:00:00Z".into(),
+            ..Default::default()
+        });
+
+        let written = store.upsert_emby_shadow_episodes_batch(&rows).await.unwrap();
+        assert_eq!(written, 501);
+        let (multi_count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM emby_shadow_episodes WHERE item_id = 'ep-multi'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            multi_count, 2,
+            "multi-episode file crossing 500-row batch boundary must keep all episodes intact"
+        );
     }
 }

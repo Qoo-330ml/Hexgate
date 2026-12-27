@@ -90,6 +90,8 @@ impl PtSitePreset {
 pub struct PtCookieSyncReport {
     pub updated: usize,
     pub created: usize,
+    #[serde(default)]
+    pub unchanged: usize,
     pub skipped_api_key: usize,
     pub skipped_empty: usize,
     pub matched_sites: Vec<String>,
@@ -507,7 +509,8 @@ pub fn format_cookie_header_at(items: &[CookieCloudItem], now_unix: f64) -> Stri
 /// - Optionally auto-creates new `PluginInstanceConfig` entries for matched Cookie-auth built-in
 ///   28-site PT presets (skipping API-key-only sites such as `mteam`).
 /// - Writes the filtered Cookie header directly into **`inst.token`** (never `extra["cookie"]`,
-///   and clears any legacy `extra["cookie"]` entry) and writes `user_agent` into `extra["user_agent"]`.
+///   and clears any legacy `extra["cookie"]` entry), fills `extra["user_agent"]` only when empty,
+///   and increments `report.updated` / `report.matched_sites` only when an instance actually changes.
 pub fn sync_cookies_to_pt_instances(
     instances: &mut Vec<PluginInstanceConfig>,
     payload: &CookieCloudPayload,
@@ -565,9 +568,28 @@ pub fn sync_cookies_to_pt_instances(
             continue;
         }
 
-        inst.token = header;
-        inst.extra.remove("cookie");
-        if let Some(ref ua_val) = ua {
+        let token_changed = inst.token.trim() != header;
+        let had_legacy_cookie = inst.extra.contains_key("cookie");
+        let existing_ua_empty = inst
+            .extra
+            .get("user_agent")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        let should_fill_ua = existing_ua_empty && ua.is_some();
+
+        if !token_changed && !had_legacy_cookie && !should_fill_ua {
+            report.unchanged += 1;
+            continue;
+        }
+
+        if token_changed {
+            inst.token = header;
+        }
+        if had_legacy_cookie {
+            inst.extra.remove("cookie");
+        }
+        if should_fill_ua && let Some(ref ua_val) = ua {
             insert_extra_string(&mut inst.extra, "user_agent", ua_val);
         }
         report.updated += 1;
@@ -945,5 +967,116 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn wave27_d4_cookiesync_skips_unchanged_and_tracks_real_updates_only() {
+        let make_payload = |cookie_val: &str| {
+            let mut cookie_data = BTreeMap::new();
+            cookie_data.insert(
+                "chdbits.co".into(),
+                vec![CookieCloudItem {
+                    name: "c_secure_uid".into(),
+                    value: cookie_val.into(),
+                    domain: ".chdbits.co".into(),
+                    expiration_date: Some(2_000_000_000.0),
+                    ..Default::default()
+                }],
+            );
+            CookieCloudPayload {
+                cookie_data,
+                ..Default::default()
+            }
+        };
+
+        let payload_v1 = make_payload("alive_v1");
+        let mut instances = Vec::new();
+
+        // Round 1: auto-create new PT instance with initial Cookie + UA
+        let r1 = sync_cookies_to_pt_instances(
+            &mut instances,
+            &payload_v1,
+            true,
+            Some("Mozilla/5.0 FirstUA"),
+            Some(1_700_000_000.0),
+        );
+        assert_eq!(r1.created, 1);
+        assert_eq!(r1.updated, 0);
+        assert_eq!(r1.unchanged, 0);
+        assert_eq!(r1.matched_sites, vec!["chdbits"]);
+        assert_eq!(instances[0].token, "c_secure_uid=alive_v1");
+        assert_eq!(
+            instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
+            Some("Mozilla/5.0 FirstUA")
+        );
+
+        // Round 2: identical Cookie (even with a different non-empty UA) MUST report 0 updates
+        // and preserve the existing non-empty user_agent (matching Go pt_cookie_sync.go:422).
+        let r2 = sync_cookies_to_pt_instances(
+            &mut instances,
+            &payload_v1,
+            true,
+            Some("Mozilla/5.0 DifferentUA"),
+            Some(1_700_000_000.0),
+        );
+        assert_eq!(r2.created, 0);
+        assert_eq!(r2.updated, 0);
+        assert_eq!(r2.unchanged, 1);
+        assert!(r2.matched_sites.is_empty());
+        assert_eq!(
+            instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
+            Some("Mozilla/5.0 FirstUA")
+        );
+
+        // Round 3: legacy extra["cookie"] present while token already matches -> cleans key & counts update
+        insert_extra_string(&mut instances[0].extra, "cookie", "legacy_cookie=1");
+        let r3 = sync_cookies_to_pt_instances(
+            &mut instances,
+            &payload_v1,
+            false,
+            Some("Mozilla/5.0 DifferentUA"),
+            Some(1_700_000_000.0),
+        );
+        assert_eq!(r3.created, 0);
+        assert_eq!(r3.updated, 1);
+        assert_eq!(r3.unchanged, 0);
+        assert_eq!(r3.matched_sites, vec!["chdbits"]);
+        assert!(!instances[0].extra.contains_key("cookie"));
+
+        // Round 4: empty user_agent is filled once when sync provides non-empty UA
+        instances[0].extra.remove("user_agent");
+        let r4 = sync_cookies_to_pt_instances(
+            &mut instances,
+            &payload_v1,
+            false,
+            Some("Mozilla/5.0 FilledUA"),
+            Some(1_700_000_000.0),
+        );
+        assert_eq!(r4.created, 0);
+        assert_eq!(r4.updated, 1);
+        assert_eq!(r4.unchanged, 0);
+        assert_eq!(
+            instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
+            Some("Mozilla/5.0 FilledUA")
+        );
+
+        // Round 5: Cookie changes -> updates token, preserves existing non-empty UA, counts 1 update
+        let payload_v2 = make_payload("alive_v2");
+        let r5 = sync_cookies_to_pt_instances(
+            &mut instances,
+            &payload_v2,
+            false,
+            Some("Mozilla/5.0 IgnoredUA"),
+            Some(1_700_000_000.0),
+        );
+        assert_eq!(r5.created, 0);
+        assert_eq!(r5.updated, 1);
+        assert_eq!(r5.unchanged, 0);
+        assert_eq!(r5.matched_sites, vec!["chdbits"]);
+        assert_eq!(instances[0].token, "c_secure_uid=alive_v2");
+        assert_eq!(
+            instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
+            Some("Mozilla/5.0 FilledUA")
+        );
     }
 }
