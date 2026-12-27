@@ -2609,10 +2609,14 @@ mod tests {
 
         let playback_app = build_playback_router(state.clone());
 
-        // 1. P0-03: Playback router (:2083) MUST NEVER expose management /api/* routes
+        // 1. P0-03: Playback router (:2083) MUST NEVER mount management /api/* routes.
+        //    When no Emby/Lux upstream is configured, unmatched /api/* falls through to the
+        //    reverse proxy and returns 502 ("emby upstream url is not configured"), never
+        //    exposing Hexgate management handlers.
         for mgmt_path in ["/api/config", "/api/login", "/api/dashboard/overview", "/api/users/emby"] {
-            let (st, _) = send_json(&playback_app, "GET", mgmt_path, None, None).await;
-            assert_eq!(st, StatusCode::NOT_FOUND, "playback port leaked {mgmt_path}");
+            let (st, body) = send_json(&playback_app, "GET", mgmt_path, None, None).await;
+            assert_eq!(st, StatusCode::BAD_GATEWAY, "playback port leaked {mgmt_path}: {body}");
+            assert_eq!(body["error"], "emby upstream url is not configured");
         }
 
         // /healthz works on playback port

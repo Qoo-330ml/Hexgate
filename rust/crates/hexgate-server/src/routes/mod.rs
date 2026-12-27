@@ -102,13 +102,6 @@ async fn api_not_found() -> Response {
     api_err(StatusCode::NOT_FOUND, "api route not found")
 }
 
-async fn playback_api_blocked() -> Response {
-    api_err(
-        StatusCode::NOT_FOUND,
-        "management api is not exposed on playback port",
-    )
-}
-
 async fn playback_healthz(State(state): State<AppState>) -> Response {
     api_ok(json!({
         "status": "ok",
@@ -241,15 +234,16 @@ async fn cors_middleware(req: Request, next: Next) -> Response {
 }
 
 /// Wave 17 P2: Scope `:2083` playback-port CORS strictly to Hexgate playback/resolve routes
-/// (`/d/*`, `/strm/*`, `/api/v1/*`) so proxied Emby upstream requests — including `OPTIONS`
-/// preflight requests and upstream-issued CORS headers — pass through untouched.
+/// (`/d/*`, `/strm/*`, `/api/v1/resolve`, `/api/v1/hls/*`) so proxied Emby/Lux upstream requests
+/// (including Lux `/api/v1/*` and `OPTIONS` preflights / upstream CORS headers) pass through untouched.
 fn is_playback_cors_path(path: &str) -> bool {
     path == "/d"
         || path.starts_with("/d/")
         || path == "/strm"
         || path.starts_with("/strm/")
-        || path == "/api/v1"
-        || path.starts_with("/api/v1/")
+        || path == "/api/v1/resolve"
+        || path == "/api/v1/hls"
+        || path.starts_with("/api/v1/hls/")
 }
 
 async fn playback_cors_middleware(req: Request, next: Next) -> Response {
@@ -495,8 +489,9 @@ pub fn build_playback_router_for_server(
             get(redirect302::resolve_json_get).post(redirect302::resolve_json_post),
         )
         .route("/api/v1/hls/{pick_code}", get(redirect302::resolve_cloud_hls))
-        // Strictly block all management /api/* routes from leaking on the playback port
-        .route("/api/{*rest}", any(playback_api_blocked))
+        // Management `/api/*` routes are NEVER mounted on the playback router; any non-Hexgate
+        // `/api/*` request (such as Lux `/api/v1/*` or Emby/Jellyfin plugin endpoints) falls
+        // through transparently to the upstream media server reverse proxy, matching Go Caddy.
         .fallback_service(emby_proxy::emby_proxy_router(target_server_index).with_state(state.clone()))
         .layer(middleware::from_fn(playback_cors_middleware))
         .layer(TraceLayer::new_for_http())
@@ -983,5 +978,146 @@ mod tests {
             spa_ct.to_ascii_lowercase().contains("text/html"),
             "SPA fallback should serve text/html, got: {spa_ct:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn playback_port_proxies_upstream_lux_api_v1_and_preserves_cors() {
+        let upstream = Router::new()
+            .route(
+                "/api/v1/auth/settings",
+                any(|method: Method| async move {
+                    let is_opt = method == Method::OPTIONS;
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(ACCESS_CONTROL_ALLOW_ORIGIN, "https://lux.client.example")
+                        .header(ACCESS_CONTROL_ALLOW_CREDENTIALS, "true")
+                        .header("x-upstream-preflight", if is_opt { "yes" } else { "no" })
+                        .body(Body::from(if is_opt {
+                            ""
+                        } else {
+                            r#"{"server":"lux","auth":"ok"}"#
+                        }))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/api/v1/home/carousel",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"items":["carousel-1"]}"#))
+                        .unwrap()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lux_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        state.config.write().emby.url = lux_url;
+        let app = build_playback_router(state);
+
+        // 1. Lux GET /api/v1/auth/settings proxies cleanly and preserves upstream CORS headers
+        let settings_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/auth/settings")
+                    .header(ORIGIN, "https://lux.client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(settings_resp.status(), StatusCode::OK);
+        assert_eq!(
+            settings_resp
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://lux.client.example")
+        );
+        assert_eq!(
+            settings_resp
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let body = axum::body::to_bytes(settings_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["server"], "lux");
+
+        // 2. Lux OPTIONS /api/v1/auth/settings reaches upstream untouched (not hijacked with 204/*)
+        let opt_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/auth/settings")
+                    .header(ORIGIN, "https://lux.client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opt_resp.status(), StatusCode::OK);
+        assert_eq!(
+            opt_resp
+                .headers()
+                .get("x-upstream-preflight")
+                .and_then(|v| v.to_str().ok()),
+            Some("yes")
+        );
+        assert_eq!(
+            opt_resp
+                .headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://lux.client.example")
+        );
+
+        // 3. Lux GET /api/v1/home/carousel proxies through :2083
+        let carousel_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/home/carousel")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(carousel_resp.status(), StatusCode::OK);
+
+        // 4. Hexgate management routes (/api/config, /api/login) hit upstream (404), never Hexgate
+        for mgmt_path in ["/api/config", "/api/login"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(mgmt_path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+
+        srv_handle.abort();
     }
 }

@@ -2819,7 +2819,12 @@ async fn run_instance_connectivity_test(
     let result: Result<(String, Value, usize), String> = match kind.as_str() {
         "115" => {
             if !inst.token.trim().is_empty() {
-                let proxy = effective_proxy(&state, &inst);
+                // Match Go (`drivers/115/plugin.go`): only honor explicit per-instance proxy
+                // overrides; never inherit global `system.proxy` for 115 connectivity checks.
+                let proxy = {
+                    let p = extra_str(&inst, "proxy_url");
+                    if !p.is_empty() { p } else { extra_str(&inst, "proxy") }
+                };
                 match Pan115Client::from_cookie(
                     inst.token.trim(),
                     (!proxy.trim().is_empty()).then_some(proxy.as_str()),
@@ -3352,15 +3357,13 @@ fn build_p115_cookie_qr_result_payload(app: &str, cred: &Credential, account_nam
 }
 
 async fn resolve_p115_cookie_account_name(
-    state: &AppState,
+    _state: &AppState,
     shared_client: &Pan115Client,
     cred: &Credential,
     fallback: &str,
 ) -> String {
     let (cookie_str, _) = format_p115_cookie_header_and_parts(cred);
-    let proxy = state.config.read().system.proxy.trim().to_owned();
-    let proxy_opt = (!proxy.is_empty()).then_some(proxy.as_str());
-    if let Ok(temp_client) = Pan115Client::from_cookie(&cookie_str, proxy_opt) {
+    if let Ok(temp_client) = Pan115Client::from_cookie(&cookie_str, None) {
         temp_client.set_api_endpoints(shared_client.api_endpoints());
         if let Ok(user) = temp_client.get_user().await {
             let name = user.user_name.trim();

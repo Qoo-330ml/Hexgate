@@ -573,19 +573,19 @@ async fn build_qr_result_response(
 ) -> Response {
     let cookie_str = cred.to_cookie_header();
     remove_qr_session(&state.qr_sessions, session_uid);
-    // Best-effort account info lookup using a fresh isolated client so the shared
+    // Best-effort account info lookup using a fresh isolated direct client so the shared
     // anonymous QR Pan115Client is never mutated with a user's credential.
-    let proxy = {
-        let p = state.config.read().system.proxy.trim().to_owned();
-        (!p.is_empty()).then_some(p)
-    };
-    let user_name = match Pan115Client::from_cookie(&cookie_str, proxy.as_deref()) {
-        Ok(c) => c
-            .get_user()
-            .await
-            .ok()
-            .map(|u| u.user_name)
-            .unwrap_or_default(),
+    let user_name = match Pan115Client::from_cookie(&cookie_str, None) {
+        Ok(c) => {
+            if let Ok(shared) = state.shared_qr_pan_client() {
+                c.set_api_endpoints(shared.api_endpoints());
+            }
+            c.get_user()
+                .await
+                .ok()
+                .map(|u| u.user_name)
+                .unwrap_or_default()
+        }
         Err(_) => String::new(),
     };
     let cookie_map = cookie_map_from_cred(&cred);
@@ -661,10 +661,6 @@ async fn p115_account_info_post(
 }
 
 async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Response {
-    let proxy = {
-        let p = state.config.read().system.proxy.trim().to_owned();
-        (!p.is_empty()).then_some(p)
-    };
     let raw_cookie = req.cookie.trim();
     let is_raw_unmasked = !raw_cookie.is_empty() && !raw_cookie.contains("***");
     let acct_name = req.account_name.trim();
@@ -692,7 +688,7 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
                 Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
             }
         } else {
-            let client = match Pan115Client::from_cookie(raw_cookie, proxy.as_deref()) {
+            let client = match Pan115Client::from_cookie(raw_cookie, None) {
                 Ok(c) => c,
                 Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
             };
@@ -730,7 +726,7 @@ async fn p115_account_info_inner(state: AppState, req: AccountInfoReq) -> Respon
             find_configured_cookie_by_name(&cfg.cookies, acct_name)
         };
         if let Some((label, cookie)) = found_cookie {
-            let client = match Pan115Client::from_cookie(&cookie, proxy.as_deref()) {
+            let client = match Pan115Client::from_cookie(&cookie, None) {
                 Ok(c) => c,
                 Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
             };
@@ -879,9 +875,8 @@ async fn p115_signin(
     let want_type = req.cookie_type.trim().to_ascii_lowercase();
     let want_name = req.name.trim().to_owned();
 
-    let (targets, proxy) = {
+    let targets = {
         let cfg = state.config.read();
-        let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
         let mut list: Vec<(String, String, String)> = Vec::new(); // (label, cookie, kind)
         let mut seen_uids: HashSet<String> = HashSet::new();
 
@@ -928,7 +923,7 @@ async fn p115_signin(
                 }
             }
         }
-        (list, proxy)
+        list
     };
 
     if targets.is_empty() {
@@ -944,7 +939,7 @@ async fn p115_signin(
         let sign_res = if let Some(driver) = state.pool115.driver_by_name(&label) {
             driver.points_sign_in().await
         } else {
-            match Pan115Client::from_cookie(&cookie, proxy.as_deref()) {
+            match Pan115Client::from_cookie(&cookie, None) {
                 Ok(client) => client.points_sign_in().await,
                 Err(e) => Err(e),
             }
@@ -6960,11 +6955,16 @@ mod tests {
     #[tokio::test]
     async fn qr_login_leaves_shared_qr_pan_client_credential_none() {
         let (_dir, state, app, tok) = setup().await;
-        // Bind and drop a local port so any unintended outbound HTTP call fails fast locally.
+        // Bind and drop a local port and wire an explicit fail-fast test client so any unintended
+        // outbound HTTP call fails fast locally without depending on global `system.proxy`.
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
-        state.config.write().system.proxy = format!("http://{closed_addr}");
+        let offline_client = Pan115Client::new(Some(&format!("http://{closed_addr}"))).unwrap();
+        let mut eps = offline_client.api_endpoints();
+        eps.user_info = format!("http://{closed_addr}/user_info");
+        offline_client.set_api_endpoints(eps);
+        state.set_shared_qr_pan_client_for_test(offline_client);
 
         let shared = state.shared_qr_pan_client().unwrap();
         assert!(shared.credential().is_none());

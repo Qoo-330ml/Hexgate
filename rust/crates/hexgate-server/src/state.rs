@@ -2915,7 +2915,6 @@ impl AppState {
         let initial_proxy_str = cfg.system.proxy.trim().to_owned();
         let initial_proxy_owned =
             (!initial_proxy_str.is_empty()).then(|| initial_proxy_str.clone());
-        let initial_proxy_opt = (!initial_proxy_str.is_empty()).then_some(initial_proxy_str.as_str());
 
         let strm = StrmGenerator::new(store.clone(), events.clone())
             .with_system_proxy(initial_proxy_owned);
@@ -2930,14 +2929,16 @@ impl AppState {
         } else {
             1.0
         };
-        let open_anon_client_inner = Open115Client::new_with_proxy("", "", initial_proxy_opt)
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "invalid system.proxy for open_anon_client; falling back to direct");
-                Open115Client::new("", "").expect("default Open115Client")
-            })
+        // Match Go (`internal/server/account115open.go`): 115 Open Platform connects directly by
+        // default and does NOT inherit global `system.proxy`.
+        let open_anon_client_inner = Open115Client::new("", "")
+            .expect("default Open115Client")
             .with_pacer_registry(pool115.pacers(), "open:anon", initial_open_qps)
             .with_budget(budgets.clone(), "open:anon");
-        let open_anon_client = Arc::new(RwLock::new((initial_proxy_str, open_anon_client_inner)));
+        let open_anon_client = Arc::new(RwLock::new((
+            initial_open_qps.to_bits().to_string(),
+            open_anon_client_inner,
+        )));
 
         // P0 #2: Disable automatic gzip decompression on reverse-proxy & CDN streaming clients so
         // compressed upstream bodies pass through transparently without Content-Length corruption.
@@ -5104,10 +5105,10 @@ impl AppState {
         let cfg = self.config.read().clone();
         let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
 
-        // 1. Sync 115 Cookie pool with full Stage 2A Go V2 4-tier routing policy & daily_budget
-        let active = self
-            .pool115
-            .sync_cookies_config(&cfg.cookies, proxy.as_deref())?;
+        // 1. Sync 115 Cookie pool with full Stage 2A Go V2 4-tier routing policy & daily_budget.
+        // Match Go (`internal/server/account115.go`): 115 is a domestic cloud drive and must connect
+        // directly instead of inheriting `system.proxy` (which is for overseas services like TMDB/TG/PT).
+        let active = self.pool115.sync_cookies_config(&cfg.cookies, None)?;
 
         // Explicitly synchronize configured 115 daily_budget onto the shared budget registry,
         // including resetting previously positive caps back to 0 (unlimited) on hot-reload.
@@ -6015,22 +6016,25 @@ impl AppState {
         }
     }
 
-    /// Reuse a single `Pan115Client` (and its underlying HTTP/TLS connection pool) across QR
-    /// login/status/poll routes, rebuilding only when `system.proxy` changes.
+    /// Reuse a single direct `Pan115Client` (and its underlying HTTP/TLS connection pool) across QR
+    /// login/status/poll routes. Matches Go by never inheriting global `system.proxy`.
     pub fn shared_qr_pan_client(&self) -> Result<Pan115Client> {
-        let proxy = self.config.read().system.proxy.trim().to_owned();
         {
             let guard = self.qr_pan_client.read();
-            if guard.0 == proxy
-                && let Some(ref client) = guard.1
-            {
+            if let Some(ref client) = guard.1 {
                 return Ok(client.clone());
             }
         }
-        let built = Pan115Client::new((!proxy.is_empty()).then_some(proxy.as_str()))?;
+        let built = Pan115Client::new(None)?;
         let mut guard = self.qr_pan_client.write();
-        *guard = (proxy, Some(built.clone()));
+        *guard = (String::new(), Some(built.clone()));
         Ok(built)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_shared_qr_pan_client_for_test(&self, client: Pan115Client) {
+        let mut guard = self.qr_pan_client.write();
+        *guard = ("test".to_owned(), Some(client));
     }
 
     /// Build a fully-wired `Open115Client` for `acc` with live proxy, expiry metadata,
@@ -6055,18 +6059,15 @@ impl AppState {
     ) -> Result<Open115Client> {
         let extra_str = |key: &str| -> String { open115_extra_str(acc, key) };
 
+        // Match Go (`drivers/115/plugin.go`): only honor explicit per-account proxy overrides;
+        // never inherit global `system.proxy` for 115 traffic.
         let effective_proxy = {
             let p = extra_str("proxy_url");
             if !p.is_empty() {
                 Some(p)
             } else {
                 let p2 = extra_str("proxy");
-                if !p2.is_empty() {
-                    Some(p2)
-                } else {
-                    let g = cfg.system.proxy.trim();
-                    (!g.is_empty()).then(|| g.to_owned())
-                }
+                (!p2.is_empty()).then_some(p2)
             }
         };
 
@@ -6330,34 +6331,30 @@ impl AppState {
         updated_count
     }
 
-    /// Reuse the shared anonymous `Open115Client` HTTP pool for OpenAPI QR & authorize flows,
-    /// rebuilding transparently when `system.proxy` changes and wiring shared pacer & budget.
+    /// Reuse the shared direct anonymous `Open115Client` HTTP pool for OpenAPI QR & authorize flows,
+    /// wiring shared pacer & budget and never inheriting global `system.proxy`.
     pub fn open_anon_client(&self) -> Open115Client {
-        let (proxy, qps) = {
+        let qps = {
             let cfg = self.config.read();
-            let q = if cfg.cookies.qps > 0.0 {
+            if cfg.cookies.qps > 0.0 {
                 cfg.cookies.qps
             } else {
                 1.0
-            };
-            (cfg.system.proxy.trim().to_owned(), q)
+            }
         };
+        let cache_key = qps.to_bits().to_string();
         {
             let guard = self.open_anon_client.read();
-            if guard.0 == proxy {
+            if guard.0 == cache_key {
                 return guard.1.clone();
             }
         }
-        let proxy_opt = (!proxy.is_empty()).then_some(proxy.as_str());
-        let rebuilt = Open115Client::new_with_proxy("", "", proxy_opt)
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "invalid system.proxy for open_anon_client; falling back to direct");
-                Open115Client::new("", "").expect("default Open115Client")
-            })
+        let rebuilt = Open115Client::new("", "")
+            .expect("default Open115Client")
             .with_pacer_registry(self.pool115.pacers(), "open:anon", qps)
             .with_budget(self.budgets.clone(), "open:anon");
         let mut guard = self.open_anon_client.write();
-        *guard = (proxy, rebuilt.clone());
+        *guard = (cache_key, rebuilt.clone());
         rebuilt
     }
 
@@ -10623,5 +10620,102 @@ UnixServer(sock, Handler).serve_forever()
             !state.sources.contains_key("pansou-public-fail"),
             "public pansou instance must inherit system.proxy (failing on sentinel)"
         );
+    }
+
+    #[tokio::test]
+    async fn p115_clients_bypass_global_system_proxy_unless_explicit_override() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let open_acc = OpenPlatformAccount {
+            name: "open-direct".into(),
+            enabled: true,
+            access_token: "tok-a".into(),
+            refresh_token: "tok-r".into(),
+            ..Default::default()
+        };
+
+        // 1. Even with a malformed global `system.proxy`, 115 cookie pool, shared QR client,
+        //    anonymous Open115 client, and Open115 account client (without per-account proxy)
+        //    all build cleanly in direct mode.
+        {
+            let mut cfg = state.config.write();
+            cfg.system.proxy = "://invalid-global-proxy".into();
+            cfg.cookies.main_cookies = vec![hexgate_core::config::CookieAccount {
+                name: "direct-main".into(),
+                enabled: true,
+                cookie: "UID=4577361_A1_1; CID=test-cid; SEID=test-seid".into(),
+                ..Default::default()
+            }];
+            cfg.open_platform.accounts = vec![open_acc.clone()];
+        }
+
+        state
+            .sync_runtime_from_config()
+            .expect("115 cookie pool must ignore global system.proxy");
+        assert!(state.pool115.driver_by_name("direct-main").is_some());
+        assert!(
+            state.shared_qr_pan_client().is_ok(),
+            "shared_qr_pan_client must ignore global system.proxy"
+        );
+        let _ = state.open_anon_client();
+        let cfg_snap = state.config_snapshot();
+        assert!(
+            state.build_open115_client(&open_acc, &cfg_snap).is_ok(),
+            "build_open115_client without per-account proxy must ignore global system.proxy"
+        );
+
+        // 2. Explicit per-account proxy override on Open115 is still honored
+        let mut explicit_bad = open_acc.clone();
+        explicit_bad.extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("://invalid-explicit-proxy".into()),
+        );
+        assert!(
+            state.build_open115_client(&explicit_bad, &cfg_snap).is_err(),
+            "explicit per-account proxy_url on Open115 must still be honored"
+        );
+
+        // 3. Live loopback verification: pooled 115 driver reaches mock user_info directly
+        //    even when `system.proxy` points to a dead/closed local proxy port.
+        let dead_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy_addr = dead_proxy.local_addr().unwrap();
+        drop(dead_proxy);
+
+        let mock_115 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_115_addr = mock_115.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = mock_115.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"state":true,"data":{"user_id":4577361,"user_name":"DirectUser","face":""}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        state.config.write().system.proxy = format!("http://{dead_proxy_addr}");
+        state.sync_runtime_from_config().unwrap();
+        let driver = state.pool115.driver_by_name("direct-main").unwrap();
+        let mut eps = driver.client().api_endpoints();
+        eps.user_info = format!("http://{mock_115_addr}/user");
+        driver.client().set_api_endpoints(eps);
+        let user = driver
+            .client()
+            .get_user()
+            .await
+            .expect("115 pooled driver must reach endpoint directly bypassing dead system.proxy");
+        assert_eq!(user.user_name, "DirectUser");
+        srv.abort();
     }
 }
