@@ -28,6 +28,7 @@ import {
 import { usePTManagement } from "./usePTManagement"
 import { useTGHistoryIndex } from "./useTGHistoryIndex"
 import UnifiedSourcesCard, { type UnifiedSourceItem } from "./UnifiedSourcesCard"
+import SourceIcon from "./SourceIcon"
 import SourceInstanceEditorDrawer from "./SourceInstanceEditorDrawer"
 import {
   buildCreateDraft,
@@ -675,9 +676,7 @@ export default function SourcePluginsPanel({
                         onClick={() => openCreateModal(plug)}
                         className="group flex items-start gap-3 rounded-xl border border-border bg-card p-3.5 text-left transition-all hover:border-primary hover:bg-primary/5 cursor-pointer"
                       >
-                        <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${meta.iconClass}`}>
-                          {meta.short}
-                        </div>
+                        <SourceIcon type={plug.id} manifest={plug.manifest} lowPriority />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2">
                             <span className="truncate text-[13px] font-semibold text-foreground">{meta.label}</span>
@@ -711,9 +710,7 @@ export default function SourcePluginsPanel({
                   onClick={() => openHexPoolDrawer("config")}
                   className="group flex items-start gap-3 rounded-xl border border-border bg-card p-3.5 text-left transition-all hover:border-primary hover:bg-primary/5 cursor-pointer"
                 >
-                  <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${hexpoolMeta.iconClass}`}>
-                    {hexpoolMeta.short}
-                  </div>
+                  <SourceIcon type="hexpool" lowPriority />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-[13px] font-semibold text-foreground">{hexpoolMeta.label}</span>
@@ -763,9 +760,7 @@ export default function SourcePluginsPanel({
                     onClick={() => openCreateModal(animePlugin)}
                     className="group flex items-start gap-3 rounded-xl border border-border bg-card p-3.5 text-left transition-all hover:border-primary hover:bg-primary/5 cursor-pointer"
                   >
-                    <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${sourceTypeMeta("anime").iconClass}`}>
-                      {sourceTypeMeta("anime").short}
-                    </div>
+                    <SourceIcon type="anime" lowPriority />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-[13px] font-semibold text-foreground">
@@ -794,9 +789,7 @@ export default function SourcePluginsPanel({
                   }}
                   className="group flex items-start gap-3 rounded-xl border border-border bg-card p-3.5 text-left transition-all hover:border-primary hover:bg-primary/5 cursor-pointer"
                 >
-                  <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${ptMeta.iconClass}`}>
-                    {ptMeta.short}
-                  </div>
+                  <SourceIcon type="pt" lowPriority />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-[13px] font-semibold text-foreground">{ptMeta.label}</span>

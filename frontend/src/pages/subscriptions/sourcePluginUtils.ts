@@ -89,6 +89,128 @@ export function animeSiteLabel(site: string): string {
   }
 }
 
+export type SourceIconAsset = {
+  src: string
+  /** "full" fills the tile edge-to-edge; "padded" sits inside a light plate for transparent/dark-ink favicons */
+  frame: "full" | "padded"
+}
+
+export const PT_SITE_ICON_MAP: Record<string, string> = {
+  mteam: "/source-icons/pt-mteam.png",
+  "m-team": "/source-icons/pt-mteam.png",
+  hdsky: "/source-icons/pt-hdsky.png",
+  chdbits: "/source-icons/pt-chdbits.png",
+  audiences: "/source-icons/pt-audiences.png",
+  ourbits: "/source-icons/pt-ourbits.png",
+  ssd: "/source-icons/pt-ssd.png",
+  pter: "/source-icons/pt-pter.png",
+  keepfrds: "/source-icons/pt-keepfrds.png",
+  hhanclub: "/source-icons/pt-hhanclub.png",
+  ubits: "/source-icons/pt-ubits.png",
+  hdtime: "/source-icons/pt-hdtime.png",
+  hdarea: "/source-icons/pt-hdarea.png",
+  pthome: "/source-icons/pt-pthome.png",
+  pttime: "/source-icons/pt-pttime.png",
+  piggo: "/source-icons/pt-piggo.png",
+  agsvpt: "/source-icons/pt-agsvpt.png",
+  soulvoice: "/source-icons/pt-soulvoice.png",
+  tjupt: "/source-icons/pt-tjupt.png",
+  zmpt: "/source-icons/pt-zmpt.png",
+  carpt: "/source-icons/pt-carpt.png",
+  ttg: "/source-icons/pt-ttg.png",
+}
+
+const PT_DOMAIN_HINTS: Array<[string, string]> = [
+  ["m-team.cc", "mteam"],
+  ["hdsky.me", "hdsky"],
+  ["chdbits", "chdbits"],
+  ["audiences.me", "audiences"],
+  ["ourbits.club", "ourbits"],
+  ["springsunday.net", "ssd"],
+  ["pterclub", "pter"],
+  ["keepfrds.com", "keepfrds"],
+  ["hhanclub", "hhanclub"],
+  ["ubits.club", "ubits"],
+  ["hdtime.org", "hdtime"],
+  ["hdarea", "hdarea"],
+  ["pthome.net", "pthome"],
+  ["pttime.org", "pttime"],
+  ["piggo.me", "piggo"],
+  ["agsvpt", "agsvpt"],
+  ["soulvoice.club", "soulvoice"],
+  ["tjupt.org", "tjupt"],
+  ["zmpt.cc", "zmpt"],
+  ["carpt.net", "carpt"],
+  ["totheglory.im", "ttg"],
+]
+
+export const ANIME_SITE_ICON_MAP: Record<string, SourceIconAsset> = {
+  mikan: { src: "/source-icons/mikan.png", frame: "padded" },
+  nyaa: { src: "/source-icons/nyaa.png", frame: "full" },
+  dmhy: { src: "/source-icons/dmhy.png", frame: "full" },
+}
+
+export function resolveSourceIconAsset(opts: {
+  type: string
+  siteId?: string
+  animeSite?: string
+  baseUrl?: string
+  manifest?: Pick<PluginDescriptor["manifest"], "ui_entry"> | null
+}): SourceIconAsset | null {
+  const type = opts.type.trim().toLowerCase()
+  const baseUrlLower = (opts.baseUrl || "").trim().toLowerCase()
+
+  if (type === "hexpool" || type === "hexpool_rapid") {
+    return { src: "/icons.png", frame: "full" }
+  }
+  if (type === "tg") {
+    return { src: "/source-icons/tg.svg", frame: "padded" }
+  }
+  if (type === "pansou") {
+    return { src: "/source-icons/pansou.png", frame: "full" }
+  }
+  if (type === "dian115" || type === "nullbr") {
+    return { src: "/source-icons/dian115.svg", frame: "full" }
+  }
+  if (type === "anime") {
+    const rawSite = (opts.animeSite || "").trim().toLowerCase()
+    const site =
+      rawSite ||
+      (baseUrlLower.includes("nyaa")
+        ? "nyaa"
+        : baseUrlLower.includes("dmhy")
+          ? "dmhy"
+          : "mikan")
+    return ANIME_SITE_ICON_MAP[site] || ANIME_SITE_ICON_MAP.mikan
+  }
+  if (type === "pt") {
+    const siteId = (opts.siteId || "").trim().toLowerCase()
+    if (siteId && PT_SITE_ICON_MAP[siteId]) {
+      return { src: PT_SITE_ICON_MAP[siteId], frame: "padded" }
+    }
+    if (baseUrlLower) {
+      for (const [hint, id] of PT_DOMAIN_HINTS) {
+        if (baseUrlLower.includes(hint) && PT_SITE_ICON_MAP[id]) {
+          return { src: PT_SITE_ICON_MAP[id], frame: "padded" }
+        }
+      }
+    }
+    return null
+  }
+
+  const manifestIcon = opts.manifest?.ui_entry?.icon?.trim()
+  if (
+    manifestIcon &&
+    (manifestIcon.startsWith("/") ||
+      manifestIcon.startsWith("https://") ||
+      manifestIcon.startsWith("http://") ||
+      manifestIcon.startsWith("data:image/"))
+  ) {
+    return { src: manifestIcon, frame: "padded" }
+  }
+  return null
+}
+
 function shortIconFromLabel(raw: string, fallback: string): string {
   const trimmed = raw.trim()
   if (trimmed) {

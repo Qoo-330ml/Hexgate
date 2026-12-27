@@ -25,6 +25,7 @@ import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import type { HexPoolConfig, HexPoolStatus, HexPoolTab } from "@/pages/hexpool/hexPoolTypes"
+import SourceIcon from "./SourceIcon"
 import {
   animeSiteLabel,
   getExtraBool,
@@ -486,9 +487,7 @@ export default function UnifiedSourcesCard({
                             <GripVertical className="h-4 w-4" />
                           </span>
                           {rankPill}
-                          <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${hpMeta.iconClass}`}>
-                            {hpMeta.short}
-                          </div>
+                          <SourceIcon type="hexpool" />
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="truncate text-[13px] font-semibold text-foreground">HexPool 协作池</span>
@@ -625,9 +624,14 @@ export default function UnifiedSourcesCard({
                           <GripVertical className="h-4 w-4" />
                         </span>
                         {rankPill}
-                        <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold ${meta.iconClass}`}>
-                          {isPT ? ptAbbr : meta.short}
-                        </div>
+                        <SourceIcon
+                          type={inst.type}
+                          siteId={siteId}
+                          animeSite={animeSite}
+                          baseUrl={displayURL}
+                          manifest={desc?.manifest}
+                          fallbackText={isPT ? ptAbbr : undefined}
+                        />
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="truncate text-[13px] font-semibold text-foreground">{inst.name}</span>

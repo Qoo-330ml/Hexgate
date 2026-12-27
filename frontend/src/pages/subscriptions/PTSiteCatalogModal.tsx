@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import SourceIcon from "./SourceIcon"
 import type { PTSiteCatalogItem } from "./types"
 
 export function PTSiteCatalogModal({
@@ -115,26 +116,36 @@ export function PTSiteCatalogModal({
                           : "border-border bg-card hover:border-primary/40 hover:bg-muted/30"
                       }`}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate font-semibold text-foreground" title={site.name}>
-                            {site.name}
-                          </span>
-                          <Badge variant={isApiKey ? "warning" : "outline"} className="shrink-0 px-1.5 py-0 text-[10px]">
-                            {isApiKey ? "API Key" : "Cookie"}
-                          </Badge>
-                          {site.hr_seed_hours ? (
-                            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
-                              H&amp;R {site.hr_seed_hours}h
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                        <SourceIcon
+                          type="pt"
+                          siteId={site.id}
+                          baseUrl={site.base_url}
+                          fallbackText={(site.id || site.name).replace(/[^a-zA-Z0-9]/g, "").slice(0, 2).toUpperCase() || "PT"}
+                          size="sm"
+                          lowPriority
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate font-semibold text-foreground" title={site.name}>
+                              {site.name}
+                            </span>
+                            <Badge variant={isApiKey ? "warning" : "outline"} className="shrink-0 px-1.5 py-0 text-[10px]">
+                              {isApiKey ? "API Key" : "Cookie"}
                             </Badge>
-                          ) : null}
-                          {site.source === "custom" && (
-                            <Badge variant="blue" className="shrink-0 px-1.5 py-0 text-[10px]">YAML</Badge>
-                          )}
+                            {site.hr_seed_hours ? (
+                              <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+                                H&amp;R {site.hr_seed_hours}h
+                              </Badge>
+                            ) : null}
+                            {site.source === "custom" && (
+                              <Badge variant="blue" className="shrink-0 px-1.5 py-0 text-[10px]">YAML</Badge>
+                            )}
+                          </div>
+                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={site.base_url}>
+                            {site.base_url || site.id}
+                          </p>
                         </div>
-                        <p className="mt-0.5 truncate text-[11px] text-muted-foreground" title={site.base_url}>
-                          {site.base_url || site.id}
-                        </p>
                       </div>
                       <Button
                         type="button"

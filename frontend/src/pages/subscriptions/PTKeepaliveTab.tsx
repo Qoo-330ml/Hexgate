@@ -15,6 +15,7 @@ import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import SourceIcon from "./SourceIcon"
 import type { PTKeepaliveRunResult, PTKeepaliveSiteStatus, PTKeepaliveStatusPayload } from "./types"
 
 function formatShortTime(iso?: string): string {
@@ -216,24 +217,34 @@ export function PTKeepaliveTab({
                 className="space-y-2.5 rounded-xl border border-border bg-card p-3.5 transition-colors"
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-[13px] font-semibold text-foreground">{item.instance_name}</span>
-                      <Badge variant={badge.variant} className="px-1.5 py-0 text-[10px]">
-                        {badge.label}
-                      </Badge>
-                      <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                        {isManualOnly ? "仅人工提醒" : `每 ${item.keepalive_interval_days} 天保活`}
-                      </Badge>
-                      {item.auto_checkin && (
-                        <Badge variant="success" className="px-1.5 py-0 text-[10px]">
-                          自动签到已开
+                  <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    <SourceIcon
+                      type="pt"
+                      siteId={item.site_id}
+                      baseUrl={item.base_url}
+                      fallbackText={(item.site_id || item.instance_name).replace(/[^a-zA-Z0-9]/g, "").slice(0, 2).toUpperCase() || "PT"}
+                      size="sm"
+                      lowPriority
+                    />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[13px] font-semibold text-foreground">{item.instance_name}</span>
+                        <Badge variant={badge.variant} className="px-1.5 py-0 text-[10px]">
+                          {badge.label}
                         </Badge>
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                          {isManualOnly ? "仅人工提醒" : `每 ${item.keepalive_interval_days} 天保活`}
+                        </Badge>
+                        {item.auto_checkin && (
+                          <Badge variant="success" className="px-1.5 py-0 text-[10px]">
+                            自动签到已开
+                          </Badge>
+                        )}
+                      </div>
+                      {item.health_reason && (
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">{item.health_reason}</p>
                       )}
                     </div>
-                    {item.health_reason && (
-                      <p className="text-[11px] leading-relaxed text-muted-foreground">{item.health_reason}</p>
-                    )}
                   </div>
 
                   {typeof item.days_until_inactivity === "number" ? (

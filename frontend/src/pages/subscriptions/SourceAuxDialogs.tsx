@@ -6,6 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
+import SourceIcon from "./SourceIcon"
 import type { PluginDescriptor, PluginInstance, SourceDiagnoseResponse } from "./types"
 
 export type JoinedTGChannel = {
@@ -196,9 +197,13 @@ export function EngineStatusDialog({
               return (
                 <div key={p.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <div className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[11px] font-bold ${meta.iconClass}`}>
-                      {meta.short}
-                    </div>
+                    <SourceIcon
+                      type={p.id}
+                      manifest={p.manifest}
+                      fallbackText={meta.short}
+                      size="sm"
+                      lowPriority
+                    />
                     <div className="min-w-0">
                       <div className="truncate font-semibold text-foreground">{p.manifest.display_name || p.id}</div>
                       <div className="truncate text-[11px] text-muted-foreground">
