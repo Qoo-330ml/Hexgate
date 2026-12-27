@@ -72,7 +72,7 @@ use hexgate_services::{
 };
 use hexgate_sources::pt::PtRssFeedItem;
 use hexgate_sources::{
-    dian115_scheduled_actions, fetch_pt_rss_feed, ptcatalog::DRIVER_CUSTOM_SCRIPT,
+    dian115_scheduled_actions, ptcatalog::DRIVER_CUSTOM_SCRIPT,
     AddTorrentOptions, DownloaderClient, PtSource, PtSourceConfig, ResourceSource,
     SearchQuery, SourceActionResponse, SourceItem,
 };
@@ -3822,7 +3822,25 @@ pub(crate) async fn load_pt_keepalive_persisted_state(
         .await
     {
         Ok(Some(raw)) if !raw.trim().is_empty() => parse_pt_keepalive_persisted_state(&raw),
-        _ => PtKeepalivePersistedState::default(),
+        _ => {
+            // Backward-compatible migration from Go's `/data/pt_keepalive_state.json`.
+            let legacy_path = state.data_dir().join("pt_keepalive_state.json");
+            if let Ok(raw) = tokio::fs::read_to_string(&legacy_path).await
+                && !raw.trim().is_empty()
+            {
+                let mut migrated = parse_pt_keepalive_persisted_state(&raw);
+                if !migrated.sites.is_empty() {
+                    info!(
+                        path = %legacy_path.display(),
+                        sites = migrated.sites.len(),
+                        "migrated legacy Go pt_keepalive_state.json into SQLite internal state"
+                    );
+                    save_pt_keepalive_persisted_state(state, &mut migrated).await;
+                    return migrated;
+                }
+            }
+            PtKeepalivePersistedState::default()
+        }
     }
 }
 
@@ -4571,7 +4589,18 @@ async fn run_pt_rss_autofill_pass_inner(state: &AppState, manual: bool) -> Resul
 
         let client =
             crate::routes::hexpool_pt_mcp::build_pt_rss_http_client(state, inst, &effective_rss);
-        match fetch_pt_rss_feed(&client, &effective_rss, &site_id, &site_name, false).await {
+        let rss_cookie = crate::routes::hexpool_pt_mcp::pt_rss_cookie_for_instance(inst);
+        match hexgate_sources::pt::fetch_pt_rss_feed_with_auth(
+            &client,
+            &effective_rss,
+            &site_id,
+            &site_name,
+            rss_cookie.as_deref(),
+            Some(&inst.base_url),
+            false,
+        )
+        .await
+        {
             Ok(mut feed_items) => {
                 if max_items_per_site > 0 && feed_items.len() > max_items_per_site {
                     feed_items.truncate(max_items_per_site);
@@ -24596,5 +24625,62 @@ mod tests {
             .unwrap();
         let ka_json: Value = serde_json::from_str(&raw_ka).unwrap();
         assert_eq!(ka_json["last_summary"]["manual_only"], 3);
+    }
+
+    #[tokio::test]
+    async fn load_pt_keepalive_persisted_state_migrates_legacy_go_json_file() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        let legacy_path = state.data_dir().join("pt_keepalive_state.json");
+        std::fs::create_dir_all(state.data_dir()).unwrap();
+        let legacy_json = json!({
+            "version": 1,
+            "updated_at": "2026-04-01T08:00:00Z",
+            "sites": {
+                "pt-audiences": {
+                    "instance_id": "pt-audiences",
+                    "name": "Audiences",
+                    "last_keepalive_status": "ok",
+                    "last_checkin_status": "checked_in",
+                    "last_checkin_date": "2026-04-01",
+                    "checkin_streak": 7
+                }
+            }
+        });
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_string_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_pt_keepalive_persisted_state(&state).await;
+        let site = loaded
+            .sites
+            .get("pt-audiences")
+            .expect("legacy Go pt_keepalive_state.json site must be migrated");
+        assert_eq!(site.last_keepalive_status, "ok");
+        assert_eq!(site.last_checkin_status, "checked_in");
+        assert_eq!(site.last_checkin_date, "2026-04-01");
+        assert_eq!(site.checkin_streak, 7);
+
+        // Must be persisted into SQLite so removing the legacy file still preserves state.
+        std::fs::remove_file(&legacy_path).unwrap();
+        let persisted = state
+            .store
+            .get_internal_state_json(STATE_KEY_PT_KEEPALIVE)
+            .await
+            .unwrap()
+            .expect("migrated keepalive state must be saved in SQLite");
+        let parsed: Value = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(
+            parsed["sites"]["pt-audiences"]["last_checkin_status"],
+            json!("checked_in")
+        );
     }
 }

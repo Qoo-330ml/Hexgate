@@ -2601,6 +2601,31 @@ fn yaml_extra_list_delimited(inst: &PluginInstanceConfig, key: &str) -> Vec<Stri
     out
 }
 
+/// Resolve the on-disk directory for Telegram's FTS5 `history_index.db`.
+/// Preserves Go's canonical `<data_dir>/plugins/state/tg/history_index.db` when present (picking
+/// the larger DB if both legacy Go and earlier Rust `<data_dir>/tg_history/history_index.db`
+/// coexist), and uses `<data_dir>/plugins/state/tg` for fresh installs to stay aligned with
+/// `TgChannelConfig.state_dir`.
+pub(crate) fn resolve_tg_history_dir(data_dir: &Path) -> PathBuf {
+    let legacy_dir = data_dir.join("plugins").join("state").join("tg");
+    let rust_dir = data_dir.join("tg_history");
+    let legacy_db = legacy_dir.join("history_index.db");
+    let rust_db = rust_dir.join("history_index.db");
+
+    match (std::fs::metadata(&legacy_db), std::fs::metadata(&rust_db)) {
+        (Ok(l_meta), Ok(r_meta)) if l_meta.is_file() && r_meta.is_file() => {
+            if l_meta.len() >= r_meta.len() {
+                legacy_dir
+            } else {
+                rust_dir
+            }
+        }
+        (Ok(l_meta), _) if l_meta.is_file() => legacy_dir,
+        (_, Ok(r_meta)) if r_meta.is_file() => rust_dir,
+        _ => legacy_dir,
+    }
+}
+
 fn is_direct_proxy_override(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
@@ -2815,7 +2840,7 @@ impl AppState {
                 }
             }
         } else {
-            let tg_dir = data_dir.join("tg_history");
+            let tg_dir = resolve_tg_history_dir(&data_dir);
             match TgIndexStore::open(&tg_dir).await {
                 Ok(idx) => Some(Arc::new(idx)),
                 Err(e) => {
@@ -10857,5 +10882,39 @@ UnixServer(sock, Handler).serve_forever()
         )
         .with_proxy(Some("http://127.0.0.1:7890"));
         assert_eq!(tr.id(), "tr-test");
+    }
+
+    #[test]
+    fn resolve_tg_history_dir_prefers_legacy_go_db_and_larger_db() {
+        let base = std::env::temp_dir().join(format!(
+            "hexgate_tg_hist_dir_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let legacy_dir = base.join("plugins").join("state").join("tg");
+        let rust_dir = base.join("tg_history");
+
+        // 1. Fresh install -> legacy canonical path plugins/state/tg
+        assert_eq!(resolve_tg_history_dir(&base), legacy_dir);
+
+        // 2. Rust-only DB exists -> keep tg_history
+        std::fs::create_dir_all(&rust_dir).unwrap();
+        std::fs::write(rust_dir.join("history_index.db"), vec![1u8; 100]).unwrap();
+        assert_eq!(resolve_tg_history_dir(&base), rust_dir);
+
+        // 3. Both exist and legacy Go DB is larger (fnos migration case) -> pick legacy_dir
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("history_index.db"), vec![2u8; 500]).unwrap();
+        assert_eq!(resolve_tg_history_dir(&base), legacy_dir);
+
+        // 4. Both exist and Rust DB is strictly larger -> pick rust_dir
+        std::fs::write(rust_dir.join("history_index.db"), vec![3u8; 900]).unwrap();
+        assert_eq!(resolve_tg_history_dir(&base), rust_dir);
+
+        // 5. Legacy-only DB exists -> pick legacy_dir
+        std::fs::remove_file(rust_dir.join("history_index.db")).unwrap();
+        assert_eq!(resolve_tg_history_dir(&base), legacy_dir);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

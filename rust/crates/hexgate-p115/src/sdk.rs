@@ -73,6 +73,7 @@ pub const API_UPLOAD_INFO: &str = "https://proapi.115.com/app/uploadinfo";
 pub const API_UPLOAD_ENDPOINT: &str = "https://uplb.115.com/3.0/getuploadinfo.php";
 pub const API_UPLOAD_INIT: &str = "https://uplb.115.com/4.0/initupload.php";
 pub const API_UPLOAD_OSS_TOKEN: &str = "https://uplb.115.com/3.0/gettoken.php";
+pub const API_GET_VERSION: &str = "https://appversion.115.com/1/web/1.0/api/chrome";
 pub const API_QRCODE_TOKEN: &str = "https://qrcodeapi.115.com/api/1.0/web/1.0/token";
 pub const API_QRCODE_STATUS: &str = "https://qrcodeapi.115.com/get/status/";
 pub const API_QRCODE_LOGIN_FMT: &str = "https://passportapi.115.com/app/1.0/{app}/1.0/login/qrcode";
@@ -104,6 +105,26 @@ pub fn is_deterministic_cookie_failure_code(errno: i64) -> bool {
         errno,
         99 | 990001 | 40101017 | 40101030 | 40101032 | 40101035 | 40101037 | 40101038
     )
+}
+
+/// Returns `true` if an error message represents 115's idempotent "offline task already exists"
+/// response (`errcode=10008` / `"任务已存在"` / `"任务已经存在"` / `"offline task existed"`).
+pub fn is_offline_task_existed_error_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("offline task existed")
+        || lower.contains("\"errcode\":10008")
+        || lower.contains("\"errcode\":\"10008\"")
+        || lower.contains("code=10008")
+        || msg.contains("任务已存在")
+        || msg.contains("任务已经存在")
+}
+
+/// Returns `true` if a `HexError` represents 115's idempotent "offline task already exists" error.
+pub fn is_offline_task_existed_error(err: &HexError) -> bool {
+    match err {
+        HexError::Upstream { code: 10008, .. } => true,
+        other => is_offline_task_existed_error_msg(&other.to_string()),
+    }
 }
 
 /// Configurable 115 API endpoint URLs (defaults match official 115 endpoints; overridable for tests).
@@ -141,6 +162,7 @@ pub struct ApiEndpoints {
     pub upload_endpoint: String,
     pub upload_init: String,
     pub upload_oss_token: String,
+    pub app_version: String,
     pub points_sign_in: String,
     pub recycle_list: String,
     pub recycle_clean: String,
@@ -182,6 +204,7 @@ impl Default for ApiEndpoints {
             upload_endpoint: API_UPLOAD_ENDPOINT.to_owned(),
             upload_init: API_UPLOAD_INIT.to_owned(),
             upload_oss_token: API_UPLOAD_OSS_TOKEN.to_owned(),
+            app_version: API_GET_VERSION.to_owned(),
             points_sign_in: API_POINTS_SIGN_IN.to_owned(),
             recycle_list: API_RECYCLE_LIST.to_owned(),
             recycle_clean: API_RECYCLE_CLEAN.to_owned(),
@@ -495,6 +518,7 @@ pub struct Pan115Client {
     cred: Arc<RwLock<Option<Credential>>>,
     upload_meta: Arc<RwLock<UploadSessionMeta>>,
     app_ver: Arc<RwLock<String>>,
+    app_ver_fetched_at: Arc<RwLock<Option<std::time::Instant>>>,
     use_internal_oss: bool,
     account_name: Arc<RwLock<String>>,
     cookie_failure_hook: Arc<RwLock<Option<CookieFailureHook>>>,
@@ -540,6 +564,7 @@ impl Pan115Client {
             cred: Arc::new(RwLock::new(None)),
             upload_meta: Arc::new(RwLock::new(UploadSessionMeta::default())),
             app_ver: Arc::new(RwLock::new(DEFAULT_APP_VER.to_owned())),
+            app_ver_fetched_at: Arc::new(RwLock::new(None)),
             use_internal_oss: false,
             account_name: Arc::new(RwLock::new(String::new())),
             cookie_failure_hook: Arc::new(RwLock::new(None)),
@@ -588,6 +613,85 @@ impl Pan115Client {
 
     pub fn set_api_endpoints(&self, endpoints: ApiEndpoints) {
         *self.endpoints.write() = endpoints;
+    }
+
+    pub fn app_ver(&self) -> String {
+        self.app_ver.read().clone()
+    }
+
+    pub fn set_app_ver(&self, ver: impl Into<String>) {
+        let trimmed = ver.into().trim().to_owned();
+        if !trimmed.is_empty() {
+            *self.app_ver.write() = trimmed;
+            *self.app_ver_fetched_at.write() = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Fetch latest official 115 client version (`GET appversion.115.com/1/web/1.0/api/chrome`),
+    /// matching Go `Pan115Client.GetAppVersion` + `fetchLatestAppVerForClient` (prefers `android`,
+    /// then `win`, then first non-empty `version_code`).
+    pub async fn fetch_latest_app_ver(&self) -> Result<String> {
+        let url = self.endpoints.read().app_version.clone();
+        let req = self.http.get(&url);
+        let (status, body) = self.send_traced("GET", &url, req).await?;
+        let json = self.parse_checked_json_for_client(status, &body)?;
+        let Some(data) = json.get("data").and_then(Value::as_object) else {
+            return Err(HexError::Upstream {
+                code: 0,
+                message: "115 app version response missing data object".into(),
+            });
+        };
+        let extract_ver = |key: &str| -> Option<String> {
+            data.get(key)
+                .and_then(|v| v.get("version_code"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let resolved = extract_ver("android")
+            .or_else(|| extract_ver("win"))
+            .or_else(|| {
+                data.values().find_map(|v| {
+                    v.get("version_code")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+            })
+            .ok_or_else(|| HexError::Upstream {
+                code: 0,
+                message: "115 app version response contained no version_code".into(),
+            })?;
+        self.set_app_ver(&resolved);
+        Ok(resolved)
+    }
+
+    /// Ensure `app_ver` is refreshed (24h TTL) before `initupload.php` calls.
+    /// Avoids hitting live `appversion.115.com` when a test overrides `upload_init` without overriding `app_version`.
+    async fn ensure_latest_app_ver(&self, force: bool) -> String {
+        const APP_VER_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+        if !force
+            && let Some(ts) = *self.app_ver_fetched_at.read()
+            && ts.elapsed() < APP_VER_CACHE_TTL
+        {
+            return self.app_ver();
+        }
+        let (upload_init_ep, app_ver_ep) = {
+            let eps = self.endpoints.read();
+            (eps.upload_init.clone(), eps.app_version.clone())
+        };
+        if upload_init_ep != API_UPLOAD_INIT && app_ver_ep == API_GET_VERSION {
+            return self.app_ver();
+        }
+        match self.fetch_latest_app_ver().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, fallback = %self.app_ver(), "failed to fetch latest 115 app version; keeping fallback");
+                self.app_ver()
+            }
+        }
     }
 
     pub fn api_endpoints(&self) -> ApiEndpoints {
@@ -815,6 +919,14 @@ impl Pan115Client {
 
     pub(crate) fn parse_checked_json_for_client(&self, status: u16, body: &[u8]) -> Result<Value> {
         self.check_raw_http_status_for_client(status, body)?;
+        if body.iter().all(|b| b.is_ascii_whitespace()) {
+            let err = HexError::Upstream {
+                code: status as i64,
+                message: format!("115 API returned empty response body (HTTP {status})"),
+            };
+            self.observe_client_error(&err);
+            return Err(err);
+        }
         let json: Value =
             serde_json::from_slice(body).map_err(|e| HexError::Serialization(e.to_string()))?;
         match Self::check_http_and_json_status(status, &json) {
@@ -1427,7 +1539,7 @@ impl Pan115Client {
     ) -> Result<(Vec<DownFolderItem>, bool)> {
         let url = self.endpoints.read().downfolders.clone();
         let headers = self.auth_headers(Some(UA_115_BROWSER))?;
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .query(&[
@@ -1435,12 +1547,8 @@ impl Pan115Client {
                 ("per_page", &DOWNFOLDERS_PER_PAGE.to_string()),
                 ("page", &page.max(1).to_string()),
             ])
-            .headers(headers)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+            .headers(headers);
+        let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
         let data = json.get("data").unwrap_or(&json);
@@ -1488,16 +1596,12 @@ impl Pan115Client {
     pub async fn get_file_info(&self, file_id: &str) -> Result<VfsFile> {
         let url = self.endpoints.read().file_info.clone();
         let headers = self.auth_headers(None)?;
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .query(&[("file_id", file_id)])
-            .headers(headers)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+            .headers(headers);
+        let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
         let item = json
             .get("data")
@@ -1536,16 +1640,12 @@ impl Pan115Client {
     pub async fn stat(&self, dir_id: &str) -> Result<DirStat> {
         let url = self.endpoints.read().file_stat.clone();
         let headers = self.auth_headers(None)?;
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .query(&[("aid", "1"), ("cid", dir_id)])
-            .headers(headers)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+            .headers(headers);
+        let (status, body) = self.send_traced("GET", &url, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
         let mut parents = Vec::new();
@@ -2312,16 +2412,8 @@ impl Pan115Client {
 
         let mut headers = self.auth_headers(None)?;
         headers.insert(REFERER, HeaderValue::from_static("https://115.com/"));
-        let resp = self
-            .http
-            .post(&endpoint)
-            .headers(headers)
-            .form(&form)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
+        let req = self.http.post(&endpoint).headers(headers).form(&form);
+        let (status, body) = self.send_traced("POST", &endpoint, req).await?;
         let json = self.parse_checked_json_for_client(status, &body)?;
 
         let mut hashes = Vec::new();
@@ -2330,6 +2422,7 @@ impl Pan115Client {
         }
         if let Some(arr) = json.get("result").and_then(Value::as_array) {
             let mut failed_msgs = Vec::new();
+            let mut failed_code: i64 = 0;
             for item in arr {
                 let item_ok = item
                     .get("state")
@@ -2342,6 +2435,11 @@ impl Pan115Client {
                 if let Some(h) = json_str(item, &["info_hash"]) {
                     hashes.push(h);
                 } else if !item_ok {
+                    let item_code =
+                        json_i64(item, &["errcode", "errno", "errNo", "code"]).unwrap_or(0);
+                    if item_code != 0 && failed_code == 0 {
+                        failed_code = item_code;
+                    }
                     let msg = json_str(item, &["error_msg", "msg", "error"])
                         .unwrap_or_else(|| "offline item rejected".into());
                     failed_msgs.push(msg);
@@ -2349,7 +2447,7 @@ impl Pan115Client {
             }
             if hashes.is_empty() && !failed_msgs.is_empty() {
                 return Err(HexError::Upstream {
-                    code: 0,
+                    code: failed_code,
                     message: failed_msgs.join("; "),
                 });
             }
@@ -2689,80 +2787,90 @@ impl Pan115Client {
         let cipher = EcdhCipher::new()?;
         let target = format!("U_1_{dir_id}");
         let file_size_str = file_size.to_string();
-        let app_ver = self.app_ver.read().clone();
+        let mut app_ver = self.ensure_latest_app_ver(false).await;
         let sig = Self::generate_upload_signature(user_id, &user_key, sha1_hex, &target);
 
-        let t = now_millis();
-        let t_str = t.to_string();
-        let k_ec = cipher.encode_token(t);
-        let token = Self::generate_upload_token(
-            user_id,
-            sha1_hex,
-            &t_str,
-            &file_size_str,
-            sign_key,
-            sign_val,
-            &app_ver,
-        );
+        let mut app_ver_refreshed = false;
+        for _ in 0..2 {
+            let t = now_millis();
+            let t_str = t.to_string();
+            let k_ec = cipher.encode_token(t);
+            let token = Self::generate_upload_token(
+                user_id,
+                sha1_hex,
+                &t_str,
+                &file_size_str,
+                sign_key,
+                sign_val,
+                &app_ver,
+            );
 
-        let mut pairs = vec![
-            ("appid", "0".to_owned()),
-            ("appversion", app_ver),
-            ("userid", user_id.to_string()),
-            ("filename", file_name.to_owned()),
-            ("filesize", file_size_str),
-            ("fileid", sha1_hex.to_owned()),
-            ("target", target),
-            ("sig", sig),
-            ("topupload", "true".to_owned()),
-            ("t", t_str),
-            ("token", token),
-        ];
-        if !sign_key.is_empty() && !sign_val.is_empty() {
-            pairs.push(("sign_key", sign_key.to_owned()));
-            pairs.push(("sign_val", sign_val.to_owned()));
+            let mut pairs = vec![
+                ("appid", "0".to_owned()),
+                ("appversion", app_ver.clone()),
+                ("userid", user_id.to_string()),
+                ("filename", file_name.to_owned()),
+                ("filesize", file_size_str.clone()),
+                ("fileid", sha1_hex.to_owned()),
+                ("target", target.clone()),
+                ("sig", sig.clone()),
+                ("topupload", "true".to_owned()),
+                ("t", t_str),
+                ("token", token),
+            ];
+            if !sign_key.is_empty() && !sign_val.is_empty() {
+                pairs.push(("sign_key", sign_key.to_owned()));
+                pairs.push(("sign_val", sign_val.to_owned()));
+            }
+            let form_encoded = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(pairs)
+                .finish();
+            let encrypted_body = cipher.encrypt(form_encoded.as_bytes())?;
+
+            let disk_ua = format!("Mozilla/5.0 115disk/{app_ver}");
+            let mut headers = self.auth_headers(Some(&disk_ua))?;
+            headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-www-form-urlencoded"),
+            );
+
+            let init_url = self.endpoints.read().upload_init.clone();
+            let req = self
+                .http
+                .post(&init_url)
+                .query(&[("k_ec", k_ec)])
+                .headers(headers)
+                .body(encrypted_body);
+            let (status, raw_bytes) = self.send_traced("POST", &init_url, req).await?;
+            self.check_raw_http_status_for_client(status, &raw_bytes)?;
+
+            let decrypted = cipher.decrypt(&raw_bytes)?;
+            let json: Value = serde_json::from_slice(&decrypted)
+                .map_err(|e| HexError::Serialization(e.to_string()))?;
+            self.check_upload_init_status_for_client(&json)?;
+
+            let init_status = json_i64(&json, &["status"]).unwrap_or(0) as i32;
+            if init_status == 4 && !app_ver_refreshed {
+                app_ver_refreshed = true;
+                let refreshed = self.ensure_latest_app_ver(true).await;
+                if refreshed != app_ver {
+                    app_ver = refreshed;
+                    continue;
+                }
+            }
+            let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
+            let resp_sign_check = json_str(&json, &["sign_check"]).unwrap_or_default();
+
+            return Ok(UploadInitResult {
+                status: init_status,
+                pick_code: json_str(&json, &["pickcode", "pick_code"]).unwrap_or_default(),
+                sign_key: resp_sign_key,
+                sign_check: resp_sign_check,
+                oss_params: None,
+            });
         }
-        let form_encoded = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(pairs)
-            .finish();
-        let encrypted_body = cipher.encrypt(form_encoded.as_bytes())?;
 
-        let mut headers = self.auth_headers(None)?;
-        headers.insert(
-            reqwest::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-
-        let init_url = self.endpoints.read().upload_init.clone();
-        let resp = self
-            .http
-            .post(&init_url)
-            .query(&[("k_ec", k_ec)])
-            .headers(headers)
-            .body(encrypted_body)
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let raw_bytes = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        self.check_raw_http_status_for_client(status, &raw_bytes)?;
-
-        let decrypted = cipher.decrypt(&raw_bytes)?;
-        let json: Value = serde_json::from_slice(&decrypted)
-            .map_err(|e| HexError::Serialization(e.to_string()))?;
-        self.check_upload_init_status_for_client(&json)?;
-
-        let init_status = json_i64(&json, &["status"]).unwrap_or(0) as i32;
-        let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
-        let resp_sign_check = json_str(&json, &["sign_check"]).unwrap_or_default();
-
-        Ok(UploadInitResult {
-            status: init_status,
-            pick_code: json_str(&json, &["pickcode", "pick_code"]).unwrap_or_default(),
-            sign_key: resp_sign_key,
-            sign_check: resp_sign_check,
-            oss_params: None,
-        })
+        Err(HexError::Other("rapid upload single loop exhausted".into()))
     }
 
     /// Execute 115 v4.0 ECDH-encrypted rapid upload (`initupload.php`), handling status=7 range SHA1 challenges.
@@ -2784,13 +2892,14 @@ impl Pan115Client {
         let cipher = EcdhCipher::new()?;
         let target = format!("U_1_{dir_id}");
         let file_size_str = file_size.to_string();
-        let app_ver = self.app_ver.read().clone();
+        let mut app_ver = self.ensure_latest_app_ver(false).await;
         let sig = Self::generate_upload_signature(user_id, &user_key, sha1_hex, &target);
 
         let mut sign_key = String::new();
         let mut sign_val = String::new();
+        let mut app_ver_refreshed = false;
 
-        for attempt in 0..5 {
+        for attempt in 0..6 {
             let t = now_millis();
             let t_str = t.to_string();
             let k_ec = cipher.encode_token(t);
@@ -2826,7 +2935,8 @@ impl Pan115Client {
                 .finish();
             let encrypted_body = cipher.encrypt(form_encoded.as_bytes())?;
 
-            let mut headers = self.auth_headers(None)?;
+            let disk_ua = format!("Mozilla/5.0 115disk/{app_ver}");
+            let mut headers = self.auth_headers(Some(&disk_ua))?;
             headers.insert(
                 reqwest::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/x-www-form-urlencoded"),
@@ -2851,6 +2961,24 @@ impl Pan115Client {
             let resp_sign_key = json_str(&json, &["sign_key"]).unwrap_or_default();
             let resp_sign_check = json_str(&json, &["sign_check"]).unwrap_or_default();
 
+            if init_status == 4 {
+                if !app_ver_refreshed {
+                    app_ver_refreshed = true;
+                    let refreshed = self.ensure_latest_app_ver(true).await;
+                    if refreshed != app_ver {
+                        app_ver = refreshed;
+                        continue;
+                    }
+                }
+                let sc = json_i64(&json, &["statuscode", "errno", "errcode"]).unwrap_or(4);
+                let sm = json_str(&json, &["statusmsg", "message", "msg"])
+                    .unwrap_or_else(|| "client appversion rejected (status=4)".into());
+                return Err(HexError::Upstream {
+                    code: sc,
+                    message: format!("115 initupload rejected appversion={app_ver} (status=4): {sm}"),
+                });
+            }
+
             if init_status == 7 {
                 let Some(ref mut r) = reader else {
                     return Ok(UploadInitResult {
@@ -2861,7 +2989,7 @@ impl Pan115Client {
                         oss_params: None,
                     });
                 };
-                if attempt == 4 {
+                if attempt == 5 {
                     return Err(HexError::Upstream {
                         code: 7,
                         message: "rapid upload exceeded max signature challenge retries".into(),
@@ -3788,5 +3916,119 @@ mod tests {
             matches!(err, HexError::Config(_)),
             "expected HexError::Config, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn dynamic_app_ver_refresh_empty_body_and_offline_existed_helpers() {
+        use axum::Router;
+        use axum::http::HeaderMap;
+        use axum::routing::{get, post};
+        use parking_lot::Mutex;
+        use tokio::net::TcpListener;
+
+        // 1. Offline task existed detection parity with Go
+        assert!(is_offline_task_existed_error_msg(
+            "upstream error (code=0): 任务已存在，请勿输入重复的链接地址"
+        ));
+        assert!(is_offline_task_existed_error_msg(
+            r#"{"state":false,"errcode":10008,"error_msg":"任务已经存在"}"#
+        ));
+        assert!(is_offline_task_existed_error(&HexError::Upstream {
+            code: 10008,
+            message: "duplicate".into(),
+        }));
+        assert!(!is_offline_task_existed_error_msg("offline item rejected"));
+
+        // 2. Empty JSON body produces clear Upstream error rather than raw serde EOF
+        let cli = Pan115Client::new(None).unwrap();
+        let empty_err = cli.parse_checked_json_for_client(200, b"   \n ").unwrap_err();
+        assert!(
+            matches!(empty_err, HexError::Upstream { code: 200, ref message } if message.contains("empty response body")),
+            "unexpected empty body err: {empty_err:?}"
+        );
+
+        // 3. Dynamic app version fetch + User-Agent sync + offline errcode preservation
+        let captured_init_ua = Arc::new(Mutex::new(String::new()));
+        let ua_slot = captured_init_ua.clone();
+        let app = Router::new()
+            .route(
+                "/api/chrome",
+                get(|| async {
+                    r#"{"state":true,"data":{"android":{"version_code":"36.1.0"},"win":{"version_code":"35.9.0"}}}"#
+                }),
+            )
+            .route(
+                "/app/uploadinfo",
+                post(|| async {
+                    r#"{"state":true,"user_id":12345,"userkey":"deadbeefuserkey","size_limit":1073741824}"#
+                }),
+            )
+            .route(
+                "/4.0/initupload.php",
+                post(move |headers: HeaderMap| {
+                    let ua_slot = ua_slot.clone();
+                    async move {
+                        if let Some(ua) = headers.get(USER_AGENT).and_then(|v| v.to_str().ok()) {
+                            *ua_slot.lock() = ua.to_owned();
+                        }
+                        // Return 403/405-free status so we just verify UA + app_ver wiring cleanly
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "mock stop")
+                    }
+                }),
+            )
+            .route(
+                "/offline/add_batch",
+                post(|| async {
+                    r#"{"state":true,"result":[{"state":false,"errcode":10008,"error_msg":"任务已存在，请勿输入重复的链接地址"}]}"#
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut eps = ApiEndpoints::default();
+        eps.app_version = format!("{base}/api/chrome");
+        eps.upload_info = format!("{base}/app/uploadinfo");
+        eps.upload_init = format!("{base}/4.0/initupload.php");
+        eps.offline_add_batch = format!("{base}/offline/add_batch");
+        cli.set_api_endpoints(eps);
+        cli.set_credential(Credential {
+            uid: "12345_A1_1".into(),
+            cid: "c".into(),
+            seid: "s".into(),
+            kid: String::new(),
+        });
+
+        // Calling rapid_upload_init_single must auto-refresh app_ver to 36.1.0 and send matching 115disk UA
+        let _ = cli
+            .rapid_upload_init_single(1024, "demo.mkv", "0", "ABCDEF1234567890", "", "")
+            .await;
+        assert_eq!(cli.app_ver(), "36.1.0");
+        assert_eq!(*captured_init_ua.lock(), "Mozilla/5.0 115disk/36.1.0");
+
+        // Batch offline rejection preserves errcode=10008
+        let batch_err = cli
+            .submit_offline_uris_with_sign(
+                12345,
+                "sig",
+                "1700000000",
+                &[
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+                    "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98".into(),
+                ],
+                "0",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            is_offline_task_existed_error(&batch_err),
+            "expected existed error, got {batch_err:?}"
+        );
+        assert!(matches!(batch_err, HexError::Upstream { code: 10008, .. }));
+
+        srv.abort();
     }
 }

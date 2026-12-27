@@ -654,6 +654,26 @@ fn apply_atom_link(
     }
 }
 
+/// Default browser User-Agent used when a PT instance does not configure a custom `user_agent`.
+pub const DEFAULT_PT_RSS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+fn is_same_or_sub_host(target_host: &str, base_host: &str) -> bool {
+    let t = target_host.trim().to_ascii_lowercase();
+    let b = base_host.trim().to_ascii_lowercase();
+    if t.is_empty() || b.is_empty() {
+        return false;
+    }
+    if t == b {
+        return true;
+    }
+    fn strip_www(h: &str) -> &str {
+        h.strip_prefix("www.").unwrap_or(h)
+    }
+    let tb = strip_www(&t);
+    let bb = strip_www(&b);
+    tb == bb || tb.ends_with(&format!(".{bb}")) || bb.ends_with(&format!(".{tb}"))
+}
+
 /// Fetch and parse a PT RSS/Atom feed (RSS 2.0 / Atom / NexusPHP / M-Team).
 /// When `passkey_redacted` is `true`, sensitive URL query params (`passkey`, `sign`, `token`,
 /// `authkey`, `apikey`, `key`) are masked as `***` on the returned items for safe UI/log display.
@@ -664,28 +684,87 @@ pub async fn fetch_pt_rss_feed(
     site_name: &str,
     passkey_redacted: bool,
 ) -> Result<Vec<PtRssFeedItem>> {
+    fetch_pt_rss_feed_with_auth(
+        client,
+        rss_url,
+        site_id,
+        site_name,
+        None,
+        None,
+        passkey_redacted,
+    )
+    .await
+}
+
+/// Fetch and parse a PT RSS/Atom feed with optional same-origin Cookie fallback on HTTP 401/403
+/// (matching [`PtSource::fetch_rss_feed`]).
+pub async fn fetch_pt_rss_feed_with_auth(
+    client: &reqwest::Client,
+    rss_url: &str,
+    site_id: &str,
+    site_name: &str,
+    cookie: Option<&str>,
+    trusted_base_url: Option<&str>,
+    passkey_redacted: bool,
+) -> Result<Vec<PtRssFeedItem>> {
     let target = rss_url.trim();
     let parsed = reqwest::Url::parse(target)
         .map_err(|e| HexError::InvalidInput(format!("无效的 PT RSS 地址: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(HexError::InvalidInput("PT RSS 仅支持 http/https 协议".into()));
     }
-    let resp = client
-        .get(target)
-        .header(
-            "Accept",
-            "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
-        )
-        .send()
-        .await
-        .map_err(|e| {
+    let accept =
+        "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8";
+    let origin_referer = trusted_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|base| reqwest::Url::parse(base).ok())
+        .filter(|base_u| {
+            matches!(
+                (parsed.host_str(), base_u.host_str()),
+                (Some(th), Some(bh)) if is_same_or_sub_host(th, bh)
+            )
+        })
+        .map(|base_u| format!("{}/", base_u.as_str().trim_end_matches('/')));
+
+    let build_req = |with_cookie: bool| {
+        let mut req = client.get(target).header("Accept", accept);
+        if let Some(ref ref_url) = origin_referer {
+            req = req.header("Referer", ref_url.as_str());
+        }
+        if with_cookie
+            && let Some(c) = cookie.map(str::trim).filter(|s| !s.is_empty())
+        {
+            req = req.header("Cookie", c);
+        }
+        req
+    };
+
+    let mut resp = build_req(false).send().await.map_err(|e| {
+        HexError::Network(format!(
+            "请求 PT RSS ({}) 失败: {}",
+            redact_rss_url_credentials(target),
+            e.without_url()
+        ))
+    })?;
+    let mut status = resp.status().as_u16();
+    let can_retry_cookie = (status == 401 || status == 403)
+        && cookie.is_some_and(|c| !c.trim().is_empty())
+        && (trusted_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+            || origin_referer.is_some());
+    if can_retry_cookie {
+        resp = build_req(true).send().await.map_err(|e| {
             HexError::Network(format!(
                 "请求 PT RSS ({}) 失败: {}",
                 redact_rss_url_credentials(target),
                 e.without_url()
             ))
         })?;
-    let status = resp.status().as_u16();
+        status = resp.status().as_u16();
+    }
     if status == 401 || status == 403 {
         return Err(HexError::Auth(format!("PT RSS 鉴权失败: HTTP {status}")));
     }
@@ -7015,6 +7094,106 @@ function download(ctx) {
             captured.lock().unwrap().is_empty(),
             "API-key / Torznab sites must never send HTTP keepalive or checkin requests"
         );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_pt_rss_feed_with_auth_retries_cookie_on_403_and_blocks_cross_origin() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let seen_cookies = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let sc = seen_cookies.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let sc = sc.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut ua_ok = false;
+                    let mut ck: Option<String> = None;
+                    for line in req.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("user-agent") && v.contains("Mozilla/5.0") {
+                                ua_ok = true;
+                            } else if k.eq_ignore_ascii_case("cookie") {
+                                ck = Some(v.trim().to_owned());
+                            }
+                        }
+                    }
+                    sc.lock().unwrap().push(ck.clone());
+                    let resp = if !ua_ok || ck.as_deref() != Some("c_secure_uid=42") {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden".to_owned()
+                    } else {
+                        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>Audiences</title>
+<item>
+  <title>Test.Show.S01E01.2160p.WEB-DL</title>
+  <link>http://127.0.0.1/details.php?id=9001</link>
+  <enclosure url="http://127.0.0.1/download.php?id=9001&amp;passkey=secret999" length="1073741824" type="application/x-bittorrent" />
+  <guid>9001</guid>
+</item>
+</channel></rss>"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            xml.len(),
+                            xml
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .user_agent(DEFAULT_PT_RSS_USER_AGENT)
+            .build()
+            .unwrap();
+        let rss_url = format!("http://{addr}/torrentrss.php?passkey=secret999");
+
+        // Same-origin trusted base: first request without cookie gets 403, second retries with cookie -> succeeds
+        let items = fetch_pt_rss_feed_with_auth(
+            &client,
+            &rss_url,
+            "audiences",
+            "Audiences",
+            Some("c_secure_uid=42"),
+            Some(&format!("http://{addr}")),
+            true,
+        )
+        .await
+        .expect("403 should retry with same-origin cookie and succeed");
+        assert_eq!(items.len(), 1);
+        assert!(items[0].torrent_url.contains("passkey=***"));
+        assert_eq!(
+            seen_cookies.lock().unwrap().as_slice(),
+            &[None, Some("c_secure_uid=42".to_owned())]
+        );
+
+        // Cross-origin trusted base must NOT send cookie on 403
+        seen_cookies.lock().unwrap().clear();
+        let err = fetch_pt_rss_feed_with_auth(
+            &client,
+            &rss_url,
+            "audiences",
+            "Audiences",
+            Some("c_secure_uid=42"),
+            Some("https://other-site.example.com"),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HexError::Auth(_)));
+        assert_eq!(seen_cookies.lock().unwrap().as_slice(), &[None]);
 
         srv.abort();
     }

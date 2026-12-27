@@ -5293,11 +5293,13 @@ async fn submit_links(
                     );
                 }
             };
-            match state
-                .services
-                .filemanager
-                .add_offline_batch(effective_storage, &offline_urls, &dir_id)
-                .await
+            match submit_cloud_offline_batch_idempotent(
+                &state,
+                effective_storage,
+                &offline_urls,
+                &dir_id,
+            )
+            .await
             {
                 Ok(task_ids) => {
                     let (org_idx, org_task_opt) =
@@ -7385,6 +7387,35 @@ fn effective_cloud_offline_plugin_type(state: &AppState, item: &SourceDispatchIt
     raw_pt
 }
 
+async fn submit_cloud_offline_batch_idempotent(
+    state: &AppState,
+    storage: &str,
+    urls: &[String],
+    dir_id: &str,
+) -> hexgate_core::Result<Vec<String>> {
+    match state
+        .services
+        .filemanager
+        .add_offline_batch(storage, urls, dir_id)
+        .await
+    {
+        Ok(ids) => Ok(ids),
+        Err(e) if urls.len() == 1 && hexgate_p115::sdk::is_offline_task_existed_error(&e) => {
+            let single = urls[0].trim();
+            let resolved = extract_magnet_info_hash(single)
+                .or_else(|| extract_ed2k_info_hash(single))
+                .unwrap_or_else(|| "queued".to_owned());
+            tracing::info!(
+                storage = %storage,
+                resolved_hash = %resolved,
+                "115 offline task already exists; treating submission as idempotent success"
+            );
+            Ok(vec![resolved])
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn is_public_torrent_cloud_offline_item(plugin_type: &str, provider: &str) -> bool {
     let pt = plugin_type.trim().to_ascii_lowercase();
     if matches!(pt.as_str(), "pt" | "torznab") {
@@ -7675,11 +7706,13 @@ async fn dispatch_source_item(
                     Ok(id) => id,
                     Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
                 };
-            match state
-                .services
-                .filemanager
-                .add_offline_batch(effective_storage, std::slice::from_ref(&effective_offline_url), &dir_id)
-                .await
+            match submit_cloud_offline_batch_idempotent(
+                &state,
+                effective_storage,
+                std::slice::from_ref(&effective_offline_url),
+                &dir_id,
+            )
+            .await
             {
                 Ok(ids) => {
                     let hint = req.media_hint.clone().unwrap_or_default();
@@ -13398,10 +13431,13 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                 )
         })
         .collect();
-    let allow_paid_lazy_unlock = enabled_dian115_instances.is_empty()
-        || enabled_dian115_instances
-            .iter()
-            .any(|i| yaml_extra_bool(&i.extra, "auto_unlock_paid"));
+    let any_source_auto_unlock_paid = cfg.plugins.instances.iter().any(|i| {
+        i.enabled
+            && (yaml_extra_bool(&i.extra, "auto_unlock_paid")
+                || yaml_extra_bool(&i.extra, "allow_paid_unlock"))
+    });
+    let allow_paid_lazy_unlock =
+        enabled_dian115_instances.is_empty() || any_source_auto_unlock_paid;
 
     let delivery_caps = DeliveryCapabilities::for_storage(target_storage, explicit_provider)
         .with_share_transfer(supports_share)
@@ -14531,15 +14567,13 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                 );
                             }
                             let computed = match resolved_dir_res.as_ref() {
-                                Some(Ok(dir_id)) => match state
-                                    .services
-                                    .filemanager
-                                    .add_offline_batch(
-                                        target_storage,
-                                        std::slice::from_ref(&url),
-                                        dir_id,
-                                    )
-                                    .await
+                                Some(Ok(dir_id)) => match submit_cloud_offline_batch_idempotent(
+                                    state,
+                                    target_storage,
+                                    std::slice::from_ref(&url),
+                                    dir_id,
+                                )
+                                .await
                                 {
                                     Ok(ids) => Ok(ids
                                         .first()
@@ -16054,6 +16088,7 @@ mod tests {
         empty_diff: bool,
         dirs: StdMutex<BTreeMap<String, String>>,
         files: StdMutex<Vec<VfsFile>>,
+        share_files: StdMutex<Option<Vec<VfsFile>>>,
         received: StdMutex<Vec<ReceivedShareCall>>,
         offline_calls: StdMutex<Vec<(String, String)>>,
     }
@@ -16072,6 +16107,7 @@ mod tests {
                 empty_diff,
                 dirs: StdMutex::new(dirs),
                 files: StdMutex::new(Vec::new()),
+                share_files: StdMutex::new(None),
                 received: StdMutex::new(Vec::new()),
                 offline_calls: StdMutex::new(Vec::new()),
             }
@@ -16145,6 +16181,18 @@ mod tests {
         }
         async fn space_info(&self) -> HexResult<SpaceInfo> {
             Ok(SpaceInfo::default())
+        }
+        async fn list_share_files(
+            &self,
+            _share_code: &str,
+            _receive_code: &str,
+            _cid: &str,
+        ) -> HexResult<Vec<VfsFile>> {
+            self.share_files
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| HexError::Unsupported("mock".into()))
         }
         async fn add_offline_download(
             &self,
@@ -24108,11 +24156,6 @@ mod tests {
             .lock()
             .unwrap()
             .insert("/CloudInbox".into(), "cid_cloud_inbox".into());
-        state.drivers.register("115", drv.clone());
-        {
-            let mut cfg = state.config.write();
-            cfg.organizer.share_transfer.save_path = "/CloudInbox".into();
-        }
 
         let payload_calls = Arc::new(StdMutex::new(Vec::<(String, String, bool)>::new()));
         let payload_calls_srv = payload_calls.clone();
@@ -24191,6 +24234,7 @@ mod tests {
             .expect("attach mock hdhive UDS");
         {
             let mut next = state.config.read().clone();
+            next.organizer.share_transfer.save_path = "/CloudInbox".into();
             next.plugins.instances.push(PluginInstanceConfig {
                 id: "hdhive-re0-hdhive".into(),
                 plugin_type: "hdhive".into(),
@@ -24201,6 +24245,8 @@ mod tests {
             });
             state.persist_config(None, next).unwrap();
         }
+        // Register mock 115 driver after persist_config so sync_runtime_from_config does not clear it.
+        state.drivers.register("115", drv.clone());
 
         let mk_movie = |tmdb_id: i64, title: &str| MediaItemRow {
             id: 0,
@@ -24291,7 +24337,15 @@ mod tests {
         .unwrap();
         assert_eq!(out2.delivered_count, 1, "already-unlocked hdhive delivery failed: {out2:?}");
 
-        // 2. Active Search payload_token + `/api/sources/preview-share` + `/api/sources/dispatch`
+        // 2. Active Search payload_token + `/api/sources/share-preview` + `/api/sources/dispatch`
+        *drv.share_files.lock().unwrap() = Some(vec![VfsFile {
+            id: "sf_hdhive_1".into(),
+            name: "明日乐园.2026.2160p.WEB-DL.mkv".into(),
+            path: "/明日乐园.2026.2160p.WEB-DL.mkv".into(),
+            size: 8_000_000_000,
+            is_dir: false,
+            ..Default::default()
+        }]);
         let ptok = state.issue_source_payload_token(
             "hdhive-re0-hdhive".into(),
             "hdhive:previewdispatch1234567890abcdef".into(),
@@ -24302,7 +24356,7 @@ mod tests {
         let (st_prev, prev_json) = call_api(
             &app,
             "POST",
-            "/api/sources/preview-share",
+            "/api/sources/share-preview",
             &tok,
             Some(json!({
                 "share_url": "",
@@ -24311,9 +24365,17 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st_prev, StatusCode::OK, "preview-share body={prev_json}");
-        assert_eq!(prev_json["share_code"], json!("swhdhive99"));
+        assert_eq!(st_prev, StatusCode::OK, "share-preview body={prev_json}");
+        assert_eq!(
+            prev_json["share_url"],
+            json!("https://115cdn.com/s/swhdhive99?password=hd99")
+        );
+        assert_eq!(prev_json["receive_code"], json!("hd99"));
         assert_eq!(prev_json["cost_points"], json!(4));
+        assert_eq!(
+            prev_json["files"][0]["name"],
+            json!("明日乐园.2026.2160p.WEB-DL.mkv")
+        );
 
         let (st_disp, body_disp) = call_api(
             &app,
@@ -24345,5 +24407,83 @@ mod tests {
         assert_eq!(calls[3], ("hdhive-re0-hdhive".into(), "hdhive:previewdispatch1234567890abcdef".into(), true));
 
         uds_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn submit_cloud_offline_idempotent_handles_115_task_existed() {
+        let (_dir, state, _app, _tok) = setup().await;
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample.Show";
+
+        state.drivers.register(
+            "115",
+            Arc::new(Wave20MockDriver::new(Err(HexError::upstream(
+                "115 offline task failed: 任务已存在，请勿输入重复的链接地址 (errcode=10008)",
+            )))),
+        );
+
+        // 1. Direct helper returns Ok with extracted magnet hash instead of error.
+        let ids = submit_cloud_offline_batch_idempotent(
+            &state,
+            "115",
+            &[magnet.to_string()],
+            "0",
+        )
+        .await
+        .expect("115 task-already-exists must be treated as idempotent success");
+        assert_eq!(ids, vec!["0123456789abcdef0123456789abcdef01234567"]);
+
+        // 2. End-to-end subscription dispatch delivers instead of failing & blacklisting.
+        let movie = test_media_row("movie", 550988, "Free Guy", 2021, "2021-08-11");
+        let sub_id = state
+            .subscription
+            .subscribe_media(&movie, &[], "115")
+            .await
+            .unwrap();
+        let cand = CandidateInput {
+            fingerprint: "fp-115-existed-1".into(),
+            source_kind: "magnet".into(),
+            provider: "public_bt".into(),
+            title: "Free.Guy.2021.2160p.WEB-DL.H265.CHS.mkv".into(),
+            tmdb_id: 550988,
+            download_url: magnet.into(),
+            size_bytes: 8_000_000_000,
+            ..Default::default()
+        };
+        let out = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            550988,
+            &[cand],
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.delivered_count, 1, "deliveries={:?}", out.deliveries);
+        assert_eq!(out.failed_count, 0, "deliveries={:?}", out.deliveries);
+        let attempts = state.store.list_subscription_attempts(sub_id, 10).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].offline_task_id,
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+
+        // 3. Non-existed errors still fail loudly.
+        state.drivers.register(
+            "115",
+            Arc::new(Wave20MockDriver::new(Err(HexError::upstream(
+                "115 offline quota exceeded (errcode=10004)",
+            )))),
+        );
+        let err = submit_cloud_offline_batch_idempotent(
+            &state,
+            "115",
+            &[magnet.to_string()],
+            "0",
+        )
+        .await
+        .expect_err("non-existed 115 offline error must still return Err");
+        assert!(err.to_string().contains("quota exceeded"), "err={err}");
     }
 }

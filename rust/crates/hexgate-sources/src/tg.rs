@@ -1341,6 +1341,7 @@ pub struct TgChannelSource {
     cloud_types: Vec<String>,
     search_pages: usize,
     concurrency: usize,
+    timeout: Duration,
     enable_history_index: bool,
     enable_global_search: bool,
     enable_realtime_monitor: bool,
@@ -1402,6 +1403,7 @@ impl TgChannelSource {
             history_sync_interval_sec: DEFAULT_SYNC_INTERVAL_SEC,
             backfill_delay: DEFAULT_BACKFILL_DELAY,
             sync_initial_delay: DEFAULT_SYNC_INITIAL_DELAY,
+            timeout: Duration::from_secs(20),
             http,
             mtproto: None,
             history: None,
@@ -1545,6 +1547,7 @@ impl TgChannelSource {
             cloud_types,
             search_pages,
             concurrency,
+            timeout: Duration::from_secs(timeout_sec),
             enable_history_index: opts.enable_history_index,
             enable_global_search: opts.enable_global_search,
             enable_realtime_monitor: realtime_enabled,
@@ -3474,12 +3477,25 @@ impl ResourceSource for TgChannelSource {
         let mut warnings = Vec::new();
         let mut online_failed_all = false;
         let mut online_matched = 0usize;
+        let mut online_timed_out = false;
 
-        let online_res = self
-            .collect_channels(&primary_q, 0, limit * 2, self.search_pages)
-            .await;
-        match online_res {
-            Ok(resp) => {
+        // Cap online phase within an internal budget so a slow/blocked Telegram network never
+        // causes outer callers (e.g. 30s subscription source search timeout) to cancel the entire
+        // request and discard millisecond-latency local FTS5 index hits.
+        let online_budget = if local_hits > 0 {
+            self.timeout.min(Duration::from_secs(16))
+        } else {
+            self.timeout.min(Duration::from_secs(22))
+        };
+        let online_deadline = tokio::time::Instant::now() + online_budget;
+
+        match tokio::time::timeout_at(
+            online_deadline,
+            self.collect_channels(&primary_q, 0, limit * 2, self.search_pages),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
                 warnings.extend(resp.warnings);
                 for it in resp.items {
                     if add_candidate(it, 20) {
@@ -3487,20 +3503,39 @@ impl ResourceSource for TgChannelSource {
                     }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 online_failed_all = true;
                 warnings.push(e.to_string());
+            }
+            Err(_) => {
+                online_timed_out = true;
+                online_failed_all = true;
+                warnings.push(if local_hits > 0 {
+                    format!(
+                        "Telegram 在线频道搜索超时（{}s），已返回 {local_hits} 条本地历史索引结果",
+                        online_budget.as_secs()
+                    )
+                } else {
+                    format!("Telegram 在线频道搜索超时（{}s）", online_budget.as_secs())
+                });
             }
         }
 
         // Fallback query retry with shorter cleaned title when primary online query returned 0 hits
-        if online_matched == 0 && variants.len() > 1 {
+        // and we still have remaining online budget.
+        if !online_timed_out
+            && online_matched == 0
+            && variants.len() > 1
+            && tokio::time::Instant::now() + Duration::from_secs(1) < online_deadline
+        {
             let fallback_q = variants.last().cloned().unwrap_or_default();
             if !fallback_q.is_empty()
                 && fallback_q != primary_q
-                && let Ok(fb_resp) = self
-                    .collect_channels(&fallback_q, 0, limit * 2, self.search_pages.min(2))
-                    .await
+                && let Ok(Ok(fb_resp)) = tokio::time::timeout_at(
+                    online_deadline,
+                    self.collect_channels(&fallback_q, 0, limit * 2, self.search_pages.min(2)),
+                )
+                .await
             {
                 online_failed_all = false;
                 warnings.extend(fb_resp.warnings);
@@ -3510,36 +3545,43 @@ impl ResourceSource for TgChannelSource {
             }
         }
 
-        // Merge MTProto SearchGlobal results & persist into local SQLite index
+        // Merge MTProto SearchGlobal results & persist into local SQLite index (bounded by deadline)
         if let Some(gh) = global_handle {
-            match gh.await {
-                Ok(Ok(hits)) if !hits.is_empty() => {
-                    if let Some(ref hist) = self.history {
-                        let batches: Vec<(String, String, Vec<SourceItem>)> = hits
-                            .iter()
-                            .filter(|h| !h.items.is_empty())
-                            .map(|h| {
-                                (
-                                    h.channel_key.clone(),
-                                    h.channel_label.clone(),
-                                    h.items.clone(),
-                                )
-                            })
-                            .collect();
-                        if !batches.is_empty() {
-                            let _ = hist.upsert_channel_batches(&batches).await;
+            if online_timed_out || tokio::time::Instant::now() >= online_deadline {
+                gh.abort();
+            } else {
+                match tokio::time::timeout_at(online_deadline, gh).await {
+                    Ok(Ok(Ok(hits))) if !hits.is_empty() => {
+                        if let Some(ref hist) = self.history {
+                            let batches: Vec<(String, String, Vec<SourceItem>)> = hits
+                                .iter()
+                                .filter(|h| !h.items.is_empty())
+                                .map(|h| {
+                                    (
+                                        h.channel_key.clone(),
+                                        h.channel_label.clone(),
+                                        h.items.clone(),
+                                    )
+                                })
+                                .collect();
+                            if !batches.is_empty() {
+                                let _ = hist.upsert_channel_batches(&batches).await;
+                            }
+                        }
+                        for h in hits {
+                            for it in h.items {
+                                add_candidate(it, 16);
+                            }
                         }
                     }
-                    for h in hits {
-                        for it in h.items {
-                            add_candidate(it, 16);
-                        }
+                    Ok(Ok(Err(e))) => {
+                        warnings.push(format!("全局跨频道搜索提示: {e}"));
                     }
+                    Err(_) => {
+                        warnings.push("全局跨频道搜索超时，已跳过等待".into());
+                    }
+                    _ => {}
                 }
-                Ok(Err(e)) => {
-                    warnings.push(format!("全局跨频道搜索提示: {e}"));
-                }
-                _ => {}
             }
         }
 
@@ -3578,7 +3620,21 @@ impl ResourceSource for TgChannelSource {
             }
         }
 
-        match self.collect_channels("", since_unix, cap, 1).await {
+        let feed_budget = self.timeout.min(Duration::from_secs(22));
+        let online_feed = match tokio::time::timeout(
+            feed_budget,
+            self.collect_channels("", since_unix, cap, 1),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(HexError::Network(format!(
+                "Telegram 频道 Feed 拉取超时（{}s）",
+                feed_budget.as_secs()
+            ))),
+        };
+
+        match online_feed {
             Ok(mut res) => {
                 if !rt_items.is_empty() {
                     let mut seen = HashSet::with_capacity(rt_items.len() + res.items.len());
@@ -4599,5 +4655,86 @@ mod tests {
             );
             assert!(!runner.is_running());
         }
+    }
+
+    #[tokio::test]
+    async fn search_rich_preserves_local_fts_hits_when_online_channel_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html></html>",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let hist = Arc::new(TgIndexStore::open_in_memory().await.unwrap());
+        hist.upsert_items(
+            "slowchan",
+            "@slowchan",
+            &[SourceItem {
+                external_id: "tg:slowchan:101".into(),
+                source_kind: "cloud_share".into(),
+                provider: "115".into(),
+                title: "三体 Three-Body 2023 4K 115分享".into(),
+                download_url: "https://115cdn.com/s/swlocalhit1?password=abcd".into(),
+                published_at: 1_700_000_100,
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+
+        let src = TgChannelSource::from_config_with_options(
+            TgChannelConfig {
+                id: "tg-timeout-test".into(),
+                base_url: format!("http://{addr}"),
+                channels: vec!["slowchan".into()],
+                timeout_sec: 2,
+                ..Default::default()
+            },
+            TgMtprotoOptions {
+                fetch_mode: "web".into(),
+                enable_history_index: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_history(hist);
+
+        let started = Instant::now();
+        let resp = src
+            .search_rich(&SearchQuery {
+                keyword: "三体".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("local FTS5 hits must be returned even when online channel times out");
+        let elapsed = started.elapsed();
+
+        assert_eq!(resp.items.len(), 1);
+        assert!(resp.items[0].download_url.contains("swlocalhit1"));
+        assert!(
+            resp.warnings.iter().any(|w| w.contains("超时") || w.contains("timeout")),
+            "expected timeout warning, got {:?}",
+            resp.warnings
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "search_rich must finish within internal online budget instead of waiting 10s, elapsed={elapsed:?}"
+        );
+
+        srv.abort();
     }
 }

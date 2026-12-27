@@ -44,7 +44,7 @@ use hexgate_sources::downloaders::{
     PathDetectOptions, QBittorrentClient, SubmitTorrentResult, TagUpdateMode, TrackerAction,
     TransmissionClient,
 };
-use hexgate_sources::pt::{fetch_pt_rss_feed, PtRssFeedItem, PtSource, PtSourceConfig};
+use hexgate_sources::pt::{PtRssFeedItem, PtSource, PtSourceConfig};
 use hexgate_sources::ptadapter::{
     execute_preview_with_http_client, parse_package_json, AdapterCredentials, AdapterPackage,
     AdapterPreviewResult,
@@ -5018,6 +5018,25 @@ pub(crate) fn effective_proxy_for_pt_rss(
     None
 }
 
+pub(crate) fn pt_rss_cookie_for_instance(inst: &PluginInstanceConfig) -> Option<String> {
+    let extra_cookie = pt_extra_str(inst, "cookie");
+    if !extra_cookie.is_empty() {
+        return Some(extra_cookie);
+    }
+    let driver = pt_extra_str(inst, "driver").to_ascii_lowercase();
+    let is_token_api_driver = matches!(
+        driver.as_str(),
+        "mteam_api" | "torznab" | "unit3d_api" | "gazelle_api"
+    ) || inst.plugin_type.eq_ignore_ascii_case("torznab");
+    if !is_token_api_driver {
+        let tok = inst.token.trim();
+        if !tok.is_empty() && tok.contains('=') {
+            return Some(tok.to_owned());
+        }
+    }
+    None
+}
+
 pub(crate) fn build_pt_rss_http_client(
     state: &AppState,
     inst: &PluginInstanceConfig,
@@ -5026,12 +5045,16 @@ pub(crate) fn build_pt_rss_http_client(
     let global_proxy = state.config.read().system.proxy.clone();
     let effective_proxy = effective_proxy_for_pt_rss(inst, target_url, &global_proxy);
     let ua = pt_extra_str(inst, "user_agent");
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+    let effective_ua = if !ua.is_empty() {
+        ua
+    } else {
+        hexgate_sources::pt::DEFAULT_PT_RSS_USER_AGENT.to_owned()
+    };
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(effective_ua);
     if inst.insecure_tls {
         builder = builder.danger_accept_invalid_certs(true);
-    }
-    if !ua.is_empty() {
-        builder = builder.user_agent(ua);
     }
     builder = hexgate_drivers::apply_optional_proxy(builder, effective_proxy.as_deref());
     builder.build().unwrap_or_default()
@@ -5467,11 +5490,14 @@ async fn pt_rss_run(
         }
 
         let client = build_pt_rss_http_client(&state, inst, &rss_url);
-        match fetch_pt_rss_feed(
+        let rss_cookie = pt_rss_cookie_for_instance(inst);
+        match hexgate_sources::pt::fetch_pt_rss_feed_with_auth(
             &client,
             &rss_url,
             &site_id,
             &site_name,
+            rss_cookie.as_deref(),
+            Some(&inst.base_url),
             rss_cfg.redact_passkey,
         )
         .await
