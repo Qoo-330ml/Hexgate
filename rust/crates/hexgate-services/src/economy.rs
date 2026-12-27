@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use dashmap::DashMap;
 use hexgate_core::crypto_util::{hash_portal_password, verify_portal_password};
 use hexgate_core::{EmbyConfig, HexError, Result};
@@ -4200,116 +4200,145 @@ impl EconomyService {
             }
         };
 
-        // 1. Return held discount points (cumulative cap <= ev.points_used)
+        // 1. Return held discount points (atomic cumulative cap <= ev.points_used)
         if ev.points_used > 0 && ev.points_held {
+            let mut tx = self.store.begin_immediate().await?;
             let already_refunded_pts: i64 = if !order_id.is_empty() {
                 sqlx::query_scalar(
                     "SELECT COALESCE(SUM(CASE WHEN amount_granules > 0 THEN amount_granules ELSE 0 END), 0) FROM wallet_transactions WHERE type = ? AND related_order_id = ?",
                 )
                 .bind(TX_TYPE_ORDER_POINTS_REFUND)
                 .bind(order_id)
-                .fetch_one(self.store.pool())
+                .fetch_one(&mut *tx)
                 .await
-                .unwrap_or(0)
+                .map_err(|e| HexError::Other(e.to_string()))?
             } else {
                 0
             };
             let return_pts = compute_capped_delta(ev.points_used, already_refunded_pts);
             if return_pts > 0 {
-                let _ = self
-                    .adjust_granules(&AdjustGranulesRequest {
-                        emby_user_id: uid.to_owned(),
-                        emby_user_name: ev.emby_user_name.clone(),
-                        delta: return_pts,
-                        tx_type: TX_TYPE_ORDER_POINTS_REFUND.into(),
-                        related_type: "payment_refund".into(),
-                        related_id: ev.refund_id.clone(),
-                        related_order_id: ev.order_id.clone(),
-                        idempotency_key: format!("refund_pts:{}", ev.refund_id),
-                        note: format!("订单 {} 退款退回抵扣积分", ev.order_id),
-                        operator: "system".into(),
-                        allow_clamp_to_zero: false,
-                    })
-                    .await;
+                let now_iso = Utc::now().to_rfc3339();
+                let req = AdjustGranulesRequest {
+                    emby_user_id: uid.to_owned(),
+                    emby_user_name: ev.emby_user_name.clone(),
+                    delta: return_pts,
+                    tx_type: TX_TYPE_ORDER_POINTS_REFUND.into(),
+                    related_type: "payment_refund".into(),
+                    related_id: ev.refund_id.clone(),
+                    related_order_id: order_id.to_owned(),
+                    idempotency_key: format!("refund_pts:{}", ev.refund_id),
+                    note: format!("订单 {} 退款退回抵扣积分", ev.order_id),
+                    operator: "system".into(),
+                    allow_clamp_to_zero: false,
+                };
+                if adjust_granules_tx(&mut tx, &req, &now_iso).await.is_ok() {
+                    tx.commit()
+                        .await
+                        .map_err(|e| HexError::Other(e.to_string()))?;
+                }
+            } else {
+                tx.commit()
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
             }
         }
 
-        // 2. Claw back cashback (clamped to 0, cumulative cap <= ev.cashback_granules)
+        // 2. Claw back cashback (clamped to 0, atomic cumulative cap <= ev.cashback_granules)
         if ev.cashback_granules > 0 {
+            let mut tx = self.store.begin_immediate().await?;
             let already_clawed_cashback: i64 = if !order_id.is_empty() {
                 sqlx::query_scalar(
                     "SELECT COALESCE(SUM(ABS(amount_granules)), 0) FROM wallet_transactions WHERE type = ? AND related_order_id = ?",
                 )
                 .bind(TX_TYPE_CASHBACK_CLAWBACK)
                 .bind(order_id)
-                .fetch_one(self.store.pool())
+                .fetch_one(&mut *tx)
                 .await
-                .unwrap_or(0)
+                .map_err(|e| HexError::Other(e.to_string()))?
             } else {
                 0
             };
             let clawback = compute_capped_delta(ev.cashback_granules, already_clawed_cashback);
             if clawback > 0 {
-                let _ = self
-                    .adjust_granules(&AdjustGranulesRequest {
-                        emby_user_id: uid.to_owned(),
-                        emby_user_name: ev.emby_user_name.clone(),
-                        delta: -clawback,
-                        tx_type: TX_TYPE_CASHBACK_CLAWBACK.into(),
-                        related_type: "payment_refund".into(),
-                        related_id: ev.refund_id.clone(),
-                        related_order_id: ev.order_id.clone(),
-                        idempotency_key: format!("clawback_cashback:{}", ev.refund_id),
-                        note: format!("订单 {} 退款扣回消费返积分", ev.order_id),
-                        operator: "system".into(),
-                        allow_clamp_to_zero: true,
-                    })
-                    .await;
+                let now_iso = Utc::now().to_rfc3339();
+                let req = AdjustGranulesRequest {
+                    emby_user_id: uid.to_owned(),
+                    emby_user_name: ev.emby_user_name.clone(),
+                    delta: -clawback,
+                    tx_type: TX_TYPE_CASHBACK_CLAWBACK.into(),
+                    related_type: "payment_refund".into(),
+                    related_id: ev.refund_id.clone(),
+                    related_order_id: order_id.to_owned(),
+                    idempotency_key: format!("clawback_cashback:{}", ev.refund_id),
+                    note: format!("订单 {} 退款扣回消费返积分", ev.order_id),
+                    operator: "system".into(),
+                    allow_clamp_to_zero: true,
+                };
+                if adjust_granules_tx(&mut tx, &req, &now_iso).await.is_ok() {
+                    tx.commit()
+                        .await
+                        .map_err(|e| HexError::Other(e.to_string()))?;
+                }
+            } else {
+                tx.commit()
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
             }
         }
 
-        // 3. Claw back inviter first-pay rebate if this exact order triggered it (clamped to 0, cumulative cap <= inv_amt)
-        let inv_tx: Option<(String, String, i64)> = if !order_id.is_empty() {
-            sqlx::query_as(
+        // 3. Claw back inviter first-pay rebate if this exact order triggered it
+        //    (clamped to 0, atomic cumulative cap <= inv_amt)
+        if !order_id.is_empty() {
+            let mut tx = self.store.begin_immediate().await?;
+            let inv_tx: Option<(String, String, i64)> = sqlx::query_as(
                 "SELECT emby_user_id, emby_user_name, amount_granules FROM wallet_transactions WHERE type = ? AND related_order_id = ? LIMIT 1",
             )
             .bind(TX_TYPE_INVITE_REBATE)
             .bind(order_id)
-            .fetch_optional(self.store.pool())
+            .fetch_optional(&mut *tx)
             .await
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
-        if let Some((inv_uid, inv_uname, inv_amt)) = inv_tx
-            && inv_amt > 0
-        {
-            let already_clawed_invite: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(ABS(amount_granules)), 0) FROM wallet_transactions WHERE type = ? AND related_order_id = ?",
-            )
-            .bind(TX_TYPE_INVITE_REBATE_CLAWBACK)
-            .bind(order_id)
-            .fetch_one(self.store.pool())
-            .await
-            .unwrap_or(0);
-            let clawback = compute_capped_delta(inv_amt, already_clawed_invite);
-            if clawback > 0 {
-                let _ = self
-                    .adjust_granules(&AdjustGranulesRequest {
+            .map_err(|e| HexError::Other(e.to_string()))?;
+            if let Some((inv_uid, inv_uname, inv_amt)) = inv_tx
+                && inv_amt > 0
+            {
+                let already_clawed_invite: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(ABS(amount_granules)), 0) FROM wallet_transactions WHERE type = ? AND related_order_id = ?",
+                )
+                .bind(TX_TYPE_INVITE_REBATE_CLAWBACK)
+                .bind(order_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+                let clawback = compute_capped_delta(inv_amt, already_clawed_invite);
+                if clawback > 0 {
+                    let now_iso = Utc::now().to_rfc3339();
+                    let req = AdjustGranulesRequest {
                         emby_user_id: inv_uid,
                         emby_user_name: inv_uname,
                         delta: -clawback,
                         tx_type: TX_TYPE_INVITE_REBATE_CLAWBACK.into(),
                         related_type: "payment_refund".into(),
                         related_id: ev.refund_id.clone(),
-                        related_order_id: ev.order_id.clone(),
+                        related_order_id: order_id.to_owned(),
                         idempotency_key: format!("clawback_invite:{}", ev.refund_id),
                         note: format!("被邀好友订单 {} 退款扣回首单返利积分", ev.order_id),
                         operator: "system".into(),
                         allow_clamp_to_zero: true,
-                    })
-                    .await;
+                    };
+                    if adjust_granules_tx(&mut tx, &req, &now_iso).await.is_ok() {
+                        tx.commit()
+                            .await
+                            .map_err(|e| HexError::Other(e.to_string()))?;
+                    }
+                } else {
+                    tx.commit()
+                        .await
+                        .map_err(|e| HexError::Other(e.to_string()))?;
+                }
+            } else {
+                tx.commit()
+                    .await
+                    .map_err(|e| HexError::Other(e.to_string()))?;
             }
         }
 
@@ -5225,7 +5254,6 @@ impl EconomyService {
         let now_utc = now_local.with_timezone(&Utc);
         let now_iso = now_utc.to_rfc3339();
         let today = local_date_string(now_local);
-        let today_start_utc = local_day_start_utc(now_local);
 
         let mut sum = GracePassSummary {
             date: today.clone(),
@@ -5258,14 +5286,10 @@ impl EconomyService {
 
             let emby = self.emby_client();
             for (uid, uname, balance, expires_at, grace_days, grace_started_at) in candidates {
-                let Some(exp_dt) = hexgate_db::parse_compat_timestamp(&expires_at) else {
-                    continue;
-                };
                 // Match Go `internal/economy/grace.go` & `EmbyUserAccountExpired`:
-                // only accounts strictly before local today start (`expires_at < todayStart`)
-                // enter grace deduction; an expiry on today's local date (including exact
-                // `todayStart`) is still valid through today.
-                if exp_dt >= today_start_utc {
+                // bare `YYYY-MM-DD` dates are interpreted directly as local calendar dates;
+                // only accounts strictly before today's local date enter grace deduction.
+                if !hexgate_db::is_emby_account_expired(Some(&expires_at), false, now_local) {
                     continue;
                 }
                 if banned_set.contains(&uid) {
@@ -5379,13 +5403,11 @@ impl EconomyService {
                 if !fresh_enabled || fresh_never_expires {
                     continue;
                 }
-                let Some(fresh_exp_dt) = fresh_expires_at
-                    .as_deref()
-                    .and_then(hexgate_db::parse_compat_timestamp)
-                else {
-                    continue;
-                };
-                if fresh_exp_dt >= today_start_utc {
+                if !hexgate_db::is_emby_account_expired(
+                    fresh_expires_at.as_deref(),
+                    false,
+                    now_local,
+                ) {
                     continue;
                 }
                 if fresh_grace_days < cfg.max_grace_days && fresh_balance >= cfg.daily_grace_cost {
@@ -5403,20 +5425,99 @@ impl EconomyService {
                 }
 
                 // Grace exhausted or insufficient balance -> auto-ban on Emby & local DB
-                if let Some(ref client) = emby
-                    && client.set_user_disabled(&uid, true).await.is_err()
-                {
-                    sum.errors += 1;
-                    continue;
+                let mut disabled_remote = false;
+                if let Some(ref client) = emby {
+                    if client.set_user_disabled(&uid, true).await.is_err() {
+                        sum.errors += 1;
+                        continue;
+                    }
+                    disabled_remote = true;
                 }
                 let ban_msg = format!(
                     "会员到期且积分不足或已达最大宽限 {} 天，已自动封禁（可通过 /my 积分解封或 /pay 续费自动恢复）",
                     cfg.max_grace_days
                 );
                 let Ok(mut ban_tx) = self.store.begin_immediate().await else {
+                    if disabled_remote && let Some(ref client) = emby {
+                        let _ = client.set_user_disabled(&uid, false).await;
+                    }
                     sum.errors += 1;
                     continue;
                 };
+
+                // Wave 26 D5-P1-1: Re-verify account eligibility and active ban state inside
+                // `BEGIN IMMEDIATE` before committing `expired_grace_exhausted` + `enabled = 0`.
+                let tx_acct: Option<FreshGraceAccount> = match sqlx::query_as(
+                    r#"SELECT enabled, never_expires, expires_at, granules, grace_deducted_days
+                       FROM emby_user_accounts
+                       WHERE emby_user_id = ?"#,
+                )
+                .bind(&uid)
+                .fetch_optional(&mut *ban_tx)
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        drop(ban_tx);
+                        sum.errors += 1;
+                        continue;
+                    }
+                };
+                let tx_active_ban: Option<(String,)> = match sqlx::query_as(
+                    "SELECT reason FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 LIMIT 1",
+                )
+                .bind(&uid)
+                .fetch_optional(&mut *ban_tx)
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        drop(ban_tx);
+                        sum.errors += 1;
+                        continue;
+                    }
+                };
+
+                let Some((
+                    tx_enabled,
+                    tx_never_expires,
+                    tx_expires_at,
+                    tx_granules,
+                    tx_grace_days,
+                )) = tx_acct
+                else {
+                    drop(ban_tx);
+                    continue;
+                };
+
+                if tx_active_ban.is_some() {
+                    // Another ban became active concurrently; preserve it intact without touching Emby.
+                    drop(ban_tx);
+                    continue;
+                }
+
+                let still_expired = hexgate_db::is_emby_account_expired(
+                    tx_expires_at.as_deref(),
+                    false,
+                    now_local,
+                );
+                let still_exhausted =
+                    tx_grace_days >= cfg.max_grace_days || tx_granules < cfg.daily_grace_cost;
+
+                if !tx_enabled || tx_never_expires || !still_expired || !still_exhausted {
+                    drop(ban_tx);
+                    // Eligibility was lost concurrently (e.g., user renewed, upgraded to
+                    // never_expires, or topped up granules while remote disable was in flight).
+                    // Compensate remote Emby when local account remains enabled and unbanned.
+                    if tx_enabled
+                        && disabled_remote
+                        && let Some(ref client) = emby
+                    {
+                        let _ = client.set_user_disabled(&uid, false).await;
+                    }
+                    continue;
+                }
+
                 let upsert_res = sqlx::query(
                     r#"INSERT INTO emby_user_ban_states
                        (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at)
@@ -5454,9 +5555,9 @@ impl EconomyService {
                             sum.day30_banned.push(GraceAlertUser {
                                 emby_user_id: uid.clone(),
                                 emby_user_name: uname.clone(),
-                                grace_days: fresh_grace_days,
+                                grace_days: tx_grace_days,
                                 max_grace_days: cfg.max_grace_days,
-                                remaining_granules: fresh_balance,
+                                remaining_granules: tx_granules,
                                 reason: ban_msg,
                             });
                         } else {
@@ -5465,9 +5566,10 @@ impl EconomyService {
                     }
                     Ok(_) => {
                         // A concurrent active non-grace ban won the row; preserve it intact.
-                        let _ = ban_tx.commit().await;
+                        drop(ban_tx);
                     }
                     Err(_) => {
+                        drop(ban_tx);
                         sum.errors += 1;
                     }
                 }
@@ -6062,20 +6164,20 @@ fn local_date_string(dt: DateTime<Local>) -> String {
     dt.format("%Y-%m-%d").to_string()
 }
 
-fn local_day_start_utc(dt: DateTime<Local>) -> DateTime<Utc> {
-    let naive = dt.date_naive().and_time(NaiveTime::MIN);
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|| dt.with_timezone(&Utc))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use chrono::{NaiveDate, NaiveTime, TimeZone};
     use hexgate_db::Database;
+
+    fn local_day_start_utc(dt: DateTime<Local>) -> DateTime<Utc> {
+        let naive = dt.date_naive().and_time(NaiveTime::MIN);
+        Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|| dt.with_timezone(&Utc))
+    }
 
     #[tokio::test]
     async fn p2_12_grace_period_boundary_strictly_requires_expires_at_before_today_start() {
@@ -9584,5 +9686,327 @@ mod tests {
         );
 
         mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave26_d5_grace_worker_toctou_compensates_emby_when_renewed_mid_flight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let store_srv = store.clone();
+        let policy_calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_srv = policy_calls.clone();
+
+        let future_ts = (Utc::now() + ChronoDuration::days(30)).to_rfc3339();
+        let future_srv = future_ts.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = store_srv.clone();
+                let calls = calls_srv.clone();
+                let fut = future_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_part = header_end
+                        .map(|end| String::from_utf8_lossy(&raw[end..]).into_owned())
+                        .unwrap_or_default();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let uid = path
+                        .strip_prefix("/Users/")
+                        .and_then(|s| s.split('/').next())
+                        .and_then(|s| s.split('?').next())
+                        .unwrap_or("")
+                        .to_owned();
+                    let (status, body) =
+                        if first_line.starts_with("POST ") && path.contains("/Policy") {
+                            let is_disabled = serde_json::from_str::<serde_json::Value>(&body_part)
+                                .ok()
+                                .and_then(|v| v.get("IsDisabled").and_then(|b| b.as_bool()))
+                                .unwrap_or(false);
+                            calls.lock().unwrap().push((uid.clone(), is_disabled));
+                            if is_disabled {
+                                // Simulate concurrent state mutations arriving while remote
+                                // Emby disable is in flight (before ban_tx acquires lock).
+                                match uid.as_str() {
+                                    "u-mid-permanent" => {
+                                        let _ = sqlx::query(
+                                            "UPDATE emby_user_accounts SET never_expires = 1 WHERE emby_user_id = 'u-mid-permanent'",
+                                        )
+                                        .execute(st.pool())
+                                        .await;
+                                    }
+                                    "u-mid-renewed" => {
+                                        let _ = sqlx::query(
+                                            "UPDATE emby_user_accounts SET expires_at = ? WHERE emby_user_id = 'u-mid-renewed'",
+                                        )
+                                        .bind(&fut)
+                                        .execute(st.pool())
+                                        .await;
+                                    }
+                                    "u-mid-topup" => {
+                                        let _ = sqlx::query(
+                                            "UPDATE emby_user_accounts SET granules = 100 WHERE emby_user_id = 'u-mid-topup'",
+                                        )
+                                        .execute(st.pool())
+                                        .await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            ("204 No Content", "")
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"Id":"u-any","Policy":{"IsDisabled":false}}"#,
+                            )
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let eco = EconomyService::with_emby(
+            store.clone(),
+            EmbyConfig {
+                url: format!("http://{addr}"),
+                api_key: "test-key".into(),
+                ..Default::default()
+            },
+        );
+        let cfg = EconomySettings {
+            enabled: true,
+            daily_grace_cost: 15,
+            max_grace_days: 30,
+            ..Default::default()
+        };
+
+        // Pin `now_local` to 00:30 local time to also verify bare YYYY-MM-DD local calendar
+        // date parity (D1-P1-1): yesterday bare date is expired, today bare date is still valid.
+        let naive_now = NaiveDate::from_ymd_opt(2026, 12, 26)
+            .unwrap()
+            .and_hms_opt(0, 30, 0)
+            .unwrap();
+        let now_local = Local.from_local_datetime(&naive_now).earliest().unwrap();
+        let yesterday_bare = "2026-12-25";
+        let today_bare = "2026-12-26";
+
+        for uid in ["u-mid-permanent", "u-mid-renewed", "u-mid-topup"] {
+            eco.ensure_user_account(uid, uid).await.unwrap();
+            sqlx::query(
+                "UPDATE emby_user_accounts SET enabled = 1, never_expires = 0, expires_at = ?, granules = 0, grace_deducted_days = 0 WHERE emby_user_id = ?",
+            )
+            .bind(yesterday_bare)
+            .bind(uid)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        eco.ensure_user_account("u-today-bare", "today_bare")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET enabled = 1, never_expires = 0, expires_at = ?, granules = 0 WHERE emby_user_id = 'u-today-bare'",
+        )
+        .bind(today_bare)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let sum = eco
+            .run_grace_and_expiry_pass_at(&cfg, now_local)
+            .await
+            .unwrap();
+        assert_eq!(sum.expired_scanned, 3);
+        assert_eq!(sum.auto_banned, 0);
+        assert!(sum.day30_banned.is_empty());
+
+        for uid in ["u-mid-permanent", "u-mid-renewed", "u-mid-topup"] {
+            let (enabled,): (bool,) =
+                sqlx::query_as("SELECT enabled FROM emby_user_accounts WHERE emby_user_id = ?")
+                    .bind(uid)
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+            assert!(
+                enabled,
+                "{uid} must remain enabled after mid-flight eligibility change"
+            );
+            let active_ban: Option<(i64,)> = sqlx::query_as(
+                "SELECT 1 FROM emby_user_ban_states WHERE emby_user_id = ? AND active = 1 LIMIT 1",
+            )
+            .bind(uid)
+            .fetch_optional(store.pool())
+            .await
+            .unwrap();
+            assert!(
+                active_ban.is_none(),
+                "{uid} must not receive expired_grace_exhausted ban row"
+            );
+        }
+
+        let calls = policy_calls.lock().unwrap().clone();
+        for uid in ["u-mid-permanent", "u-mid-renewed", "u-mid-topup"] {
+            let uid_calls: Vec<bool> = calls
+                .iter()
+                .filter(|(u, _)| u == uid)
+                .map(|(_, d)| *d)
+                .collect();
+            assert_eq!(
+                uid_calls,
+                vec![true, false],
+                "{uid} must be immediately compensated with set_user_disabled(false)"
+            );
+        }
+        assert!(
+            !calls.iter().any(|(u, _)| u == "u-today-bare"),
+            "bare YYYY-MM-DD equal to local today must not trigger grace or disable"
+        );
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave26_d5_on_order_refunded_concurrent_partial_refunds_never_exceed_100_percent() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let eco = EconomyService::new(store.clone());
+
+        eco.ensure_user_account("u-buyer", "buyer").await.unwrap();
+        eco.ensure_user_account("u-inviter", "inviter")
+            .await
+            .unwrap();
+        eco.admin_airdrop(&["u-buyer".into(), "u-inviter".into()], 200, "seed", "admin")
+            .await
+            .unwrap();
+
+        // Seed inviter first-pay rebate tied to the exact order being refunded.
+        eco.adjust_granules(&AdjustGranulesRequest {
+            emby_user_id: "u-inviter".into(),
+            emby_user_name: "inviter".into(),
+            delta: 80,
+            tx_type: TX_TYPE_INVITE_REBATE.into(),
+            related_type: "payment_order".into(),
+            related_id: "ord-w26-conc".into(),
+            related_order_id: "ord-w26-conc".into(),
+            idempotency_key: "invite_rebate:ord-w26-conc".into(),
+            note: "首单返利".into(),
+            operator: "system".into(),
+            allow_clamp_to_zero: false,
+        })
+        .await
+        .unwrap();
+
+        let ev_partial_1 = OrderRefundedPointsEvent {
+            refund_id: "rf-w26-1".into(),
+            order_id: "ord-w26-conc".into(),
+            emby_user_id: "u-buyer".into(),
+            emby_user_name: "buyer".into(),
+            order_amount_cents: 1000,
+            refund_amount_cents: 600,
+            full_refund: false,
+            points_used: 100,
+            points_held: true,
+            cashback_granules: 60,
+        };
+        let ev_partial_2 = OrderRefundedPointsEvent {
+            refund_id: "rf-w26-2".into(),
+            ..ev_partial_1.clone()
+        };
+        let ev_full = OrderRefundedPointsEvent {
+            refund_id: "rf-w26-3".into(),
+            refund_amount_cents: 1000,
+            full_refund: true,
+            ..ev_partial_1.clone()
+        };
+
+        let (r1, r2, r3) = tokio::join!(
+            eco.on_order_refunded(&ev_partial_1),
+            eco.on_order_refunded(&ev_partial_2),
+            eco.on_order_refunded(&ev_full),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        r3.unwrap();
+
+        let total_pts_refunded: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount_granules), 0) FROM wallet_transactions WHERE type = ? AND related_order_id = 'ord-w26-conc'",
+        )
+        .bind(TX_TYPE_ORDER_POINTS_REFUND)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            total_pts_refunded, 100,
+            "concurrent partial + full refunds must never exceed 100% of points_used"
+        );
+
+        let total_cashback_clawed: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(ABS(amount_granules)), 0) FROM wallet_transactions WHERE type = ? AND related_order_id = 'ord-w26-conc'",
+        )
+        .bind(TX_TYPE_CASHBACK_CLAWBACK)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            total_cashback_clawed, 60,
+            "concurrent partial + full refunds must never exceed 100% of cashback_granules"
+        );
+
+        let total_invite_clawed: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(ABS(amount_granules)), 0) FROM wallet_transactions WHERE type = ? AND related_order_id = 'ord-w26-conc'",
+        )
+        .bind(TX_TYPE_INVITE_REBATE_CLAWBACK)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            total_invite_clawed, 80,
+            "concurrent partial + full refunds must never exceed 100% of inviter rebate"
+        );
+
+        assert_eq!(eco.get_user_balance("u-buyer").await.unwrap(), 240);
+        assert_eq!(eco.get_user_balance("u-inviter").await.unwrap(), 200);
     }
 }

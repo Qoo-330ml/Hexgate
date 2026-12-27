@@ -129,6 +129,80 @@ pub fn is_timestamp_due(raw_ts: &str, now: DateTime<Utc>) -> bool {
     parse_compat_timestamp(raw_ts).is_some_and(|dt| dt <= now)
 }
 
+/// Resolve an Emby account's expiry date as a calendar `NaiveDate` in timezone `tz`.
+/// Bare `YYYY-MM-DD` dates are interpreted directly as calendar dates in `tz` (matching Go
+/// `time.ParseInLocation("2006-01-02", raw, time.Local)`) rather than UTC `23:59:59Z`, avoiding
+/// a +1 day drift on UTC+ hosts (e.g. `Asia/Shanghai`).
+pub fn emby_account_expiry_date_in_tz<Tz: chrono::TimeZone>(
+    expires_at: Option<&str>,
+    tz: &Tz,
+) -> Option<NaiveDate> {
+    let raw = expires_at.map(str::trim).filter(|s| !s.is_empty())?;
+    if raw.len() == 10
+        && raw.as_bytes()[4] == b'-'
+        && raw.as_bytes()[7] == b'-'
+        && let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+    {
+        return Some(date);
+    }
+    parse_compat_timestamp(raw).map(|dt| dt.with_timezone(tz).date_naive())
+}
+
+/// Timezone-parameterized Emby account expiry check matching Go `EmbyUserAccountExpired`:
+/// an account expiring today remains valid for the full calendar day; it expires only once
+/// `expiry_date < today` in `now.timezone()`.
+pub fn is_emby_account_expired_in_tz<Tz: chrono::TimeZone>(
+    expires_at: Option<&str>,
+    never_expires: bool,
+    now: DateTime<Tz>,
+) -> bool {
+    if never_expires {
+        return false;
+    }
+    let Some(exp_date) = emby_account_expiry_date_in_tz(expires_at, &now.timezone()) else {
+        return false;
+    };
+    exp_date < now.date_naive()
+}
+
+/// Local-timezone Emby account expiry check shared across 302 auth, Admin UI, `/api/my/me`,
+/// and `GraceWorker`.
+pub fn is_emby_account_expired(
+    expires_at: Option<&str>,
+    never_expires: bool,
+    now_local: DateTime<chrono::Local>,
+) -> bool {
+    is_emby_account_expired_in_tz(expires_at, never_expires, now_local)
+}
+
+/// Inclusive calendar days remaining in `now.timezone()` (today = 1, tomorrow = 2, expired/never = 0).
+pub fn emby_account_days_left_in_tz<Tz: chrono::TimeZone>(
+    expires_at: Option<&str>,
+    never_expires: bool,
+    now: DateTime<Tz>,
+) -> i64 {
+    if never_expires {
+        return 0;
+    }
+    let Some(exp_date) = emby_account_expiry_date_in_tz(expires_at, &now.timezone()) else {
+        return 0;
+    };
+    let today = now.date_naive();
+    if exp_date < today {
+        return 0;
+    }
+    (exp_date - today).num_days() + 1
+}
+
+/// Local-timezone inclusive calendar days remaining for `/api/my/me`.
+pub fn emby_account_days_left(
+    expires_at: Option<&str>,
+    never_expires: bool,
+    now_local: DateTime<chrono::Local>,
+) -> i64 {
+    emby_account_days_left_in_tz(expires_at, never_expires, now_local)
+}
+
 // =============================================================================
 // SQLite Busy Retry with Equal-Jitter Exponential Backoff (Go busy_retry.go)
 // =============================================================================
@@ -4725,5 +4799,42 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(bf_ts, "2026-06-01T04:00:00+00:00");
+    }
+
+    #[test]
+    fn wave26_d1_emby_expiry_bare_date_matches_local_calendar_in_utc_plus_8() {
+        use chrono::{FixedOffset, TimeZone};
+        let tz8 = FixedOffset::east_opt(8 * 3600).unwrap();
+        // 2026-12-27 01:00:00 +08:00 (where 2026-12-26T23:59:59Z would falsely be 2026-12-27 07:59:59 +08!)
+        let now_plus8 = tz8.with_ymd_and_hms(2026, 12, 27, 1, 0, 0).unwrap();
+
+        assert!(
+            is_emby_account_expired_in_tz(Some("2026-12-26"), false, now_plus8),
+            "yesterday bare YYYY-MM-DD must already be expired at 01:00 +08:00"
+        );
+        assert_eq!(
+            emby_account_days_left_in_tz(Some("2026-12-26"), false, now_plus8),
+            0
+        );
+        assert!(
+            !is_emby_account_expired_in_tz(Some("2026-12-27"), false, now_plus8),
+            "today bare YYYY-MM-DD must remain active all day"
+        );
+        assert_eq!(
+            emby_account_days_left_in_tz(Some("2026-12-27"), false, now_plus8),
+            1
+        );
+        assert_eq!(
+            emby_account_days_left_in_tz(Some("2026-12-28"), false, now_plus8),
+            2
+        );
+        assert!(
+            !is_emby_account_expired_in_tz(Some("2026-12-26"), true, now_plus8),
+            "never_expires must override expiry date"
+        );
+        assert_eq!(
+            emby_account_days_left_in_tz(Some("2026-12-28"), true, now_plus8),
+            0
+        );
     }
 }

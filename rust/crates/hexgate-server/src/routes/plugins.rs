@@ -274,6 +274,35 @@ fn infer_plugin_category(plugin_type: &str) -> &'static str {
     }
 }
 
+fn resolve_plugin_category(state: &AppState, plugin_type: &str) -> String {
+    let norm = normalize_plugin_type(plugin_type);
+    if let Some(cat) = state.plugin_host.resolve_external_category(&norm) {
+        let cat_norm = cat.trim().to_ascii_lowercase();
+        if matches!(cat_norm.as_str(), "storage" | "source" | "downloader") {
+            return cat_norm;
+        }
+    }
+    let trimmed = plugin_type.trim();
+    if !trimmed.is_empty()
+        && trimmed != norm
+        && let Some(cat) = state.plugin_host.resolve_external_category(trimmed)
+    {
+        let cat_norm = cat.trim().to_ascii_lowercase();
+        if matches!(cat_norm.as_str(), "storage" | "source" | "downloader") {
+            return cat_norm;
+        }
+    }
+    infer_plugin_category(plugin_type).to_owned()
+}
+
+fn effective_instance_category(state: &AppState, inst: &PluginInstanceConfig) -> String {
+    let explicit = inst.category.trim().to_ascii_lowercase();
+    if matches!(explicit.as_str(), "storage" | "source" | "downloader") {
+        return explicit;
+    }
+    resolve_plugin_category(state, &inst.plugin_type)
+}
+
 fn wrap_plugin_descriptor(mut manifest: Value, aliases: &[&str]) -> Value {
     let id = manifest
         .get("id")
@@ -1411,19 +1440,14 @@ async fn list_plugins(
         .instances
         .iter()
         .zip(masked.plugins.instances)
-        .filter(|(raw_inst, _)| {
-            if !use_filter {
-                return true;
+        .filter_map(|(raw_inst, masked_inst)| {
+            let effective_cat = effective_instance_category(&state, raw_inst);
+            if use_filter && !effective_cat.eq_ignore_ascii_case(&filter_cat) {
+                return None;
             }
-            let cat = if raw_inst.category.trim().is_empty() {
-                infer_plugin_category(&raw_inst.plugin_type)
-            } else {
-                raw_inst.category.trim()
-            };
-            cat.eq_ignore_ascii_case(&filter_cat)
-        })
-        .map(|(raw_inst, masked_inst)| {
-            mask_plugin_instance_with_bullets(&state, raw_inst, masked_inst)
+            let mut out = mask_plugin_instance_with_bullets(&state, raw_inst, masked_inst);
+            out.category = effective_cat;
+            Some(out)
         })
         .collect();
 
@@ -1602,8 +1626,9 @@ async fn create_plugin_instance(
     if inst.name.trim().is_empty() {
         inst.name = inst.id.clone();
     }
-    if inst.category.trim().is_empty() {
-        inst.category = infer_plugin_category(&inst.plugin_type).to_owned();
+    let raw_cat = inst.category.trim();
+    if raw_cat.is_empty() || raw_cat.eq_ignore_ascii_case("other") {
+        inst.category = resolve_plugin_category(&state, &inst.plugin_type);
     }
 
     let old_cfg = state.config.read().clone();
@@ -1681,8 +1706,9 @@ async fn update_plugin_instance(
     if inst.name.trim().is_empty() {
         inst.name = slot.name.clone();
     }
-    if inst.category.trim().is_empty() {
-        inst.category = infer_plugin_category(&inst.plugin_type).to_owned();
+    let raw_cat = inst.category.trim();
+    if raw_cat.is_empty() || raw_cat.eq_ignore_ascii_case("other") {
+        inst.category = resolve_plugin_category(&state, &inst.plugin_type);
     }
     restore_plugin_instance_secrets_keep_empty(&state, &mut inst, slot);
     if inst.plugin_type == "pt" {
@@ -2046,7 +2072,7 @@ async fn build_form_options_response(state: &AppState, plugin_id: &str, field: &
         .plugins
         .instances
         .iter()
-        .filter(|i| infer_plugin_category(&i.plugin_type) == "storage")
+        .filter(|i| effective_instance_category(state, i) == "storage")
     {
         if !storages
             .iter()
@@ -2065,7 +2091,7 @@ async fn build_form_options_response(state: &AppState, plugin_id: &str, field: &
         .plugins
         .instances
         .iter()
-        .filter(|i| infer_plugin_category(&i.plugin_type) == "downloader")
+        .filter(|i| effective_instance_category(state, i) == "downloader")
         .map(|i| {
             json!({
                 "value": i.id,
@@ -2080,7 +2106,7 @@ async fn build_form_options_response(state: &AppState, plugin_id: &str, field: &
         .plugins
         .instances
         .iter()
-        .filter(|i| infer_plugin_category(&i.plugin_type) == "source")
+        .filter(|i| effective_instance_category(state, i) == "source")
         .map(|i| {
             json!({
                 "value": i.id,
@@ -4879,11 +4905,7 @@ fn inject_system_proxy_into_action_params(state: &AppState, plugin_id: &str, par
     if sys_proxy.is_empty() {
         return;
     }
-    let is_source = state
-        .plugin_host
-        .resolve_external_category(plugin_id)
-        .is_some_and(|c| c.eq_ignore_ascii_case("source"))
-        || infer_plugin_category(plugin_id) == "source";
+    let is_source = resolve_plugin_category(state, plugin_id) == "source";
     if !is_source {
         return;
     }
@@ -15696,5 +15718,183 @@ srv.serve_forever()
         let mut local_params = json!({ "base_url": "http://127.0.0.1:9117" });
         inject_system_proxy_into_action_params(&state, "extsrc", &mut local_params);
         assert!(local_params.get("proxy_url").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wave26_d4_external_uds_plugin_category_resolved_in_crud_list_and_form_options() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base_tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(&base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = crate::routes::build_router(state.clone());
+        let tok = crate::auth::issue_admin_token(&state.jwt_secret(), "admin").unwrap();
+
+        let sources_dir = state.data_dir().join("plugins").join("sources");
+        let downloaders_dir = state.data_dir().join("plugins").join("downloaders");
+        std::fs::create_dir_all(&sources_dir).unwrap();
+        std::fs::create_dir_all(&downloaders_dir).unwrap();
+
+        let src_bin = sources_dir.join("hexgate-source-extsrc");
+        std::fs::write(&src_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&src_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dl_bin = downloaders_dir.join("hexgate-downloader-extdl");
+        std::fs::write(&dl_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&dl_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. POST with plugin_type "extsrc" and omitted category persists category == "source".
+        let (st_src, _, raw_src) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/extsrc/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "extsrc-1",
+                "name": "External Source 1",
+                "plugin_type": "extsrc",
+                "enabled": true
+            })),
+        )
+        .await;
+        assert_eq!(st_src, StatusCode::OK, "raw_src={raw_src}");
+        let body_src: Value = serde_json::from_str(&raw_src).unwrap();
+        assert_eq!(body_src["instance"]["category"], "source", "body_src={body_src}");
+        {
+            let cfg = state.config.read();
+            let saved = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "extsrc-1")
+                .expect("extsrc-1 persisted");
+            assert_eq!(saved.category, "source");
+        }
+
+        // Also verify PUT update with category "OTHER" resolves back to "source".
+        let (st_upd, _, raw_upd) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/extsrc/instances/extsrc-1",
+            Some(&tok),
+            Some(json!({
+                "name": "External Source 1 Updated",
+                "plugin_type": "extsrc",
+                "category": "OTHER",
+                "enabled": true
+            })),
+        )
+        .await;
+        assert_eq!(st_upd, StatusCode::OK, "raw_upd={raw_upd}");
+        let body_upd: Value = serde_json::from_str(&raw_upd).unwrap();
+        assert_eq!(body_upd["instance"]["category"], "source", "body_upd={body_upd}");
+
+        // 2. POST with plugin_type "extdl" and category "other" persists category == "downloader".
+        let (st_dl, _, raw_dl) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/extdl/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "extdl-1",
+                "name": "External Downloader 1",
+                "plugin_type": "extdl",
+                "category": "other",
+                "enabled": true
+            })),
+        )
+        .await;
+        assert_eq!(st_dl, StatusCode::OK, "raw_dl={raw_dl}");
+        let body_dl: Value = serde_json::from_str(&raw_dl).unwrap();
+        assert_eq!(body_dl["instance"]["category"], "downloader", "body_dl={body_dl}");
+        {
+            let cfg = state.config.read();
+            let saved = cfg
+                .plugins
+                .instances
+                .iter()
+                .find(|i| i.id == "extdl-1")
+                .expect("extdl-1 persisted");
+            assert_eq!(saved.category, "downloader");
+        }
+
+        // 3. GET /api/plugins?category=source includes "extsrc" and ?category=downloader includes "extdl".
+        let (st_list_src, _, raw_list_src) = send_req(
+            &app,
+            "GET",
+            "/api/plugins?category=source",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_list_src, StatusCode::OK, "raw_list_src={raw_list_src}");
+        let body_list_src: Value = serde_json::from_str(&raw_list_src).unwrap();
+        let src_instances = body_list_src["instances"].as_array().unwrap();
+        assert!(
+            src_instances.iter().any(|i| i["id"] == "extsrc-1" && i["category"] == "source"),
+            "extsrc-1 must appear in ?category=source: {body_list_src}"
+        );
+        assert!(
+            !src_instances.iter().any(|i| i["id"] == "extdl-1"),
+            "extdl-1 must not appear in ?category=source: {body_list_src}"
+        );
+
+        let (st_list_dl, _, raw_list_dl) = send_req(
+            &app,
+            "GET",
+            "/api/plugins?category=downloader",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_list_dl, StatusCode::OK, "raw_list_dl={raw_list_dl}");
+        let body_list_dl: Value = serde_json::from_str(&raw_list_dl).unwrap();
+        let dl_instances = body_list_dl["instances"].as_array().unwrap();
+        assert!(
+            dl_instances.iter().any(|i| i["id"] == "extdl-1" && i["category"] == "downloader"),
+            "extdl-1 must appear in ?category=downloader: {body_list_dl}"
+        );
+        assert!(
+            !dl_instances.iter().any(|i| i["id"] == "extsrc-1"),
+            "extsrc-1 must not appear in ?category=downloader: {body_list_dl}"
+        );
+
+        // 4. GET /api/plugins/form-options includes "extsrc" in sources and "extdl" in downloaders.
+        let (st_opts, _, raw_opts) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/form-options",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_opts, StatusCode::OK, "raw_opts={raw_opts}");
+        let body_opts: Value = serde_json::from_str(&raw_opts).unwrap();
+        let sources_opts = body_opts["data"]["sources"].as_array().unwrap();
+        let downloaders_opts = body_opts["data"]["downloaders"].as_array().unwrap();
+        let storages_opts = body_opts["data"]["storages"].as_array().unwrap();
+        assert!(
+            sources_opts
+                .iter()
+                .any(|o| o["value"] == "extsrc-1" && o["plugin_type"] == "extsrc"),
+            "extsrc-1 must appear in form-options sources: {body_opts}"
+        );
+        assert!(
+            downloaders_opts
+                .iter()
+                .any(|o| o["value"] == "extdl-1" && o["plugin_type"] == "extdl"),
+            "extdl-1 must appear in form-options downloaders: {body_opts}"
+        );
+        assert!(
+            !storages_opts
+                .iter()
+                .any(|o| o["value"] == "extsrc-1" || o["value"] == "extdl-1"),
+            "external source/downloader must not appear in form-options storages: {body_opts}"
+        );
     }
 }

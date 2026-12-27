@@ -2626,33 +2626,49 @@ async fn emby_webhook_event(
     if is_library_new_event(&event_name) {
         let mut recorded_inline = false;
         if let Some(meta) = extract_segment_meta_from_webhook(&val)
-            && meta.tmdb_id > 0
             && meta.season_number > 0
             && meta.episode_number > 0
         {
-            let now_iso = Utc::now().to_rfc3339();
-            let row = EmbyShadowEpisodeRow {
-                id: 0,
-                item_id: meta.item_id,
-                series_id: meta.series_id,
-                series_name: meta.series_name,
-                tmdb_id: meta.tmdb_id,
-                season_number: meta.season_number,
-                episode_number: meta.episode_number,
-                path: emby_path.clone(),
-                emby_date_created: Some(now_iso.clone()),
-                emby_date_last_saved: Some(now_iso.clone()),
-                seen_at: now_iso.clone(),
-                created_at: now_iso.clone(),
-                updated_at: now_iso,
+            let resolved_series_id = if !meta.series_id.trim().is_empty() {
+                meta.series_id.trim().to_owned()
+            } else {
+                first_nested_str(
+                    &val,
+                    &[
+                        "/Item/SeriesId",
+                        "/NowPlayingItem/SeriesId",
+                        "/Session/NowPlayingItem/SeriesId",
+                        "/SeriesId",
+                    ],
+                )
             };
-            if state
-                .store
-                .upsert_emby_shadow_episodes_batch(&[row])
-                .await
-                .is_ok()
-            {
-                recorded_inline = true;
+            let series_tmdb_id =
+                resolve_parent_series_tmdb_id(&state, &emby_cfg, &resolved_series_id).await;
+            if series_tmdb_id > 0 {
+                let now_iso = Utc::now().to_rfc3339();
+                let row = EmbyShadowEpisodeRow {
+                    id: 0,
+                    item_id: meta.item_id,
+                    series_id: resolved_series_id,
+                    series_name: meta.series_name,
+                    tmdb_id: series_tmdb_id,
+                    season_number: meta.season_number,
+                    episode_number: meta.episode_number,
+                    path: emby_path.clone(),
+                    emby_date_created: Some(now_iso.clone()),
+                    emby_date_last_saved: Some(now_iso.clone()),
+                    seen_at: now_iso.clone(),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso,
+                };
+                if state
+                    .store
+                    .upsert_emby_shadow_episodes_batch(&[row])
+                    .await
+                    .is_ok()
+                {
+                    recorded_inline = true;
+                }
             }
         } else if item_type.eq_ignore_ascii_case("movie") && !item_id.is_empty() {
             let movie_tmdb = first_nested_i64(
@@ -3934,7 +3950,6 @@ struct RawShadowEpisodeItem {
     index_number_end: i64,
     path: String,
     media_source_paths: Vec<String>,
-    provider_ids: HashMap<String, String>,
     date_created: Option<String>,
     date_last_saved: Option<String>,
 }
@@ -4089,7 +4104,6 @@ fn parse_shadow_episode_value(it: &Value) -> Option<RawShadowEpisodeItem> {
             .trim()
             .to_owned(),
         media_source_paths: extract_media_source_paths(it),
-        provider_ids: extract_provider_ids(it),
         date_created: normalize_emby_iso_opt(it.get("DateCreated").and_then(Value::as_str)),
         date_last_saved: normalize_emby_iso_opt(it.get("DateLastSaved").and_then(Value::as_str)),
     })
@@ -4199,6 +4213,38 @@ async fn fetch_emby_shadow_movies_paged(
         }
     }
     Ok(out)
+}
+
+/// Resolve the parent Series TMDB ID for an Episode webhook without ever falling back to the
+/// episode's own `ProviderIds.Tmdb`.
+async fn resolve_parent_series_tmdb_id(
+    state: &AppState,
+    emby_cfg: &EmbyConfig,
+    series_id: &str,
+) -> i64 {
+    let sid = series_id.trim();
+    if sid.is_empty() {
+        return 0;
+    }
+    if let Ok(Some(tmdb_id)) = sqlx::query_scalar::<_, i64>(
+        "SELECT tmdb_id FROM emby_shadow_episodes WHERE series_id = ? AND tmdb_id > 0 LIMIT 1",
+    )
+    .bind(sid)
+    .fetch_optional(state.store.pool())
+    .await
+        && tmdb_id > 0
+    {
+        return tmdb_id;
+    }
+    if !emby_cfg.url.trim().is_empty()
+        && !emby_cfg.api_key.trim().is_empty()
+        && let Some(client) = EmbyHttpClient::from_config(emby_cfg)
+        && let Ok(fetched) = client.fetch_items_provider_ids(&[sid.to_owned()]).await
+        && let Some(pids) = fetched.get(sid)
+    {
+        return parse_i64_safe(&provider_id_ignore_case(pids, "Tmdb"));
+    }
+    0
 }
 
 pub(crate) async fn sync_emby_shadow_episodes_parity(
@@ -4360,15 +4406,11 @@ async fn sync_emby_shadow_episodes_parity_locked(
             .get(ep.series_id.trim())
             .cloned()
             .unwrap_or((0, String::new()));
-        let tmdb_id = if series_tmdb_id > 0 {
-            series_tmdb_id
-        } else {
-            parse_i64_safe(&provider_id_ignore_case(&ep.provider_ids, "Tmdb"))
-        };
-        if tmdb_id <= 0 {
+        if series_tmdb_id <= 0 {
             skipped_no_tmdb += span;
             continue;
         }
+        let tmdb_id = series_tmdb_id;
         let series_name = if !ep.series_name.trim().is_empty() {
             ep.series_name.clone()
         } else {
@@ -12014,6 +12056,279 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "immediate delete must invalidate filemanager remote_dir_cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave26_d1_shadow_episodes_never_polluted_with_episode_tmdb_id() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.system.webhook_api_key = "wk-w26-shadow".into();
+        }
+        let app = build_router(state.clone());
+
+        // 1. Webhook inline resolution via existing shadow row (Emby not configured):
+        //    must reuse parent Series TMDB 1396 and NEVER insert episode TMDB 999888.
+        let now_iso = Utc::now().to_rfc3339();
+        state
+            .store
+            .upsert_emby_shadow_episodes_batch(&[EmbyShadowEpisodeRow {
+                id: 0,
+                item_id: "ep-cached-s01e01".into(),
+                series_id: "ser-cached".into(),
+                series_name: "Cached Show".into(),
+                tmdb_id: 1396,
+                season_number: 1,
+                episode_number: 1,
+                path: "/media/TV/Cached/S01E01.mkv".into(),
+                emby_date_created: Some(now_iso.clone()),
+                emby_date_last_saved: Some(now_iso.clone()),
+                seen_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+            }])
+            .await
+            .unwrap();
+
+        let (st1, _) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-w26-shadow",
+            None,
+            Some(json!({
+                "Event": "library.new",
+                "Item": {
+                    "Id": "ep-cached-s01e02",
+                    "Name": "Episode 2",
+                    "Type": "Episode",
+                    "SeriesId": "ser-cached",
+                    "SeriesName": "Cached Show",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 2,
+                    "Path": "/media/TV/Cached/S01E02.mkv",
+                    "ProviderIds": { "Tmdb": "999888" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+
+        let polluted_cached: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM emby_shadow_episodes WHERE tmdb_id = 999888",
+        )
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            polluted_cached.0, 0,
+            "episode-level TMDB ID 999888 must never be inserted into emby_shadow_episodes"
+        );
+        let cached_ep2: Option<(i64,)> = sqlx::query_as(
+            "SELECT tmdb_id FROM emby_shadow_episodes WHERE item_id = 'ep-cached-s01e02'",
+        )
+        .fetch_optional(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            cached_ep2,
+            Some((1396,)),
+            "webhook must resolve parent Series TMDB ID from existing shadow row"
+        );
+
+        // 2. Webhook inline resolution via mock Emby `/Items?Ids=ser-1&Fields=ProviderIds`
+        //    and full shadow sync skipping an episode whose parent Series has no TMDB ID.
+        let items_handler = |Query(q): Query<HashMap<String, String>>| async move {
+            let ids = q.get("Ids").cloned().unwrap_or_default();
+            if !ids.is_empty() {
+                let mut items = Vec::new();
+                for raw_id in ids.split(',').map(str::trim) {
+                    if raw_id == "ser-1" {
+                        items.push(json!({
+                            "Id": "ser-1",
+                            "Type": "Series",
+                            "Name": "Parent Series One",
+                            "ProviderIds": { "Tmdb": "2468" }
+                        }));
+                    } else if raw_id == "ser-notmdb" {
+                        items.push(json!({
+                            "Id": "ser-notmdb",
+                            "Type": "Series",
+                            "Name": "No TMDB Series",
+                            "ProviderIds": {}
+                        }));
+                    }
+                }
+                return Json(json!({
+                    "TotalRecordCount": items.len(),
+                    "Items": items
+                }));
+            }
+            let types = q.get("IncludeItemTypes").cloned().unwrap_or_default();
+            if types.eq_ignore_ascii_case("Series") {
+                Json(json!({
+                    "TotalRecordCount": 2,
+                    "Items": [
+                        {
+                            "Id": "ser-1",
+                            "Name": "Parent Series One",
+                            "ProviderIds": { "Tmdb": "2468" }
+                        },
+                        {
+                            "Id": "ser-notmdb",
+                            "Name": "No TMDB Series",
+                            "ProviderIds": {}
+                        }
+                    ]
+                }))
+            } else if types.eq_ignore_ascii_case("Episode") {
+                Json(json!({
+                    "TotalRecordCount": 2,
+                    "Items": [
+                        {
+                            "Id": "ep-sync-ser1",
+                            "Name": "S01E01",
+                            "SeriesId": "ser-1",
+                            "SeriesName": "Parent Series One",
+                            "ParentIndexNumber": 1,
+                            "IndexNumber": 1,
+                            "Path": "/media/TV/Ser1/S01E01.mkv",
+                            "ProviderIds": { "Tmdb": "777666" },
+                            "DateCreated": "2026-12-26T00:00:00Z",
+                            "DateLastSaved": "2026-12-26T00:00:00Z"
+                        },
+                        {
+                            "Id": "ep-sync-notmdb",
+                            "Name": "Orphan Ep",
+                            "SeriesId": "ser-notmdb",
+                            "SeriesName": "No TMDB Series",
+                            "ParentIndexNumber": 1,
+                            "IndexNumber": 1,
+                            "Path": "/media/TV/NoTmdb/S01E01.mkv",
+                            "ProviderIds": { "Tmdb": "888777" },
+                            "DateCreated": "2026-12-26T00:00:00Z",
+                            "DateLastSaved": "2026-12-26T00:00:00Z"
+                        }
+                    ]
+                }))
+            } else {
+                Json(json!({ "TotalRecordCount": 0, "Items": [] }))
+            }
+        };
+        let mock_emby = Router::new()
+            .route("/Items", get(items_handler))
+            .route("/emby/Items", get(items_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_emby).await;
+        });
+
+        // Mark shadow sync state as previously synced so the webhook's spawned incremental sync
+        // does not trigger a full prune before our inline assertions complete.
+        state
+            .store
+            .set_emby_shadow_sync_state(SHADOW_SYNC_STATE_NAME, &now_iso)
+            .await
+            .unwrap();
+        {
+            let mut cfg = state.config.write();
+            cfg.emby.url = format!("http://{addr}");
+            cfg.emby.api_key = "emby-k".into();
+        }
+
+        let (st2, _) = send_json(
+            &app,
+            "POST",
+            "/api/emby/event?api_key=wk-w26-shadow",
+            None,
+            Some(json!({
+                "Event": "library.new",
+                "Item": {
+                    "Id": "ep-ser1-s01e05",
+                    "Name": "Episode 5",
+                    "Type": "Episode",
+                    "SeriesId": "ser-1",
+                    "SeriesName": "Parent Series One",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 5,
+                    "Path": "/media/TV/Ser1/S01E05.mkv",
+                    "ProviderIds": { "Tmdb": "999888" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+
+        let polluted_wh: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM emby_shadow_episodes WHERE tmdb_id = 999888",
+        )
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            polluted_wh.0, 0,
+            "webhook must NOT insert episode TMDB ID 999888 into emby_shadow_episodes"
+        );
+        let resolved_ep5: Option<(i64,)> = sqlx::query_as(
+            "SELECT tmdb_id FROM emby_shadow_episodes WHERE item_id = 'ep-ser1-s01e05'",
+        )
+        .fetch_optional(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            resolved_ep5,
+            Some((2468,)),
+            "webhook must resolve parent Series TMDB ID 2468 via Emby /Items?Ids=ser-1"
+        );
+
+        // 3. Full shadow sync must skip `ep-sync-notmdb` even though it carries `ProviderIds.Tmdb = "888777"`.
+        let mut sync_res = None;
+        for _ in 0..100 {
+            match sync_emby_shadow_episodes_parity(&state, true).await {
+                Ok(res) => {
+                    sync_res = Some(res);
+                    break;
+                }
+                Err(e) if e.contains("正在同步中") => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("sync_emby_shadow_episodes_parity failed: {e}"),
+            }
+        }
+        let res = sync_res.expect("shadow sync should complete within retry window");
+        assert!(
+            res.skipped_no_tmdb >= 1,
+            "episode whose parent Series lacks TMDB ID must be skipped: {res:?}"
+        );
+
+        let ep_ser1_row: Option<(i64,)> = sqlx::query_as(
+            "SELECT tmdb_id FROM emby_shadow_episodes WHERE item_id = 'ep-sync-ser1'",
+        )
+        .fetch_optional(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            ep_ser1_row,
+            Some((2468,)),
+            "full sync must store parent Series TMDB ID 2468 rather than episode TMDB 777666"
+        );
+
+        let ep_notmdb_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM emby_shadow_episodes WHERE item_id = 'ep-sync-notmdb' OR tmdb_id = 888777",
+        )
+        .fetch_one(state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            ep_notmdb_count.0, 0,
+            "full sync must NEVER fall back to episode-level TMDB ID 888777"
         );
     }
 }

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use hexgate_core::{
     normalize_cloud_path, normalize_dir_rule_list, normalize_ext_list,
     normalize_rapid_cooldown_minutes, EventBus, HexError, Result, StorageDriver, UploadOutcome,
-    UploadTaskConfig, UPLOAD_RAPID_COOLDOWN_DEFERRED, UPLOAD_RAPID_COOLDOWN_IMMEDIATE,
+    UploadTaskConfig, VfsKind, UPLOAD_RAPID_COOLDOWN_DEFERRED, UPLOAD_RAPID_COOLDOWN_IMMEDIATE,
     UPLOAD_RAPID_COOLDOWN_RAPID_ONLY,
 };
 use hexgate_db::{Store, UploadRecordRow};
@@ -3678,6 +3678,24 @@ fn is_fatal_cloud_err(e: &HexError) -> bool {
         )
 }
 
+async fn resolve_driver_root_id(driver: &dyn StorageDriver) -> Result<String> {
+    match driver.kind() {
+        VfsKind::WebDav | VfsKind::OpenList | VfsKind::Local => Ok("/".to_owned()),
+        VfsKind::P115 | VfsKind::P115Open => Ok("0".to_owned()),
+        VfsKind::Pan123 | VfsKind::Alipan | VfsKind::Cloud189 | VfsKind::Guangya => {
+            let dir = driver.get_dir_by_path("/").await?;
+            let id = dir.id.trim();
+            if id.is_empty() {
+                return Err(HexError::NotFound(format!(
+                    "storage driver {} returned empty root directory id for '/'",
+                    driver.kind().as_str()
+                )));
+            }
+            Ok(id.to_owned())
+        }
+    }
+}
+
 /// Ensure `remote_path` exists and return `(dir_id, created_now)`.
 /// Once an ancestor directory is created via `mkdir`, skips guaranteed-miss `get_dir_by_path`
 /// probes for all child segments and propagates rate-limit/risk/auth errors immediately.
@@ -3691,8 +3709,9 @@ async fn ensure_remote_dir(
         return Ok((id.clone(), false));
     }
     if norm == "/" {
-        cache.insert("/".into(), "0".into());
-        return Ok(("0".into(), false));
+        let root_id = resolve_driver_root_id(driver.as_ref()).await?;
+        cache.insert("/".into(), root_id.clone());
+        return Ok((root_id, false));
     }
     match driver.get_dir_by_path(&norm).await {
         Ok(existing) => {
@@ -3702,7 +3721,13 @@ async fn ensure_remote_dir(
         Err(e) if is_fatal_cloud_err(&e) => return Err(e),
         Err(_) => {}
     }
-    let mut cur_id = "0".to_owned();
+    let mut cur_id = if let Some(root_id) = cache.get("/") {
+        root_id.clone()
+    } else {
+        let root_id = resolve_driver_root_id(driver.as_ref()).await?;
+        cache.insert("/".into(), root_id.clone());
+        root_id
+    };
     let mut built = String::new();
     let mut created_any = false;
     for seg in norm
@@ -5437,5 +5462,150 @@ mod tests {
         assert_eq!(events[1].task_index, 4);
         assert!(!events[1].ephemeral);
         assert_eq!(events[1].uploaded_files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wave26_d2_ensure_remote_dir_resolves_non115_root_ids() {
+        struct RootAwareMockDriver {
+            kind: VfsKind,
+            root_id: Option<String>,
+            mkdir_calls: Mutex<Vec<(String, String)>>,
+        }
+
+        #[async_trait]
+        impl StorageDriver for RootAwareMockDriver {
+            fn kind(&self) -> VfsKind {
+                self.kind
+            }
+            fn account_name(&self) -> &str {
+                "root-aware-mock"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                if normalize_cloud_path(path) == "/"
+                    && let Some(root_id) = &self.root_id
+                {
+                    return Ok(VfsFile {
+                        id: root_id.clone(),
+                        name: "/".into(),
+                        path: "/".into(),
+                        is_dir: true,
+                        ..Default::default()
+                    });
+                }
+                Err(HexError::NotFound(path.to_owned()))
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn list_flat_tree(
+                &self,
+                _d: &str,
+                _r: &str,
+                _t: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                unreachable!()
+            }
+            async fn mkdir(&self, parent_id: &str, name: &str) -> Result<String> {
+                self.mkdir_calls
+                    .lock()
+                    .unwrap()
+                    .push((parent_id.to_owned(), name.to_owned()));
+                if matches!(self.kind, VfsKind::WebDav | VfsKind::OpenList | VfsKind::Local) {
+                    if parent_id == "/" {
+                        Ok(format!("/{name}"))
+                    } else {
+                        Ok(format!("{parent_id}/{name}"))
+                    }
+                } else {
+                    Ok(format!("id:{parent_id}:{name}"))
+                }
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(
+                &self,
+                _local_path: &Path,
+                _remote_dir_id: &str,
+                _remote_name: &str,
+            ) -> Result<UploadOutcome> {
+                unreachable!()
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        // 1. Path-based driver (WebDav): root is "/" (never "0"), nested mkdir starts at "/"
+        let webdav_raw = Arc::new(RootAwareMockDriver {
+            kind: VfsKind::WebDav,
+            root_id: None,
+            mkdir_calls: Mutex::new(Vec::new()),
+        });
+        let webdav: Arc<dyn StorageDriver> = webdav_raw.clone();
+        let mut wd_cache = HashMap::new();
+        let (root_id, created) = ensure_remote_dir(&webdav, &mut wd_cache, "/").await.unwrap();
+        assert_eq!(root_id, "/");
+        assert!(!created);
+
+        let mut wd_fresh_cache = HashMap::new();
+        let (leaf_id, created_leaf) = ensure_remote_dir(&webdav, &mut wd_fresh_cache, "/Movies/SciFi")
+            .await
+            .unwrap();
+        assert_eq!(leaf_id, "/Movies/SciFi");
+        assert!(created_leaf);
+        assert_eq!(
+            *webdav_raw.mkdir_calls.lock().unwrap(),
+            vec![
+                ("/".to_owned(), "Movies".to_owned()),
+                ("/Movies".to_owned(), "SciFi".to_owned()),
+            ]
+        );
+
+        // 2. ID-based non-115 driver (Alipan): root is resolved via get_dir_by_path("/") -> "root"
+        let alipan_raw = Arc::new(RootAwareMockDriver {
+            kind: VfsKind::Alipan,
+            root_id: Some("root".to_owned()),
+            mkdir_calls: Mutex::new(Vec::new()),
+        });
+        let alipan: Arc<dyn StorageDriver> = alipan_raw.clone();
+        let mut ali_cache = HashMap::new();
+        let (ali_root, ali_created) = ensure_remote_dir(&alipan, &mut ali_cache, "/")
+            .await
+            .unwrap();
+        assert_eq!(ali_root, "root");
+        assert!(!ali_created);
+
+        let mut ali_fresh_cache = HashMap::new();
+        let (movies_id, movies_created) = ensure_remote_dir(&alipan, &mut ali_fresh_cache, "/Movies")
+            .await
+            .unwrap();
+        assert_eq!(movies_id, "id:root:Movies");
+        assert!(movies_created);
+        assert_eq!(
+            *alipan_raw.mkdir_calls.lock().unwrap(),
+            vec![("root".to_owned(), "Movies".to_owned())]
+        );
+
+        // 3. Non-115 driver returning empty root ID must fail rather than silently falling back to "0"
+        let empty_alipan: Arc<dyn StorageDriver> = Arc::new(RootAwareMockDriver {
+            kind: VfsKind::Alipan,
+            root_id: Some(String::new()),
+            mkdir_calls: Mutex::new(Vec::new()),
+        });
+        let mut err_cache = HashMap::new();
+        assert!(ensure_remote_dir(&empty_alipan, &mut err_cache, "/").await.is_err());
     }
 }

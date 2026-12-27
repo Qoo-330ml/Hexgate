@@ -2459,6 +2459,33 @@ impl PostDeliveryOrchestrator {
                         .await?;
                     report.trial_failed += 1;
                 } else {
+                    let Some(latest) = self.store.get_subscription_attempt(att.id).await? else {
+                        continue;
+                    };
+                    if is_attempt_terminal_or_uploading(&latest.status) {
+                        continue;
+                    }
+                    att = latest;
+                    if att.status == "replacement_pending" {
+                        let siblings = self
+                            .store
+                            .list_subscription_attempts(att.subscription_id, 50)
+                            .await?;
+                        let has_live_trial = siblings.iter().any(|s| {
+                            s.id != att.id
+                                && s.replaced_attempt_id == Some(att.id)
+                                && s.status == "trial"
+                        });
+                        if has_live_trial {
+                            tracing::warn!(
+                                subscription_id = att.subscription_id,
+                                attempt_id = att.id,
+                                info_hash = %att.info_hash,
+                                "replacement_pending torrent disappeared while live sibling trial is active; preserving replacement_pending for trial promotion"
+                            );
+                            continue;
+                        }
+                    }
                     self.fail_and_release_attempt(
                         &mut att,
                         &unit_ids,
@@ -2559,6 +2586,21 @@ impl PostDeliveryOrchestrator {
                     "active" | "submitting" | "replacement_pending"
                 )
             {
+                let Some(latest) = self.store.get_subscription_attempt(att.id).await? else {
+                    continue;
+                };
+                if is_attempt_terminal_or_uploading(&latest.status)
+                    || !matches!(
+                        latest.status.as_str(),
+                        "active" | "submitting" | "replacement_pending"
+                    )
+                {
+                    continue;
+                }
+                att = latest;
+                if !task.save_path.is_empty() && att.save_path.is_empty() {
+                    att.save_path = task.save_path.clone();
+                }
                 if att.status == "replacement_pending" {
                     let cancelled = self.cancel_sibling_trials(&att, backend).await?;
                     cancelled_trial_ids.extend(cancelled);
@@ -2957,7 +2999,42 @@ impl PostDeliveryOrchestrator {
                     continue;
                 }
                 if !live_selected.is_empty() {
-                    if let Err(err) = backend
+                    if submit_res.already_exists {
+                        let currently_selected: HashSet<i64> = task
+                            .files
+                            .iter()
+                            .filter(|f| f.selected)
+                            .map(|f| f.index)
+                            .collect();
+                        let all_selected = live_selected
+                            .iter()
+                            .all(|idx| currently_selected.contains(idx));
+                        if !all_selected {
+                            let mut union_selected: Vec<i64> = currently_selected
+                                .into_iter()
+                                .chain(live_selected.iter().copied())
+                                .collect();
+                            union_selected.sort_unstable();
+                            union_selected.dedup();
+                            if let Err(err) = backend
+                                .apply_trial_file_selection(
+                                    &old_att.downloader_id,
+                                    &new_hash,
+                                    &union_selected,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    subscription_id = sub.id,
+                                    info_hash = %new_hash,
+                                    candidate_title = %alt.title,
+                                    error = %err,
+                                    "parallel trial post-submit additive file selection failed on existing torrent; trying next candidate"
+                                );
+                                continue;
+                            }
+                        }
+                    } else if let Err(err) = backend
                         .apply_trial_file_selection(
                             &old_att.downloader_id,
                             &new_hash,
@@ -2972,15 +3049,13 @@ impl PostDeliveryOrchestrator {
                             error = %err,
                             "parallel trial post-submit file selection failed; cleaning up owned torrent and trying next candidate"
                         );
-                        if !submit_res.already_exists {
-                            let _ = backend
-                                .delete_tasks(
-                                    &old_att.downloader_id,
-                                    std::slice::from_ref(&new_hash),
-                                    true,
-                                )
-                                .await;
-                        }
+                        let _ = backend
+                            .delete_tasks(
+                                &old_att.downloader_id,
+                                std::slice::from_ref(&new_hash),
+                                true,
+                            )
+                            .await;
                         continue;
                     }
                     selected_files = live_selected;
@@ -3289,7 +3364,8 @@ impl PostDeliveryOrchestrator {
         }
         self.store.save_subscription_attempt(att).await?;
         let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
-        self.release_wanted_units_safely(unit_ids, now).await?;
+        self.release_wanted_units_safely(unit_ids, (att.id > 0).then_some(att.id), now)
+            .await?;
         let _ = self
             .store
             .record_subscription_activity(&SubscriptionActivityRow {
@@ -3399,6 +3475,18 @@ impl PostDeliveryOrchestrator {
         now: DateTime<Utc>,
         report: &mut PtPollReport,
     ) -> Result<Option<i64>> {
+        let Some(latest) = self.store.get_subscription_attempt(att.id).await? else {
+            return Ok(None);
+        };
+        if is_attempt_terminal_or_uploading(&latest.status) {
+            *att = latest;
+            return Ok(None);
+        }
+        *att = latest;
+        if !task.save_path.is_empty() && att.save_path.is_empty() {
+            att.save_path = task.save_path.clone();
+        }
+
         let Some(media) = self.store.get_media_item(sub.media_item_id).await? else {
             return Ok(None);
         };
@@ -3449,6 +3537,18 @@ impl PostDeliveryOrchestrator {
         } else {
             att.target_storage_id.clone()
         };
+
+        let Some(latest) = self.store.get_subscription_attempt(att.id).await? else {
+            return Ok(None);
+        };
+        if is_attempt_terminal_or_uploading(&latest.status) {
+            *att = latest;
+            return Ok(None);
+        }
+        *att = latest;
+        if !save_path.is_empty() && att.save_path.is_empty() {
+            att.save_path = save_path.clone();
+        }
 
         att.stage_local_path = stage_dir.clone();
         att.status = "uploading".into();
@@ -4139,7 +4239,8 @@ impl PostDeliveryOrchestrator {
             stale_ids.push(w.id);
         }
         if !stale_ids.is_empty() {
-            self.release_wanted_units_safely(&stale_ids, now).await?;
+            self.release_wanted_units_safely(&stale_ids, None, now)
+                .await?;
             let _ = self
                 .store
                 .release_episode_claims_by_wanted_ids(&stale_ids)
@@ -4286,14 +4387,24 @@ impl PostDeliveryOrchestrator {
         att.failure_reason = reason.to_owned();
         self.store.save_subscription_attempt(att).await?;
         let _ = self.store.release_episode_claims_by_attempt(att.id).await?;
-        self.release_wanted_units_safely(unit_ids, now).await
+        self.release_wanted_units_safely(unit_ids, (att.id > 0).then_some(att.id), now)
+            .await
     }
 
     async fn release_wanted_units_safely(
         &self,
         unit_ids: &[i64],
+        expected_attempt_id: Option<i64>,
         _now: DateTime<Utc>,
     ) -> Result<()> {
+        let expected_attempt_job_id = match expected_attempt_id {
+            Some(att_id) => self
+                .store
+                .get_subscription_attempt(att_id)
+                .await?
+                .and_then(|a| a.pipeline_job_id),
+            None => None,
+        };
         for &id in unit_ids {
             let Some(mut w) = self.store.get_wanted_item(id).await? else {
                 continue;
@@ -4302,6 +4413,32 @@ impl PostDeliveryOrchestrator {
                 continue;
             }
             let sel = load_wanted_selection_state(&self.store, id).await?;
+            if let Some(att_id) = expected_attempt_id {
+                if let Some(owner_att) = sel.as_ref().and_then(|s| s.active_attempt_id)
+                    && owner_att != att_id
+                {
+                    tracing::debug!(
+                        wanted_id = id,
+                        expected_attempt_id = att_id,
+                        owner_attempt_id = owner_att,
+                        wanted_status = %w.status,
+                        "skipping wanted release because unit is now owned by another attempt"
+                    );
+                    continue;
+                }
+                if w.status == "organizing"
+                    && let Some(unit_job_id) = sel.as_ref().and_then(|s| s.pipeline_job_id)
+                    && expected_attempt_job_id != Some(unit_job_id)
+                {
+                    tracing::debug!(
+                        wanted_id = id,
+                        expected_attempt_id = att_id,
+                        unit_pipeline_job_id = unit_job_id,
+                        "skipping wanted release because organizing unit belongs to another pipeline job"
+                    );
+                    continue;
+                }
+            }
             if let Some(ref s) = sel
                 && s.upgrade_pending
                 && s.upgrade_from_quality.is_some()
@@ -4376,6 +4513,21 @@ impl PostDeliveryOrchestrator {
         }
         Ok(())
     }
+}
+
+fn is_attempt_terminal_or_uploading(status: &str) -> bool {
+    matches!(
+        status,
+        "completed"
+            | "failed"
+            | "superseded"
+            | "cancelled"
+            | "imported"
+            | "needs_review"
+            | "retained"
+            | "uploading"
+            | "cleanup_pending"
+    )
 }
 
 fn pick_organized_path(w: &SubscriptionWantedItemRow, insp: &PipelineJobInspection) -> String {
@@ -6488,6 +6640,19 @@ mod tests {
             })
             .await
             .unwrap();
+        let mut w_off = store.get_wanted_item(wanted[0].id).await.unwrap().unwrap();
+        w_off.status = "grabbed".into();
+        store.upsert_wanted_item(&w_off).await.unwrap();
+        save_wanted_selection_state(
+            &store,
+            wanted[0].id,
+            Some(&WantedSelectionState {
+                active_attempt_id: Some(off_att_id),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
         let rep = orch
             .poll_cloud_offline_attempts(&FailingSnapshotPoller, now)
             .await
@@ -10613,5 +10778,571 @@ mod tests {
             .expect("trial attempt must be created for c5");
         assert_eq!(trial.info_hash, "hash_c5_ok");
         assert_eq!(trial.selected_files_json, "[0]");
+    }
+
+    #[tokio::test]
+    async fn wave26_d3_trial_replacement_already_exists_preserves_existing_file_selection() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 26001,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Existing Pack Drama".into(),
+                original_title: "Existing Pack Drama".into(),
+                year: 2025,
+                status: "Returning Series".into(),
+                release_date: "2025-01-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "episode".into(),
+                season_number: 1,
+                episode_number: 2,
+                in_scope: true,
+                air_date: "2025-01-10".into(),
+                status: "grabbed".into(),
+                search_attempts: 0,
+                current_file_path: String::new(),
+                current_storage_id: String::new(),
+                active_info_hash: "orig_stalled_w26".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let u2_id = store.list_wanted_items(sub_id).await.unwrap()[0].id;
+
+        store
+            .upsert_resource_candidate(&ResourceCandidateRow {
+                fingerprint: "fp-existing-pack-w26".into(),
+                source_instance_id: "pt-1".into(),
+                source_kind: "pt".into(),
+                provider: "pt".into(),
+                title: "Existing.Pack.Drama.S01.Complete.2025.1080p.WEB-DL.H265.中字".into(),
+                download_url: "magnet:?xt=urn:btih:existingpackw26".into(),
+                tmdb_id: 26001,
+                info_hash: String::new(),
+                size_bytes: 8_000_000_000,
+                seeders: Some(80),
+                hit_and_run: Some(false),
+                observed_at: now.to_rfc3339(),
+                last_seen_at: now.to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        struct ExistingSelectionBackend {
+            files: Vec<PtTorrentFile>,
+            apply_calls: Mutex<Vec<(String, Vec<i64>)>>,
+        }
+        #[async_trait]
+        impl PtDeliveryBackend for ExistingSelectionBackend {
+            async fn get_torrent(
+                &self,
+                _: &str,
+                info_hash: &str,
+                _: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(Some(PtTorrentStatus {
+                    info_hash: info_hash.to_owned(),
+                    state: "downloading".into(),
+                    files: self.files.clone(),
+                    ..Default::default()
+                }))
+            }
+            async fn add_trial_torrent(
+                &self,
+                _: &str,
+                _: &ResourceCandidateRow,
+                _: &[i64],
+                _: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                Ok(TrialTorrentSubmitResult {
+                    info_hash: "existing_pack_hash_w26".into(),
+                    already_exists: true,
+                })
+            }
+            async fn apply_trial_file_selection(
+                &self,
+                _: &str,
+                info_hash: &str,
+                selected_files: &[i64],
+            ) -> Result<()> {
+                self.apply_calls
+                    .lock()
+                    .unwrap()
+                    .push((info_hash.to_owned(), selected_files.to_vec()));
+                Ok(())
+            }
+            async fn delete_tasks(&self, _: &str, _: &[String], _: bool) -> Result<()> {
+                Ok(())
+            }
+            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+                unreachable!()
+            }
+            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+                unreachable!()
+            }
+        }
+
+        let sub = store.get_subscription(sub_id).await.unwrap().unwrap();
+
+        // Case 1: index 0 (S01E01) selected=true, index 1 (S01E02, wanted) selected=false ->
+        // must send additive union [0, 1] to apply_trial_file_selection, while recording "[1]" for staging.
+        let old1_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "orig_fp_w26_1".into(),
+                units_json: serde_json::to_string(&vec![u2_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb".into(),
+                info_hash: "orig_stalled_w26".into(),
+                status: "active".into(),
+                created_at: (now - ChronoDuration::minutes(40)).to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut old1 = store
+            .get_subscription_attempt(old1_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let backend_union = ExistingSelectionBackend {
+            files: vec![
+                PtTorrentFile {
+                    index: 0,
+                    name: "Existing.Pack.Drama.S01E01.1080p.mkv".into(),
+                    size: 1_500_000_000,
+                    selected: true,
+                    progress: 0.5,
+                },
+                PtTorrentFile {
+                    index: 1,
+                    name: "Existing.Pack.Drama.S01E02.1080p.mkv".into(),
+                    size: 1_500_000_000,
+                    selected: false,
+                    progress: 0.0,
+                },
+            ],
+            apply_calls: Mutex::new(Vec::new()),
+        };
+
+        let started_union = orch
+            .start_parallel_trial_replacement(&mut old1, &sub, &backend_union, now)
+            .await
+            .unwrap();
+        assert!(started_union);
+        assert_eq!(
+            *backend_union.apply_calls.lock().unwrap(),
+            vec![("existing_pack_hash_w26".to_owned(), vec![0, 1])],
+            "already_exists torrent must receive additive union [0, 1], never destructive [1] alone"
+        );
+        let attempts1 = store.list_subscription_attempts(sub_id, 20).await.unwrap();
+        let trial1 = attempts1
+            .iter()
+            .find(|a| a.replaced_attempt_id == Some(old1_id))
+            .expect("trial attempt must be created for union case");
+        assert_eq!(trial1.selected_files_json, "[1]");
+        assert!(!trial1.owned_by_hexgate);
+
+        // Case 2: index 1 (S01E02, wanted) is ALREADY selected=true ->
+        // apply_trial_file_selection must NOT be called at all, while recording "[1]" for staging.
+        let old2_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "orig_fp_w26_2".into(),
+                units_json: serde_json::to_string(&vec![u2_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb".into(),
+                info_hash: "orig_stalled_w26_2".into(),
+                status: "active".into(),
+                created_at: (now - ChronoDuration::minutes(40)).to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut old2 = store
+            .get_subscription_attempt(old2_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let backend_already_selected = ExistingSelectionBackend {
+            files: vec![
+                PtTorrentFile {
+                    index: 0,
+                    name: "Existing.Pack.Drama.S01E01.1080p.mkv".into(),
+                    size: 1_500_000_000,
+                    selected: true,
+                    progress: 1.0,
+                },
+                PtTorrentFile {
+                    index: 1,
+                    name: "Existing.Pack.Drama.S01E02.1080p.mkv".into(),
+                    size: 1_500_000_000,
+                    selected: true,
+                    progress: 0.2,
+                },
+            ],
+            apply_calls: Mutex::new(Vec::new()),
+        };
+
+        let started_skip = orch
+            .start_parallel_trial_replacement(&mut old2, &sub, &backend_already_selected, now)
+            .await
+            .unwrap();
+        assert!(started_skip);
+        assert!(
+            backend_already_selected
+                .apply_calls
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "apply_trial_file_selection must NOT be called when all wanted indices are already selected"
+        );
+        let attempts2 = store.list_subscription_attempts(sub_id, 20).await.unwrap();
+        let trial2 = attempts2
+            .iter()
+            .find(|a| a.replaced_attempt_id == Some(old2_id))
+            .expect("trial attempt must be created for already-selected case");
+        assert_eq!(trial2.selected_files_json, "[1]");
+        assert!(!trial2.owned_by_hexgate);
+    }
+
+    #[tokio::test]
+    async fn wave26_d3_poll_pt_replacement_pending_disappearance_preserves_live_trial_and_guard_prevents_stale_wipe()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store().clone();
+        let orch = PostDeliveryOrchestrator::new(store.clone(), SubscriptionConfig::default());
+        let now = Utc::now();
+
+        let media_id = store
+            .upsert_media_item(&MediaItemRow {
+                id: 0,
+                kind: "tv".into(),
+                tmdb_id: 26002,
+                imdb_id: String::new(),
+                douban_id: String::new(),
+                title: "Trial Shield Drama".into(),
+                original_title: "Trial Shield Drama".into(),
+                year: 2025,
+                status: "Returning Series".into(),
+                release_date: "2025-01-01".into(),
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let sub_id = store
+            .create_subscription(&SubscriptionRow {
+                id: 0,
+                media_item_id: media_id,
+                status: "active".into(),
+                selection_mode: "smart".into(),
+                rule_set_id: None,
+                seasons_json: "[1]".into(),
+                follow_future: false,
+                target_storage_id: "115-main".into(),
+                playback_storage_id: "115-main".into(),
+                organizer_task_index: None,
+                strm_task_indexes_json: "[0]".into(),
+                upgrade_enabled: false,
+                source_ids_json: "[]".into(),
+                downloader_id: "qb".into(),
+                last_activity_at: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_wanted_item(&SubscriptionWantedItemRow {
+                id: 0,
+                subscription_id: sub_id,
+                media_item_id: media_id,
+                kind: "episode".into(),
+                season_number: 1,
+                episode_number: 1,
+                in_scope: true,
+                air_date: "2025-01-05".into(),
+                status: "grabbed".into(),
+                search_attempts: 1,
+                current_file_path: String::new(),
+                current_storage_id: "115-main".into(),
+                active_info_hash: "old_gone_hash_w26".into(),
+                emby_synced: false,
+                grabbed_at: None,
+                fulfilled_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let u1_id = store.list_wanted_items(sub_id).await.unwrap()[0].id;
+
+        let old_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "old_fp_w26".into(),
+                units_json: serde_json::to_string(&vec![u1_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb".into(),
+                info_hash: "old_gone_hash_w26".into(),
+                status: "replacement_pending".into(),
+                created_at: (now - ChronoDuration::minutes(30)).to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        save_wanted_selection_state(
+            &store,
+            u1_id,
+            Some(&WantedSelectionState {
+                active_attempt_id: Some(old_id),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let trial_id = store
+            .create_subscription_attempt(&SubscriptionAttemptRow {
+                subscription_id: sub_id,
+                candidate_fingerprint: "trial_fp_w26".into(),
+                units_json: serde_json::to_string(&vec![u1_id]).unwrap(),
+                delivery_method: "pt_upload".into(),
+                owned_by_hexgate: true,
+                target_storage_id: "115-main".into(),
+                downloader_id: "qb".into(),
+                info_hash: "live_trial_hash_w26".into(),
+                status: "trial".into(),
+                replaced_attempt_id: Some(old_id),
+                created_at: (now - ChronoDuration::minutes(2)).to_rfc3339(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        struct LiveTrialShieldBackend {
+            torrents: Mutex<HashMap<String, PtTorrentStatus>>,
+            deleted: Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl PtDeliveryBackend for LiveTrialShieldBackend {
+            async fn get_torrent(
+                &self,
+                _: &str,
+                info_hash: &str,
+                _: bool,
+            ) -> Result<Option<PtTorrentStatus>> {
+                Ok(self.torrents.lock().unwrap().get(info_hash).cloned())
+            }
+            async fn add_trial_torrent(
+                &self,
+                _: &str,
+                _: &ResourceCandidateRow,
+                _: &[i64],
+                _: usize,
+            ) -> Result<TrialTorrentSubmitResult> {
+                unreachable!()
+            }
+            async fn delete_tasks(&self, _: &str, hashes: &[String], _: bool) -> Result<()> {
+                self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn check_local_landing_dir(&self, _: &str, _: &str) -> Result<LandingCheckResult> {
+                unreachable!()
+            }
+            async fn stage_and_upload(&self, _: &PtStageUploadRequest) -> Result<PtStageUploadOutcome> {
+                unreachable!()
+            }
+        }
+
+        // old_gone_hash_w26 is missing from downloader (get_torrent -> None);
+        // live_trial_hash_w26 is downloading below promotion threshold.
+        let mut torrents = HashMap::new();
+        torrents.insert(
+            "live_trial_hash_w26".into(),
+            PtTorrentStatus {
+                info_hash: "live_trial_hash_w26".into(),
+                state: "downloading".into(),
+                downloaded_bytes: 1_024 * 1024,
+                download_speed: 512 * 1024,
+                save_path: "/downloads/tv".into(),
+                ..Default::default()
+            },
+        );
+        let backend = LiveTrialShieldBackend {
+            torrents: Mutex::new(torrents),
+            deleted: Mutex::new(Vec::new()),
+        };
+
+        let rep1 = orch.poll_pt_attempts(&backend, now).await.unwrap();
+        assert_eq!(rep1.trial_promoted, 0);
+        assert_eq!(rep1.trial_failed, 0);
+
+        let old_after_1 = store.get_subscription_attempt(old_id).await.unwrap().unwrap();
+        assert_eq!(
+            old_after_1.status, "replacement_pending",
+            "disappeared replacement_pending attempt must NOT fail while sibling trial is live"
+        );
+        let trial_after_1 = store
+            .get_subscription_attempt(trial_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            trial_after_1.status, "trial",
+            "live sibling trial must NOT be cancelled or deleted"
+        );
+        assert!(backend.deleted.lock().unwrap().is_empty());
+        let u1_after_1 = store.get_wanted_item(u1_id).await.unwrap().unwrap();
+        assert_eq!(
+            u1_after_1.status, "grabbed",
+            "wanted unit must NOT be reset to wanted while sibling trial is live"
+        );
+        assert_eq!(
+            load_wanted_selection_state(&store, u1_id)
+                .await
+                .unwrap()
+                .and_then(|s| s.active_attempt_id),
+            Some(old_id)
+        );
+
+        // Now live trial crosses promotion threshold -> promotes cleanly!
+        backend
+            .torrents
+            .lock()
+            .unwrap()
+            .get_mut("live_trial_hash_w26")
+            .unwrap()
+            .downloaded_bytes = 10 * 1024 * 1024;
+        let rep2 = orch
+            .poll_pt_attempts(&backend, now + ChronoDuration::seconds(30))
+            .await
+            .unwrap();
+        assert_eq!(rep2.trial_promoted, 1);
+
+        let trial_after_2 = store
+            .get_subscription_attempt(trial_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(trial_after_2.status, "active");
+        let old_after_2 = store.get_subscription_attempt(old_id).await.unwrap().unwrap();
+        assert_eq!(old_after_2.status, "superseded");
+        let u1_after_2 = store.get_wanted_item(u1_id).await.unwrap().unwrap();
+        assert_eq!(u1_after_2.status, "grabbed");
+        assert_eq!(u1_after_2.active_info_hash, "live_trial_hash_w26");
+        assert_eq!(
+            load_wanted_selection_state(&store, u1_id)
+                .await
+                .unwrap()
+                .and_then(|s| s.active_attempt_id),
+            Some(trial_id)
+        );
+
+        // Stale fail_and_release_attempt for old_id must NOT wipe wanted unit owned by trial_id
+        // (both in "grabbed" and in "organizing" states).
+        let mut stale_old = old_after_2.clone();
+        orch.fail_and_release_attempt(&mut stale_old, &[u1_id], "stale failure", false, now)
+            .await
+            .unwrap();
+        let u1_after_stale_grabbed = store.get_wanted_item(u1_id).await.unwrap().unwrap();
+        assert_eq!(
+            u1_after_stale_grabbed.status, "grabbed",
+            "stale attempt failure must not reset grabbed unit owned by newer attempt"
+        );
+        assert_eq!(
+            u1_after_stale_grabbed.active_info_hash,
+            "live_trial_hash_w26"
+        );
+        assert_eq!(
+            load_wanted_selection_state(&store, u1_id)
+                .await
+                .unwrap()
+                .and_then(|s| s.active_attempt_id),
+            Some(trial_id)
+        );
+
+        let mut u1_org = u1_after_stale_grabbed;
+        u1_org.status = "organizing".into();
+        store.upsert_wanted_item(&u1_org).await.unwrap();
+        save_wanted_selection_state(
+            &store,
+            u1_id,
+            Some(&WantedSelectionState {
+                active_attempt_id: Some(trial_id),
+                pipeline_job_id: Some(777),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        orch.fail_and_release_attempt(&mut stale_old, &[u1_id], "stale failure org", false, now)
+            .await
+            .unwrap();
+        let u1_after_stale_org = store.get_wanted_item(u1_id).await.unwrap().unwrap();
+        assert_eq!(
+            u1_after_stale_org.status, "organizing",
+            "stale attempt failure must not reset organizing unit owned by newer attempt"
+        );
+        let sel_after_stale_org = load_wanted_selection_state(&store, u1_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sel_after_stale_org.active_attempt_id, Some(trial_id));
+        assert_eq!(sel_after_stale_org.pipeline_job_id, Some(777));
     }
 }

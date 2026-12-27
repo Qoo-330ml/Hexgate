@@ -4352,7 +4352,7 @@ async fn rapid_transfer_recursive_sha1_fallback(
         );
 
         match rapid_transfer_single_file_sha1(
-            &state.cdn_http,
+            source.client().http_client(),
             &source,
             &target,
             &file,
@@ -6048,6 +6048,64 @@ async fn cleanup_purged_deletion_artifacts(
     apply_deletion_artifact_cleanup(state, item, &snapshot, &allowed_roots).await
 }
 
+/// Evict `AppState::non115_url_cache` entries for a non-115 storage driver under both its raw
+/// `driver_name` and resolved canonical driver key/account name (D1-P2-2).
+fn evict_non115_url_cache_for_driver(
+    state: &AppState,
+    driver_name: &str,
+    driver_opt: Option<&dyn StorageDriver>,
+) {
+    let trimmed = driver_name.trim();
+    if let Some(driver) = driver_opt {
+        if matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+            return;
+        }
+    } else {
+        if trimmed.is_empty() {
+            return;
+        }
+        let clean = normalize_storage_id(trimmed);
+        if clean.eq_ignore_ascii_case("115")
+            || clean.eq_ignore_ascii_case("p115")
+            || clean.eq_ignore_ascii_case("dual115")
+            || clean.eq_ignore_ascii_case("115open")
+            || clean
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("115:"))
+            || clean
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("p115:"))
+        {
+            return;
+        }
+    }
+
+    let mut keys: Vec<String> = Vec::new();
+    let mut push_unique = |k: &str| {
+        let k = k.trim();
+        if !k.is_empty() && !keys.iter().any(|existing| existing.eq_ignore_ascii_case(k)) {
+            keys.push(k.to_owned());
+        }
+    };
+
+    push_unique(trimmed);
+    push_unique(normalize_storage_id(trimmed));
+    let canonical = state
+        .services
+        .filemanager
+        .resolve_canonical_driver_key(trimmed);
+    if !canonical.is_empty() && !canonical.eq_ignore_ascii_case("default") {
+        push_unique(&canonical);
+    }
+    if let Some(driver) = driver_opt {
+        push_unique(driver.account_name());
+    }
+
+    for key in &keys {
+        let _ = state.evict_non115_url_cache(Some(key));
+    }
+}
+
 async fn purge_due_deletions(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -6120,6 +6178,7 @@ async fn purge_due_deletions(
     let mut removed_strm_paths = Vec::new();
     let mut any_remote_deleted = false;
     let mut invalidated_drivers: HashSet<String> = HashSet::new();
+    let mut invalidated_non115_drivers: HashMap<String, Arc<dyn StorageDriver>> = HashMap::new();
     let mut seen_ids: HashSet<i64> = HashSet::new();
 
     loop {
@@ -6257,6 +6316,11 @@ async fn purge_due_deletions(
                     Ok(()) => {
                         any_remote_deleted = true;
                         invalidated_drivers.insert(driver_name.clone());
+                        if !matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+                            invalidated_non115_drivers
+                                .entry(driver_name.clone())
+                                .or_insert_with(|| Arc::clone(&driver));
+                        }
                         for (item, orig_pc) in chunk {
                             let outcome =
                                 cleanup_purged_deletion_artifacts(&state, &cfg, item).await;
@@ -6298,6 +6362,11 @@ async fn purge_due_deletions(
                                 Ok(()) => {
                                     any_remote_deleted = true;
                                     invalidated_drivers.insert(driver_name.clone());
+                                    if !matches!(driver.kind(), VfsKind::P115 | VfsKind::P115Open) {
+                                        invalidated_non115_drivers
+                                            .entry(driver_name.clone())
+                                            .or_insert_with(|| Arc::clone(&driver));
+                                    }
                                     let outcome =
                                         cleanup_purged_deletion_artifacts(&state, &cfg, item)
                                             .await;
@@ -6348,6 +6417,9 @@ async fn purge_due_deletions(
                 .filemanager
                 .clear_remote_cache(&drv_name)
                 .await;
+        }
+        for (drv_name, driver) in invalidated_non115_drivers {
+            evict_non115_url_cache_for_driver(&state, &drv_name, Some(driver.as_ref()));
         }
     }
     if purged > 0 {
@@ -6453,6 +6525,12 @@ async fn purge_single_deletion(
                         .filemanager
                         .clear_remote_cache(&item.driver_name)
                         .await;
+                    let driver_opt = resolve_cloud_driver(&state, item.driver_name.trim());
+                    evict_non115_url_cache_for_driver(
+                        &state,
+                        &item.driver_name,
+                        driver_opt.as_deref(),
+                    );
                 }
             }
             notify_media_servers_best_effort(&state, &cfg, &[], &removed).await;
@@ -10951,6 +11029,177 @@ mod tests {
         assert!(
             !err_msg.contains("不支持的存储类型"),
             "must not fall through to unsupported storage type error: {err_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave26_d1_manual_purge_evicts_non115_url_cache() {
+        use crate::state::CachedNon115Url;
+        use hexgate_core::StreamResolution;
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(&base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = crate::routes::build_router(state.clone());
+        let tok = crate::auth::issue_admin_token(&state.jwt_secret(), "admin").unwrap();
+
+        let dav_drv = Arc::new(StatefulTreeDriver::new(VfsKind::WebDav, "dav-canonical"));
+        let alist_drv = Arc::new(StatefulTreeDriver::new(VfsKind::OpenList, "alist-canonical"));
+        let p115_drv = Arc::new(StatefulTreeDriver::new(VfsKind::P115, "main115"));
+        state.drivers.register("dav-alias", dav_drv.clone());
+        state.drivers.register("alist-alias", alist_drv.clone());
+        state.drivers.register("main115", p115_drv.clone());
+
+        let mk_cached = |url: &str| CachedNon115Url {
+            resolution: StreamResolution {
+                url: url.into(),
+                ..Default::default()
+            },
+            created_at: Instant::now(),
+            expires_at: Instant::now() + Duration::from_secs(120),
+        };
+        state.non115_url_cache.insert(
+            "dav-alias|/Movies/Single.mkv|EmbyUA".into(),
+            mk_cached("https://dav.example/Movies/Single.mkv"),
+        );
+        state.non115_url_cache.insert(
+            "dav-canonical|/Movies/Single.mkv|EmbyUA".into(),
+            mk_cached("https://dav.example/Movies/Single.mkv"),
+        );
+        state.non115_url_cache.insert(
+            "alist-alias|/TV/Due.mkv|EmbyUA".into(),
+            mk_cached("https://alist.example/TV/Due.mkv"),
+        );
+        state.non115_url_cache.insert(
+            "alist-canonical|/TV/Due.mkv|EmbyUA".into(),
+            mk_cached("https://alist.example/TV/Due.mkv"),
+        );
+        state.non115_url_cache.insert(
+            "other-cloud|/Movies/Keep.mkv|EmbyUA".into(),
+            mk_cached("https://other.example/Movies/Keep.mkv"),
+        );
+
+        let past_due = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+
+        // 1. Single purge (`POST /api/deletions/pending/{id}/purge`) evicts both raw alias & canonical keys
+        let id_single = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby".into(),
+                driver_name: "dav-alias".into(),
+                remote_file_id: "fid_dav_1".into(),
+                remote_path: "/Movies/Single.mkv".into(),
+                local_path: String::new(),
+                size_bytes: 1024,
+                reason: "wave26-d1-single".into(),
+                status: "pending".into(),
+                purge_after: past_due.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let (st_single, res_single) = post_json(
+            &app,
+            &format!("/api/deletions/pending/{id_single}/purge"),
+            Some(&tok),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st_single, StatusCode::OK, "single purge failed: {res_single}");
+        assert_eq!(res_single["purged"], true, "res_single={res_single}");
+        assert!(!state
+            .non115_url_cache
+            .contains_key("dav-alias|/Movies/Single.mkv|EmbyUA"));
+        assert!(!state
+            .non115_url_cache
+            .contains_key("dav-canonical|/Movies/Single.mkv|EmbyUA"));
+        assert!(state
+            .non115_url_cache
+            .contains_key("alist-alias|/TV/Due.mkv|EmbyUA"));
+        assert!(state
+            .non115_url_cache
+            .contains_key("alist-canonical|/TV/Due.mkv|EmbyUA"));
+        assert!(state
+            .non115_url_cache
+            .contains_key("other-cloud|/Movies/Keep.mkv|EmbyUA"));
+
+        // 2. Batch due purge (`POST /api/deletions/pending/purge-due`) evicts purged non-115 driver
+        //    entries while preserving unrelated non-115 entries (and ignoring 115 drivers).
+        let _id_due_alist = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby".into(),
+                driver_name: "alist-alias".into(),
+                remote_file_id: "fid_alist_1".into(),
+                remote_path: "/TV/Due.mkv".into(),
+                local_path: String::new(),
+                size_bytes: 2048,
+                reason: "wave26-d1-due".into(),
+                status: "pending".into(),
+                purge_after: past_due.clone(),
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let _id_due_115 = state
+            .store
+            .enqueue_pending_deletion(&PendingDeletionRow {
+                id: 0,
+                source: "emby".into(),
+                driver_name: "main115".into(),
+                remote_file_id: "fid_115_1".into(),
+                remote_path: "/Movies/P115.mkv".into(),
+                local_path: String::new(),
+                size_bytes: 4096,
+                reason: "wave26-d1-due-115".into(),
+                status: "pending".into(),
+                purge_after: past_due,
+                error_message: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let (st_due, res_due) = post_json(
+            &app,
+            "/api/deletions/pending/purge-due",
+            Some(&tok),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st_due, StatusCode::OK, "purge-due failed: {res_due}");
+        assert_eq!(res_due["purged"], 2, "res_due={res_due}");
+        assert_eq!(res_due["failed"], 0, "res_due={res_due}");
+        assert!(!state
+            .non115_url_cache
+            .contains_key("alist-alias|/TV/Due.mkv|EmbyUA"));
+        assert!(!state
+            .non115_url_cache
+            .contains_key("alist-canonical|/TV/Due.mkv|EmbyUA"));
+        assert!(state
+            .non115_url_cache
+            .contains_key("other-cloud|/Movies/Keep.mkv|EmbyUA"));
+        assert_eq!(state.non115_url_cache.len(), 1);
+        assert_eq!(*dav_drv.deleted.lock().unwrap(), vec![vec!["fid_dav_1".to_owned()]]);
+        assert_eq!(
+            *alist_drv.deleted.lock().unwrap(),
+            vec![vec!["fid_alist_1".to_owned()]]
+        );
+        assert_eq!(
+            *p115_drv.deleted.lock().unwrap(),
+            vec![vec!["fid_115_1".to_owned()]]
         );
     }
 }

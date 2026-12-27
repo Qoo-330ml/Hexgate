@@ -4294,39 +4294,74 @@ impl PaymentService {
                     .filter(|&d| d > 0)
                     .or_else(|| prev["duration_days"].as_i64())
                     .unwrap_or(0);
-                let current_exp: Option<String> = sqlx::query_scalar(
-                    "SELECT expires_at FROM emby_user_accounts WHERE emby_user_id = ?",
-                )
-                .bind(uid)
-                .fetch_optional(self.store.pool())
-                .await
-                .ok()
-                .flatten()
-                .flatten();
+                let mut preserved_never_expires = false;
+                let mut target_exp = prev["prev_expires_at"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| now_iso.clone());
 
-                let target_exp = if let Some(cur) = current_exp
-                    .as_deref()
-                    .and_then(hexgate_db::parse_compat_timestamp)
-                    && days > 0
-                {
-                    (cur - ChronoDuration::days(days)).to_rfc3339()
-                } else if let Some(p) = prev["prev_expires_at"].as_str() {
-                    p.to_owned()
-                } else {
-                    now_iso.clone()
-                };
-                let _ = sqlx::query(
-                    "UPDATE emby_user_accounts SET expires_at = ?, never_expires = 0, updated_at = ? WHERE emby_user_id = ?",
-                )
-                .bind(&target_exp)
-                .bind(&now_iso)
-                .bind(uid)
-                .execute(self.store.pool())
-                .await;
+                match self.store.begin_immediate().await {
+                    Ok(mut tx) => {
+                        let acct: Option<(Option<String>, bool)> = sqlx::query_as(
+                            "SELECT expires_at, never_expires FROM emby_user_accounts WHERE emby_user_id = ?",
+                        )
+                        .bind(uid)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .ok()
+                        .flatten();
+
+                        if let Some((current_exp, current_never_expires)) = acct {
+                            preserved_never_expires = current_never_expires;
+                            target_exp = if let Some(cur) = current_exp
+                                .as_deref()
+                                .and_then(hexgate_db::parse_compat_timestamp)
+                                && days > 0
+                            {
+                                (cur - ChronoDuration::days(days)).to_rfc3339()
+                            } else if let Some(p) = prev["prev_expires_at"].as_str() {
+                                p.to_owned()
+                            } else {
+                                now_iso.clone()
+                            };
+                        }
+
+                        if let Err(e) = sqlx::query(
+                            "UPDATE emby_user_accounts SET expires_at = ?, updated_at = ? WHERE emby_user_id = ?",
+                        )
+                        .bind(&target_exp)
+                        .bind(&now_iso)
+                        .bind(uid)
+                        .execute(&mut *tx)
+                        .await
+                        {
+                            warn!(
+                                emby_user_id = %uid,
+                                error = %e,
+                                "revoke_entitlement(plan_renew) failed to update expires_at"
+                            );
+                        }
+
+                        if let Err(e) = tx.commit().await {
+                            warn!(
+                                emby_user_id = %uid,
+                                error = %e,
+                                "revoke_entitlement(plan_renew) failed to commit expires_at rollback transaction"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            emby_user_id = %uid,
+                            error = %e,
+                            "revoke_entitlement(plan_renew) failed to begin immediate transaction"
+                        );
+                    }
+                }
                 RevokeResult {
                     action: "rollback_days".into(),
                     restored_expiry: Some(target_exp.clone()),
-                    never_expires: false,
+                    never_expires: preserved_never_expires,
                     removed_from_group: String::new(),
                     user_disabled: false,
                     note: format!("已回退 {days} 天，当前到期日 {target_exp}"),
@@ -4494,6 +4529,9 @@ impl PaymentService {
         let Some(ord) = self.get_order(order_id).await? else {
             return Ok(None);
         };
+        if !ord.provider.trim().eq_ignore_ascii_case("xorpay") {
+            return Ok(Some(ord));
+        }
         if !matches!(ord.pay_status.as_str(), "unpaid" | "expired") {
             return Ok(Some(ord));
         }
@@ -5184,8 +5222,8 @@ impl PaymentReconciler {
         const MAX_OVERDUE_PER_PASS: usize = 50;
         let mut last_overdue_id = String::new();
         while sum.expired_checked < MAX_OVERDUE_PER_PASS {
-            let overdue: Vec<(String, String, String)> = sqlx::query_as(
-                "SELECT order_id, provider_order_id, expires_at FROM payment_orders WHERE pay_status = 'unpaid' AND expires_at IS NOT NULL AND expires_at <> '' AND order_id > ? ORDER BY order_id ASC LIMIT ?",
+            let overdue: Vec<(String, String, String, String)> = sqlx::query_as(
+                "SELECT order_id, provider, provider_order_id, expires_at FROM payment_orders WHERE pay_status = 'unpaid' AND expires_at IS NOT NULL AND expires_at <> '' AND order_id > ? ORDER BY order_id ASC LIMIT ?",
             )
             .bind(&last_overdue_id)
             .bind(OVERDUE_PAGE_SIZE)
@@ -5197,7 +5235,7 @@ impl PaymentReconciler {
                 break;
             }
             let batch_len = overdue.len();
-            for (order_id, provider_order_id, expires_at) in overdue {
+            for (order_id, provider, provider_order_id, expires_at) in overdue {
                 last_overdue_id = order_id.clone();
                 if sum.expired_checked >= MAX_OVERDUE_PER_PASS {
                     break;
@@ -5206,7 +5244,8 @@ impl PaymentReconciler {
                     continue;
                 }
                 sum.expired_checked += 1;
-                if !provider_order_id.trim().is_empty()
+                if provider.trim().eq_ignore_ascii_case("xorpay")
+                    && !provider_order_id.trim().is_empty()
                     && let Some(ref client) = xorpay
                     && let Ok(q) = client.query_order(&order_id).await
                 {
@@ -5262,16 +5301,19 @@ impl PaymentReconciler {
             }
         }
 
-        // 2. Stale in-flight unpaid orders (> 60s old, not yet expired): fallback poll for missed callbacks
+        // 2. Stale in-flight unpaid XorPay orders (> 60s old, not yet expired): fallback poll for missed callbacks
         if xorpay.is_some() {
-            let stale: Vec<(String, String)> = sqlx::query_as(
-                "SELECT order_id, expires_at FROM payment_orders WHERE pay_status = 'unpaid' AND provider_order_id <> '' AND created_at <= ? ORDER BY created_at ASC LIMIT 50",
+            let stale: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT order_id, provider, expires_at FROM payment_orders WHERE pay_status = 'unpaid' AND LOWER(TRIM(provider)) = 'xorpay' AND provider_order_id <> '' AND created_at <= ? ORDER BY created_at ASC LIMIT 50",
             )
             .bind(&stale_before)
             .fetch_all(self.service.store.pool())
             .await
             .unwrap_or_default();
-            for (order_id, expires_at) in stale {
+            for (order_id, provider, expires_at) in stale {
+                if !provider.trim().eq_ignore_ascii_case("xorpay") {
+                    continue;
+                }
                 if hexgate_db::is_timestamp_due(&expires_at, now) {
                     continue;
                 }
@@ -7548,5 +7590,188 @@ mod tests {
         }
 
         mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn wave26_d5_plan_renew_revoke_preserves_never_expires_and_epay_skips_xorpay_poll() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let xorpay_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = xorpay_hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_xorpay = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"status":"payed","aoid":"ao_mock_1"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                xorpay: PaymentXorPayConfig {
+                    aid: "test_aid".into(),
+                    app_secret: "test_secret".into(),
+                    api_base: format!("http://{addr}"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"wave26-d5-secret",
+        )
+        .unwrap();
+        assert!(pay.xorpay_client().is_some());
+
+        // Part A (D5-P2-1): plan_renew revocation must subtract days inside BEGIN IMMEDIATE
+        // without clearing `never_expires = 1`.
+        let eco = pay.economy_service();
+        eco.ensure_user_account("u-perm-renew", "perm_renew")
+            .await
+            .unwrap();
+        let orig_exp = Utc::now() + ChronoDuration::days(60);
+        let orig_exp_iso = orig_exp.to_rfc3339();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET expires_at = ?, never_expires = 1 WHERE emby_user_id = 'u-perm-renew'",
+        )
+        .bind(&orig_exp_iso)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let rev = pay
+            .revoke_entitlement(
+                "plan_renew",
+                "u-perm-renew",
+                r#"{"duration_days":30}"#,
+                r#"{"duration_days":30}"#,
+            )
+            .await;
+        assert_eq!(rev.action, "rollback_days");
+        assert!(
+            rev.never_expires,
+            "RevokeResult must preserve never_expires = true"
+        );
+
+        let (after_exp, after_never): (Option<String>, bool) = sqlx::query_as(
+            "SELECT expires_at, never_expires FROM emby_user_accounts WHERE emby_user_id = 'u-perm-renew'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            after_never,
+            "plan_renew revocation must NEVER clear never_expires = 1"
+        );
+        let parsed_after = after_exp
+            .as_deref()
+            .and_then(hexgate_db::parse_compat_timestamp)
+            .expect("valid rolled-back expires_at");
+        let expected_after = orig_exp - ChronoDuration::days(30);
+        assert!(
+            (parsed_after - expected_after).num_seconds().abs() <= 2,
+            "expires_at should be rolled back by 30 days"
+        );
+
+        // Part B (D5-P2-2): EPay orders must never poll XorPay in refresh_order_from_gateway
+        // or PaymentReconciler::run_once even when XorPay credentials are configured.
+        let now = Utc::now();
+        let overdue_exp = (now - ChronoDuration::minutes(10)).to_rfc3339();
+        let future_exp = (now + ChronoDuration::minutes(30)).to_rfc3339();
+        let old_created = (now - ChronoDuration::minutes(20)).to_rfc3339();
+
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, provider_order_id, pay_type,
+                query_token_hash, pay_status, grant_status, entitlement_snapshot_json,
+                expires_at, created_at, updated_at)
+               VALUES ('HX_EPAY_OVERDUE', 'prod_month', '月卡', 'plan_renew', 'u-perm-renew', 'perm_renew',
+                       1500, 1500, 'epay', 'epay_ov_1', 'alipay', 'tok_epay_ov', 'unpaid', 'none',
+                       '{"duration_days":30}', ?, ?, ?)"#,
+        )
+        .bind(&overdue_exp)
+        .bind(&old_created)
+        .bind(&old_created)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, provider_order_id, pay_type,
+                query_token_hash, pay_status, grant_status, entitlement_snapshot_json,
+                expires_at, created_at, updated_at)
+               VALUES ('HX_EPAY_STALE', 'prod_month', '月卡', 'plan_renew', 'u-perm-renew', 'perm_renew',
+                       1500, 1500, 'epay', 'epay_st_1', 'alipay', 'tok_epay_st', 'unpaid', 'none',
+                       '{"duration_days":30}', ?, ?, ?)"#,
+        )
+        .bind(&future_exp)
+        .bind(&old_created)
+        .bind(&old_created)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let refreshed = pay
+            .refresh_order_from_gateway("HX_EPAY_STALE", "admin", false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.pay_status, "unpaid");
+        assert_eq!(
+            xorpay_hits.load(Ordering::SeqCst),
+            0,
+            "refresh_order_from_gateway must skip XorPay query for epay orders"
+        );
+
+        let reconciler = PaymentReconciler::new(pay.clone());
+        let sum = reconciler.run_once().await.unwrap();
+        assert_eq!(
+            xorpay_hits.load(Ordering::SeqCst),
+            0,
+            "PaymentReconciler::run_once must make zero XorPay HTTP hits for epay orders"
+        );
+        assert_eq!(sum.expired_closed, 1);
+        assert_eq!(sum.stale_checked, 0);
+        assert_eq!(
+            pay.get_order("HX_EPAY_OVERDUE")
+                .await
+                .unwrap()
+                .unwrap()
+                .pay_status,
+            "expired"
+        );
+        assert_eq!(
+            pay.get_order("HX_EPAY_STALE")
+                .await
+                .unwrap()
+                .unwrap()
+                .pay_status,
+            "unpaid"
+        );
+
+        mock_xorpay.abort();
     }
 }

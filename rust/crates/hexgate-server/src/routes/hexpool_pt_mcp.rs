@@ -46,7 +46,8 @@ use hexgate_sources::downloaders::{
 };
 use hexgate_sources::pt::{fetch_pt_rss_feed, PtRssFeedItem, PtSource, PtSourceConfig};
 use hexgate_sources::ptadapter::{
-    execute_preview, parse_package_json, AdapterCredentials, AdapterPackage, AdapterPreviewResult,
+    execute_preview_with_http_client, parse_package_json, AdapterCredentials, AdapterPackage,
+    AdapterPreviewResult,
     ExecutionInput, RuntimeOptions, SettingField, AI_GUIDE_MARKDOWN,
 };
 use hexgate_sources::ptcatalog::{self, DRIVER_CUSTOM_SCRIPT, DRIVER_MTEAM_API};
@@ -4926,7 +4927,7 @@ fn effective_rss_url_for_instance(inst: &PluginInstanceConfig) -> (String, Strin
     (String::new(), "web".to_owned())
 }
 
-fn effective_proxy_for_pt_rss(
+pub(crate) fn effective_proxy_for_pt_rss(
     inst: &PluginInstanceConfig,
     target_url: &str,
     global_proxy: &str,
@@ -4951,7 +4952,7 @@ fn effective_proxy_for_pt_rss(
     (!gp.is_empty()).then(|| gp.to_owned())
 }
 
-fn build_pt_rss_http_client(
+pub(crate) fn build_pt_rss_http_client(
     state: &AppState,
     inst: &PluginInstanceConfig,
     target_url: &str,
@@ -7019,6 +7020,7 @@ fn merge_flat_preview_credentials(req: &mut AdapterPreviewReq) {
 
 async fn preview_custom_pt_adapter_inline(
     _auth: AdminAuth,
+    State(state): State<AppState>,
     Json(mut req): Json<AdapterPreviewReq>,
 ) -> Response {
     let raw_bytes = if !req.package_json.trim().is_empty() {
@@ -7036,7 +7038,84 @@ async fn preview_custom_pt_adapter_inline(
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
     merge_flat_preview_credentials(&mut req);
-    run_adapter_preview(&pkg, req, None).await
+    run_adapter_preview(&state, &pkg, req, None, None).await
+}
+
+fn apply_instance_fallback_credentials_for_adapter_preview(
+    inst: &PluginInstanceConfig,
+    req: &mut AdapterPreviewReq,
+) {
+    if req.base_url.trim().is_empty() && !inst.base_url.trim().is_empty() {
+        req.base_url = inst.base_url.trim().to_owned();
+    }
+
+    // Resolve explicit `extra["cookie"]` and `extra["api_key"]` FIRST so they are never
+    // skipped or overwritten by legacy `inst.token`.
+    let extra_cookie = pt_extra_str(inst, "cookie");
+    let extra_api_key = pt_extra_str(inst, "api_key");
+    if req.credentials.cookie.trim().is_empty() && !extra_cookie.is_empty() {
+        req.credentials.cookie = extra_cookie;
+    }
+    if req.credentials.api_key.trim().is_empty() && !extra_api_key.is_empty() {
+        req.credentials.api_key = extra_api_key;
+    }
+
+    let inst_token = inst.token.trim();
+    if !inst_token.is_empty() {
+        let auth_type = pt_extra_str(inst, "auth_type").to_ascii_lowercase();
+        let driver = pt_extra_str(inst, "driver").to_ascii_lowercase();
+        let is_api_key_only = matches!(auth_type.as_str(), "apikey" | "api_key" | "token")
+            || matches!(driver.as_str(), "mteam_api" | "torznab");
+        let is_cookie_only = auth_type == "cookie";
+
+        if is_api_key_only {
+            // API-key / token-based sites: NEVER copy `inst.token` into `cookie`.
+            if req.credentials.api_key.trim().is_empty() {
+                req.credentials.api_key = inst_token.to_owned();
+            }
+        } else if is_cookie_only {
+            // Cookie-based sites: NEVER copy `inst.token` into `api_key`.
+            if req.credentials.cookie.trim().is_empty() {
+                req.credentials.cookie = inst_token.to_owned();
+            }
+        } else {
+            // Unspecified auth_type/driver: avoid clobbering explicit fields and do not copy
+            // `inst.token` into `api_key` when a Cookie is already explicitly configured.
+            let has_cookie = !req.credentials.cookie.trim().is_empty();
+            let has_api_key = !req.credentials.api_key.trim().is_empty();
+            if !has_cookie {
+                req.credentials.cookie = inst_token.to_owned();
+            }
+            if !has_api_key && !has_cookie {
+                req.credentials.api_key = inst_token.to_owned();
+            }
+        }
+    }
+
+    if req.credentials.authorization.trim().is_empty() {
+        let auth = pt_extra_str(inst, "authorization");
+        if !auth.is_empty() {
+            req.credentials.authorization = auth;
+        }
+    }
+    if req.credentials.passkey.trim().is_empty() {
+        let pk = pt_extra_str(inst, "passkey");
+        if !pk.is_empty() {
+            req.credentials.passkey = pk;
+        }
+    }
+    if req.credentials.rss_url.trim().is_empty() {
+        let rss = pt_extra_str(inst, "rss_url");
+        if !rss.is_empty() {
+            req.credentials.rss_url = rss;
+        }
+    }
+    if req.credentials.user_agent.trim().is_empty() {
+        let ua = pt_extra_str(inst, "user_agent");
+        if !ua.is_empty() {
+            req.credentials.user_agent = ua;
+        }
+    }
 }
 
 async fn preview_custom_pt_adapter_by_id(
@@ -7058,76 +7137,70 @@ async fn preview_custom_pt_adapter_by_id(
     let mut req = body.map(|b| b.0).unwrap_or_default();
     merge_flat_preview_credentials(&mut req);
 
+    let instances = state.config.read().plugins.instances.clone();
+    let matched_inst = instances
+        .iter()
+        .find(|i| {
+            i.plugin_type.trim().eq_ignore_ascii_case("pt")
+                && pt_extra_str(i, "custom_adapter_id").eq_ignore_ascii_case(&pkg.id)
+        })
+        .or_else(|| {
+            instances.iter().find(|i| {
+                i.plugin_type.trim().eq_ignore_ascii_case("pt")
+                    && (pt_extra_str(i, "site_id").eq_ignore_ascii_case(&pkg.id)
+                        || i.id.trim().eq_ignore_ascii_case(&pkg.id))
+            })
+        })
+        .cloned();
+
     // Auto-fallback to saved PT plugin instance credentials matching `custom_adapter_id` FIRST,
     // then `site_id` or `id`, when neither `cookie` nor `api_key` was explicitly provided.
-    if req.credentials.cookie.trim().is_empty() && req.credentials.api_key.trim().is_empty() {
-        let instances = state.config.read().plugins.instances.clone();
-        let matched_inst = instances
-            .iter()
-            .find(|i| {
-                i.plugin_type.trim().eq_ignore_ascii_case("pt")
-                    && pt_extra_str(i, "custom_adapter_id").eq_ignore_ascii_case(&pkg.id)
-            })
-            .or_else(|| {
-                instances.iter().find(|i| {
-                    i.plugin_type.trim().eq_ignore_ascii_case("pt")
-                        && (pt_extra_str(i, "site_id").eq_ignore_ascii_case(&pkg.id)
-                            || i.id.trim().eq_ignore_ascii_case(&pkg.id))
-                })
-            });
-        if let Some(inst) = matched_inst {
-            if req.base_url.trim().is_empty() && !inst.base_url.trim().is_empty() {
-                req.base_url = inst.base_url.trim().to_owned();
-            }
-            let inst_token = inst.token.trim();
-            if !inst_token.is_empty() {
-                req.credentials.cookie = inst_token.to_owned();
-                req.credentials.api_key = inst_token.to_owned();
-            } else {
-                let extra_cookie = pt_extra_str(inst, "cookie");
-                if !extra_cookie.is_empty() {
-                    req.credentials.cookie = extra_cookie;
-                }
-                let extra_api_key = pt_extra_str(inst, "api_key");
-                if !extra_api_key.is_empty() {
-                    req.credentials.api_key = extra_api_key;
-                }
-            }
-            if req.credentials.authorization.trim().is_empty() {
-                let auth = pt_extra_str(inst, "authorization");
-                if !auth.is_empty() {
-                    req.credentials.authorization = auth;
-                }
-            }
-            if req.credentials.passkey.trim().is_empty() {
-                let pk = pt_extra_str(inst, "passkey");
-                if !pk.is_empty() {
-                    req.credentials.passkey = pk;
-                }
-            }
-            if req.credentials.rss_url.trim().is_empty() {
-                let rss = pt_extra_str(inst, "rss_url");
-                if !rss.is_empty() {
-                    req.credentials.rss_url = rss;
-                }
-            }
-            if req.credentials.user_agent.trim().is_empty() {
-                let ua = pt_extra_str(inst, "user_agent");
-                if !ua.is_empty() {
-                    req.credentials.user_agent = ua;
-                }
-            }
-        }
+    if req.credentials.cookie.trim().is_empty()
+        && req.credentials.api_key.trim().is_empty()
+        && let Some(ref inst) = matched_inst
+    {
+        apply_instance_fallback_credentials_for_adapter_preview(inst, &mut req);
     }
 
     let stored_settings = parse_adapter_settings_json(&row.settings_json);
-    run_adapter_preview(&pkg, req, Some(stored_settings)).await
+    run_adapter_preview(&state, &pkg, req, Some(stored_settings), matched_inst.as_ref()).await
+}
+
+fn build_pt_adapter_preview_http_client(
+    state: &AppState,
+    matched_inst: Option<&PluginInstanceConfig>,
+    target_url: &str,
+) -> Option<reqwest::Client> {
+    let global_proxy = state.config.read().system.proxy.clone();
+    let effective_proxy = match matched_inst {
+        Some(inst) => effective_proxy_for_pt_rss(inst, target_url, &global_proxy),
+        None => {
+            if crate::state::is_private_or_local_base_url(target_url) {
+                Some("direct".to_owned())
+            } else {
+                let gp = global_proxy.trim();
+                (!gp.is_empty()).then(|| gp.to_owned())
+            }
+        }
+    };
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15));
+    if let Some(inst) = matched_inst
+        && inst.insecure_tls
+    {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder = hexgate_drivers::apply_optional_proxy(builder, effective_proxy.as_deref());
+    builder.build().ok()
 }
 
 async fn run_adapter_preview(
+    state: &AppState,
     pkg: &AdapterPackage,
     mut req: AdapterPreviewReq,
     stored_settings: Option<BTreeMap<String, String>>,
+    matched_inst: Option<&PluginInstanceConfig>,
 ) -> Response {
     if let Some(settings) = stored_settings {
         for (k, v) in settings {
@@ -7159,9 +7232,16 @@ async fn run_adapter_preview(
         timeout: Duration::from_secs(15),
         allow_http_local_ports: false,
     };
+    let effective_target = if !opts.base_url.is_empty() {
+        opts.base_url.clone()
+    } else {
+        pkg.primary_base_url()
+    };
+    let preview_http = build_pt_adapter_preview_http_client(state, matched_inst, &effective_target);
     let started = Instant::now();
-    // Strictly read-only: `execute_preview` blocks `"download"` with `HexError::RiskBlocked`
-    let result = execute_preview(pkg, &op, &input, &opts).await;
+    // Strictly read-only: `execute_preview_with_http_client` blocks `"download"` with `HexError::RiskBlocked`
+    let result =
+        execute_preview_with_http_client(pkg, &op, &input, &opts, preview_http).await;
     let duration_ms = started.elapsed().as_millis() as u64;
     match result {
         Ok(AdapterPreviewResult::Profile { profile }) => api_ok(json!({
@@ -7415,6 +7495,14 @@ struct RunPtCookieSyncReq {
     cookiecloud_user_agent: String,
 }
 
+fn effective_proxy_for_cookiecloud<'a>(cc_url: &str, global_proxy: &'a str) -> Option<&'a str> {
+    if crate::state::is_private_or_local_base_url(cc_url) {
+        return Some("direct");
+    }
+    let gp = global_proxy.trim();
+    (!gp.is_empty()).then_some(gp)
+}
+
 async fn run_pt_cookie_sync(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -7452,14 +7540,8 @@ async fn run_pt_cookie_sync(
     };
     let auto_create = req.auto_create.unwrap_or(sync_cfg.cookiecloud_auto_create);
 
-    let payload = match fetch_cookiecloud(
-        &cc_url,
-        &cc_uuid,
-        &cc_password,
-        (!proxy.trim().is_empty()).then_some(proxy.as_str()),
-    )
-    .await
-    {
+    let effective_proxy = effective_proxy_for_cookiecloud(&cc_url, &proxy);
+    let payload = match fetch_cookiecloud(&cc_url, &cc_uuid, &cc_password, effective_proxy).await {
         Ok(p) => p,
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     };
@@ -8048,6 +8130,19 @@ fn collect_upload_and_organizer_coverage(
     (upload_tasks, organizer_tasks)
 }
 
+fn is_downloader_plugin_instance(state: &AppState, inst: &PluginInstanceConfig) -> bool {
+    inst.normalized_category() == "downloader"
+        || matches!(
+            inst.plugin_type.trim().to_ascii_lowercase().as_str(),
+            "qbittorrent" | "qb" | "transmission" | "tr"
+        )
+        || state
+            .plugin_host
+            .resolve_external_category(&inst.plugin_type)
+            .as_deref()
+            == Some("downloader")
+}
+
 async fn evaluate_downloader_landing_health(state: &AppState) -> Value {
     let cfg = state.config.read().clone();
     let default_save_dir = cfg.subscription.default_save_dir.clone();
@@ -8062,12 +8157,7 @@ async fn evaluate_downloader_landing_health(state: &AppState) -> Value {
     // Build effective path mappings list matching Go `effectiveDownloaderPathMappings`
     let mut mappings: Vec<DownloaderPathMapping> = cfg.subscription.downloader_path_mappings.clone();
     for inst in &cfg.plugins.instances {
-        let is_dl = inst.normalized_category() == "downloader"
-            || matches!(
-                inst.plugin_type.trim().to_ascii_lowercase().as_str(),
-                "qbittorrent" | "qb" | "transmission" | "tr"
-            );
-        if !is_dl || !inst.enabled {
+        if !is_downloader_plugin_instance(state, inst) || !inst.enabled {
             continue;
         }
         let remote_pref = pt_extra_str(inst, "default_save_path")
@@ -8100,12 +8190,7 @@ async fn evaluate_downloader_landing_health(state: &AppState) -> Value {
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for inst in &cfg.plugins.instances {
-        let is_dl = inst.normalized_category() == "downloader"
-            || matches!(
-                inst.plugin_type.trim().to_ascii_lowercase().as_str(),
-                "qbittorrent" | "qb" | "transmission" | "tr"
-            );
-        if !is_dl {
+        if !is_downloader_plugin_instance(state, inst) {
             continue;
         }
         let id = inst.id.trim().to_owned();
@@ -8794,11 +8879,7 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
             .instances
             .iter()
             .find(|inst| {
-                (inst.normalized_category() == "downloader"
-                    || matches!(
-                        inst.plugin_type.trim().to_ascii_lowercase().as_str(),
-                        "qbittorrent" | "qb" | "transmission" | "tr"
-                    ))
+                is_downloader_plugin_instance(&state, inst)
                     && (inst.id.trim().eq_ignore_ascii_case(&target_id)
                         || inst.name.trim().eq_ignore_ascii_case(&target_id))
             })
@@ -20284,5 +20365,134 @@ function download(ctx) {
             }
             _ => panic!("expected Magnet redirect"),
         }
+    }
+
+    #[test]
+    fn wave26_d4_custom_adapter_preview_isolates_explicit_credentials_and_local_cookiecloud_bypasses_proxy() {
+        // 1a. Explicit `extra["api_key"]` + Cookie in `inst.token` preserves explicit `api_key`
+        //     separately from `cookie` instead of overwriting `api_key` with `inst.token`.
+        let mut inst_mixed = PluginInstanceConfig {
+            id: "pt-custom-mixed".into(),
+            name: "CustomMixed".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://custom.pt.example".into(),
+            token: "uid=100; pass=cookie_secret".into(),
+            ..Default::default()
+        };
+        inst_mixed.extra.insert(
+            "api_key".into(),
+            serde_yaml_ng::Value::String("explicit-api-key-123".into()),
+        );
+        let mut req_mixed = AdapterPreviewReq::default();
+        apply_instance_fallback_credentials_for_adapter_preview(&inst_mixed, &mut req_mixed);
+        assert_eq!(req_mixed.base_url, "https://custom.pt.example");
+        assert_eq!(req_mixed.credentials.api_key, "explicit-api-key-123");
+        assert_eq!(req_mixed.credentials.cookie, "uid=100; pass=cookie_secret");
+
+        // 1b. `auth_type: "api_key"` with `inst.token` NEVER copies `inst.token` into `cookie`.
+        let mut inst_apikey = PluginInstanceConfig {
+            id: "pt-custom-apikey".into(),
+            name: "CustomApiKey".into(),
+            plugin_type: "pt".into(),
+            category: "source".into(),
+            enabled: true,
+            token: "secret-api-token-only".into(),
+            ..Default::default()
+        };
+        inst_apikey.extra.insert(
+            "auth_type".into(),
+            serde_yaml_ng::Value::String("api_key".into()),
+        );
+        let mut req_apikey = AdapterPreviewReq::default();
+        apply_instance_fallback_credentials_for_adapter_preview(&inst_apikey, &mut req_apikey);
+        assert_eq!(req_apikey.credentials.api_key, "secret-api-token-only");
+        assert!(
+            req_apikey.credentials.cookie.is_empty(),
+            "api_key auth_type must never copy inst.token into cookie"
+        );
+
+        // 1c. `driver: "mteam_api"` with `inst.token` NEVER copies `inst.token` into `cookie`.
+        let mut inst_mteam = PluginInstanceConfig {
+            id: "pt-mteam-driver".into(),
+            plugin_type: "pt".into(),
+            token: "mteam-api-key-xyz".into(),
+            ..Default::default()
+        };
+        inst_mteam.extra.insert(
+            "driver".into(),
+            serde_yaml_ng::Value::String("mteam_api".into()),
+        );
+        let mut req_mteam = AdapterPreviewReq::default();
+        apply_instance_fallback_credentials_for_adapter_preview(&inst_mteam, &mut req_mteam);
+        assert_eq!(req_mteam.credentials.api_key, "mteam-api-key-xyz");
+        assert!(req_mteam.credentials.cookie.is_empty());
+
+        // 1d. `auth_type: "cookie"` with `inst.token` NEVER copies `inst.token` into `api_key`.
+        let mut inst_cookie_only = PluginInstanceConfig {
+            id: "pt-cookie-only".into(),
+            plugin_type: "pt".into(),
+            token: "uid=200; pass=only_cookie".into(),
+            ..Default::default()
+        };
+        inst_cookie_only.extra.insert(
+            "auth_type".into(),
+            serde_yaml_ng::Value::String("cookie".into()),
+        );
+        let mut req_cookie_only = AdapterPreviewReq::default();
+        apply_instance_fallback_credentials_for_adapter_preview(
+            &inst_cookie_only,
+            &mut req_cookie_only,
+        );
+        assert_eq!(req_cookie_only.credentials.cookie, "uid=200; pass=only_cookie");
+        assert!(
+            req_cookie_only.credentials.api_key.is_empty(),
+            "cookie auth_type must never copy inst.token into api_key"
+        );
+
+        // 1e. Explicit `extra["cookie"]` without `auth_type` must not copy `inst.token` into `api_key`.
+        let mut inst_explicit_cookie = PluginInstanceConfig {
+            id: "pt-explicit-cookie".into(),
+            plugin_type: "pt".into(),
+            token: "legacy-token".into(),
+            ..Default::default()
+        };
+        inst_explicit_cookie.extra.insert(
+            "cookie".into(),
+            serde_yaml_ng::Value::String("uid=300; pass=explicit".into()),
+        );
+        let mut req_explicit_cookie = AdapterPreviewReq::default();
+        apply_instance_fallback_credentials_for_adapter_preview(
+            &inst_explicit_cookie,
+            &mut req_explicit_cookie,
+        );
+        assert_eq!(req_explicit_cookie.credentials.cookie, "uid=300; pass=explicit");
+        assert!(req_explicit_cookie.credentials.api_key.is_empty());
+
+        // 2. Private/local CookieCloud URL resolves to `Some("direct")` while public URL preserves `system.proxy`.
+        assert_eq!(
+            effective_proxy_for_cookiecloud("http://127.0.0.1:8088", "http://198.51.100.10:7890"),
+            Some("direct")
+        );
+        assert_eq!(
+            effective_proxy_for_cookiecloud("http://192.168.1.50:8088", "http://198.51.100.10:7890"),
+            Some("direct")
+        );
+        assert_eq!(
+            effective_proxy_for_cookiecloud("http://localhost:8088", "http://198.51.100.10:7890"),
+            Some("direct")
+        );
+        assert_eq!(
+            effective_proxy_for_cookiecloud(
+                "https://cookiecloud.example.com",
+                "http://198.51.100.10:7890"
+            ),
+            Some("http://198.51.100.10:7890")
+        );
+        assert_eq!(
+            effective_proxy_for_cookiecloud("https://cookiecloud.example.com", "   "),
+            None
+        );
     }
 }

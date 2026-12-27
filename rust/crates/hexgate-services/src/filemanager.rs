@@ -645,6 +645,87 @@ struct MemListCacheEntry {
     cached_at: Instant,
 }
 
+fn build_filemanager_http_client(insecure: bool, proxy: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .danger_accept_invalid_certs(insecure);
+    match proxy {
+        Some(p) => {
+            let proxy_obj = reqwest::Proxy::all(p)
+                .map_err(|e| HexError::Config(format!("invalid system proxy: {e}")))?;
+            builder = builder.proxy(proxy_obj);
+        }
+        None => {
+            builder = builder.no_proxy();
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| HexError::Network(format!("filemanager http client init failed: {e}")))
+}
+
+fn normalize_system_proxy(proxy: Option<&str>) -> Option<&str> {
+    let trimmed = proxy.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn is_private_or_local_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000)
+}
+
+/// Returns `true` when `raw` targets a local, loopback, private, link-local, or CGNAT
+/// host/IP that must always bypass any configured outbound HTTP proxy.
+pub fn is_private_or_local_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host_str) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_str
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_private_or_local_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    is_private_or_local_ipv4(mapped)
+                } else {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+            }
+        };
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct FileManagerService {
     drivers: DriverRegistry,
@@ -652,31 +733,51 @@ pub struct FileManagerService {
     pool115: Arc<RwLock<Option<Pool115>>>,
     local: LocalFileManager,
     host_policies: HostPolicyRegistry,
-    http: reqwest::Client,
-    http_insecure: reqwest::Client,
+    http_direct: reqwest::Client,
+    http_direct_insecure: reqwest::Client,
+    http_proxy: Arc<RwLock<Option<(reqwest::Client, reqwest::Client)>>>,
     list_cache: Arc<DashMap<String, MemListCacheEntry>>,
 }
 
 impl FileManagerService {
     pub fn new(drivers: DriverRegistry, store: Store) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
-        let http_insecure = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap_or_default();
+        let http_direct = build_filemanager_http_client(false, None).unwrap_or_default();
+        let http_direct_insecure = build_filemanager_http_client(true, None).unwrap_or_default();
         Self {
             drivers,
             store: Arc::new(RwLock::new(store)),
             pool115: Arc::new(RwLock::new(None)),
             local: LocalFileManager::default(),
             host_policies: HostPolicyRegistry::new(),
-            http,
-            http_insecure,
+            http_direct,
+            http_direct_insecure,
+            http_proxy: Arc::new(RwLock::new(None)),
             list_cache: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Hot-reload the outbound HTTP/SOCKS system proxy used for non-local direct downloads.
+    /// Empty strings and `"direct"` / `"none"` / `"off"` clear the proxy back to direct `.no_proxy()`.
+    pub fn set_system_proxy(&self, proxy: Option<&str>) {
+        let next = match normalize_system_proxy(proxy) {
+            None => None,
+            Some(proxy_url) => match (
+                build_filemanager_http_client(false, Some(proxy_url)),
+                build_filemanager_http_client(true, Some(proxy_url)),
+            ) {
+                (Ok(normal), Ok(insecure)) => Some((normal, insecure)),
+                (Err(err), _) | (_, Err(err)) => {
+                    warn!(
+                        proxy = %proxy_url,
+                        error = %err,
+                        "ignoring invalid filemanager system proxy; falling back to direct"
+                    );
+                    None
+                }
+            },
+        };
+        if let Ok(mut g) = self.http_proxy.write() {
+            *g = next;
         }
     }
 
@@ -741,11 +842,21 @@ impl FileManagerService {
         clean != trimmed && self.drivers.driver_insecure_tls(clean)
     }
 
-    fn http_client_for_storage(&self, storage: &str) -> &reqwest::Client {
-        if self.is_storage_insecure_tls(storage) {
-            &self.http_insecure
+    fn select_http_client(&self, url: &str, insecure: bool) -> reqwest::Client {
+        if !is_private_or_local_url(url)
+            && let Ok(guard) = self.http_proxy.read()
+            && let Some((normal, insecure_client)) = guard.as_ref()
+        {
+            return if insecure {
+                insecure_client.clone()
+            } else {
+                normal.clone()
+            };
+        }
+        if insecure {
+            self.http_direct_insecure.clone()
         } else {
-            &self.http
+            self.http_direct.clone()
         }
     }
 
@@ -2707,7 +2818,8 @@ impl FileManagerService {
             return Ok((copied, false));
         }
 
-        let mut req = self.http_client_for_storage(storage).get(url);
+        let insecure = self.is_storage_insecure_tls(storage);
+        let mut req = self.select_http_client(url, insecure).get(url);
         for (k, v) in headers {
             req = req.header(k, v);
         }
@@ -2937,9 +3049,13 @@ impl FileManagerService {
                 let dl = source
                     .resolve_download(&file.pick_code, UA_115_DISK)
                     .await?;
-                let sign_val =
-                    sha1_range_from_download_url(&self.http, &dl.url, &dl.headers, &init.sign_check)
-                        .await?;
+                let sign_val = sha1_range_from_download_url(
+                    source.client().http_client(),
+                    &dl.url,
+                    &dl.headers,
+                    &init.sign_check,
+                )
+                .await?;
                 let retry = target
                     .rapid_upload_single(
                         file.size as u64,
@@ -5611,5 +5727,146 @@ mod tests {
                 Err(HexError::InvalidInput(msg)) if msg.contains("not a regular file")
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn wave26_d2_filemanager_proxy_hot_reload_and_local_bypass() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(is_private_or_local_url("http://127.0.0.1:8080/a"));
+        assert!(is_private_or_local_url("http://localhost:5244/d/x"));
+        assert!(is_private_or_local_url("http://[::1]:8080/a"));
+        assert!(is_private_or_local_url("http://10.0.0.5/file"));
+        assert!(is_private_or_local_url("http://192.168.1.10/file"));
+        assert!(is_private_or_local_url("http://172.16.0.1/file"));
+        assert!(is_private_or_local_url("http://169.254.1.1/file"));
+        assert!(is_private_or_local_url("http://100.64.0.1/file"));
+        assert!(is_private_or_local_url("http://nas.local/a"));
+        assert!(is_private_or_local_url("http://emby.internal/a"));
+        assert!(is_private_or_local_url("http://[fd00::1]/a"));
+        assert!(is_private_or_local_url("http://[fe80::1]/a"));
+        assert!(!is_private_or_local_url("https://cdn.example.com/video.mkv"));
+        assert!(!is_private_or_local_url("http://8.8.8.8/file"));
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits_srv = proxy_hits.clone();
+        let proxy_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let hits = proxy_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nvia-proxy!";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let local_hits = Arc::new(AtomicUsize::new(0));
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_hits_srv = local_hits.clone();
+        let local_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = local_listener.accept().await else {
+                    break;
+                };
+                let hits = local_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nvia-local!";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().await.unwrap();
+        let fm = FileManagerService::new(DriverRegistry::new(), db.store());
+        let fm_clone = fm.clone();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Hot-reload proxy propagates to clones and routes public URLs via proxy
+        fm.set_system_proxy(Some(&format!("http://{proxy_addr}")));
+        assert!(fm_clone.http_proxy.read().unwrap().is_some());
+
+        let pub_dest = tmp.path().join("pub.bin");
+        let (pub_bytes, pub_cancelled) = fm_clone
+            .stream_download_to_file(
+                "public",
+                "http://public.example.test/file.bin",
+                &HashMap::new(),
+                &pub_dest,
+                "file.bin",
+                10,
+                None,
+                &mut None::<fn(TransferProgress)>,
+            )
+            .await
+            .unwrap();
+        assert!(!pub_cancelled);
+        assert_eq!(pub_bytes, 10);
+        assert_eq!(fs::read_to_string(&pub_dest).unwrap(), "via-proxy!");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Private/local URLs ALWAYS bypass proxy and hit direct `.no_proxy()` client
+        let local_dest = tmp.path().join("local.bin");
+        let (local_bytes, local_cancelled) = fm_clone
+            .stream_download_to_file(
+                "local",
+                &format!("http://{local_addr}/file.bin"),
+                &HashMap::new(),
+                &local_dest,
+                "file.bin",
+                10,
+                None,
+                &mut None::<fn(TransferProgress)>,
+            )
+            .await
+            .unwrap();
+        assert!(!local_cancelled);
+        assert_eq!(local_bytes, 10);
+        assert_eq!(fs::read_to_string(&local_dest).unwrap(), "via-local!");
+        assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Clearing via direct/none/off/empty/None resets back to direct
+        for clear_val in [Some("direct"), Some("none"), Some("off"), Some(""), None] {
+            fm.set_system_proxy(Some(&format!("http://{proxy_addr}")));
+            assert!(fm_clone.http_proxy.read().unwrap().is_some());
+            fm.set_system_proxy(clear_val);
+            assert!(
+                fm_clone.http_proxy.read().unwrap().is_none(),
+                "expected proxy cleared for {clear_val:?}"
+            );
+        }
+
+        // Direct client still reaches local server after clearing proxy
+        let after_clear = fm_clone
+            .select_http_client(&format!("http://{local_addr}/after"), false)
+            .get(format!("http://{local_addr}/after"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(after_clear, "via-local!");
+        assert_eq!(local_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        proxy_server.abort();
+        local_server.abort();
     }
 }

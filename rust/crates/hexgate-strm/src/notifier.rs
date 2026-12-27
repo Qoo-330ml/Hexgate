@@ -316,6 +316,54 @@ fn collect_emby_targets(cfg: &EmbyConfig) -> Vec<EmbyTargetServer> {
     targets
 }
 
+fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_local_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_private_or_local_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    let ip_candidate = host.split('%').next().unwrap_or(host);
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        return is_private_or_local_ip(ip);
+    }
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || (!lower.contains('.') && !lower.contains(':'))
+}
+
 /// Triggers Lux, Jellyfin, or Emby incremental library refresh right after STRM generation or deletion.
 /// - Authenticates via `X-Emby-Token` header (never leaks `?api_key=` in URLs).
 /// - Automatically detects Jellyfin/root servers when `/emby/...` responds 404.
@@ -324,6 +372,7 @@ fn collect_emby_targets(cfg: &EmbyConfig) -> Vec<EmbyTargetServer> {
 #[derive(Clone)]
 pub struct MediaServerNotifier {
     http: reqwest::Client,
+    direct_http: reqwest::Client,
     folders_cache: Arc<Mutex<HashMap<String, CachedMediaFolders>>>,
     prefix_cache: Arc<Mutex<HashMap<String, EmbyApiPrefix>>>,
 }
@@ -331,13 +380,27 @@ pub struct MediaServerNotifier {
 impl MediaServerNotifier {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_default();
+        let direct_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .no_proxy()
             .build()
             .unwrap_or_default();
         Self {
             http,
+            direct_http,
             folders_cache: Arc::new(Mutex::new(HashMap::new())),
             prefix_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn client_for_url(&self, url: &str) -> &reqwest::Client {
+        if is_private_or_local_url(url) {
+            &self.direct_http
+        } else {
+            &self.http
         }
     }
 
@@ -398,7 +461,7 @@ impl MediaServerNotifier {
         let mut last_resp: Option<reqwest::Response> = None;
         for (idx, (url, prefix)) in candidates.iter().enumerate() {
             let resp = self
-                .http
+                .client_for_url(url)
                 .get(url)
                 .header("X-Emby-Token", &target.api_key)
                 .send()
@@ -429,7 +492,10 @@ impl MediaServerNotifier {
         let candidates = self.candidate_urls(target, endpoint);
         let mut last_resp: Option<reqwest::Response> = None;
         for (idx, (url, prefix)) in candidates.iter().enumerate() {
-            let mut req = self.http.post(url).header("X-Emby-Token", &target.api_key);
+            let mut req = self
+                .client_for_url(url)
+                .post(url)
+                .header("X-Emby-Token", &target.api_key);
             if let Some(payload) = body {
                 req = req.json(payload);
             }
@@ -538,7 +604,7 @@ impl MediaServerNotifier {
             Some(id) if !id.is_empty() => format!("{base}/api/libraries/{id}/scan"),
             _ => format!("{base}/api/libraries/scan"),
         };
-        let mut req = self.http.post(&url);
+        let mut req = self.client_for_url(&url).post(&url);
         if !cfg.api_token.trim().is_empty() {
             req = req.bearer_auth(cfg.api_token.trim());
         }
@@ -1458,5 +1524,60 @@ mod tests {
         assert!(seen_deleted, "expected Movie2.strm deletion event");
 
         watcher.stop().await;
+    }
+
+    #[test]
+    fn wave26_d2_notifier_bypasses_env_proxy_for_local_urls() {
+        for local_url in [
+            "http://127.0.0.1:8096",
+            "http://[::1]:8096",
+            "http://localhost:8096/emby/Library/Refresh",
+            "http://emby.localhost:8096",
+            "http://nas.local:8096",
+            "http://emby:8096",
+            "http://lux:3000/api/libraries/scan",
+            "http://10.0.0.5:8096",
+            "http://172.16.0.10:8096",
+            "http://192.168.1.50:8096",
+            "http://169.254.10.20:8096",
+            "http://100.64.0.1:8096",
+            "http://[fd00::1]:8096",
+            "http://[fe80::1]:8096",
+        ] {
+            assert!(
+                is_private_or_local_url(local_url),
+                "expected local/private URL to bypass proxy: {local_url}"
+            );
+        }
+
+        for public_url in [
+            "https://emby.example.com",
+            "https://1.1.1.1:8920",
+            "https://[2606:4700:4700::1111]:8920",
+            "not-a-valid-url",
+        ] {
+            assert!(
+                !is_private_or_local_url(public_url),
+                "expected public/invalid URL to use default client: {public_url}"
+            );
+        }
+
+        let notifier = MediaServerNotifier::new();
+        assert!(std::ptr::eq(
+            notifier.client_for_url("http://127.0.0.1:8096"),
+            &notifier.direct_http
+        ));
+        assert!(std::ptr::eq(
+            notifier.client_for_url("http://emby:8096"),
+            &notifier.direct_http
+        ));
+        assert!(std::ptr::eq(
+            notifier.client_for_url("http://192.168.1.10:3000/api/libraries/scan"),
+            &notifier.direct_http
+        ));
+        assert!(std::ptr::eq(
+            notifier.client_for_url("https://emby.example.com/emby/Library/Refresh"),
+            &notifier.http
+        ));
     }
 }

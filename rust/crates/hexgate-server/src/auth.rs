@@ -987,20 +987,7 @@ pub fn is_emby_account_expired(
     never_expires: bool,
     now_local: chrono::DateTime<chrono::Local>,
 ) -> bool {
-    if never_expires {
-        return false;
-    }
-    let Some(raw) = expires_at.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let today = now_local.date_naive();
-    if raw.len() == 10
-        && let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-    {
-        return date < today;
-    }
-    hexgate_db::parse_compat_timestamp(raw)
-        .is_some_and(|dt| dt.with_timezone(&chrono::Local).date_naive() < today)
+    hexgate_db::is_emby_account_expired(expires_at, never_expires, now_local)
 }
 
 fn is_safe_emby_user_id(uid: &str) -> bool {

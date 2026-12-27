@@ -365,10 +365,17 @@ pub async fn fetch_cookiecloud(
     }
 
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(20));
-    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = proxy.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case("direct")
+            && !s.eq_ignore_ascii_case("none")
+            && !s.eq_ignore_ascii_case("off")
+    }) {
         let proxy_obj =
             reqwest::Proxy::all(p).map_err(|e| HexError::Config(format!("invalid proxy: {e}")))?;
         builder = builder.proxy(proxy_obj);
+    } else {
+        builder = builder.no_proxy();
     }
     let http = builder
         .build()
@@ -533,12 +540,15 @@ pub fn sync_cookies_to_pt_instances(
             .and_then(find_pt_preset_by_id)
             .or_else(|| match_pt_preset_by_host(&inst.base_url));
 
-        if let Some(ref p) = preset {
+        let preset_disallows_cookie = if let Some(ref p) = preset {
             handled_preset_ids.insert(p.id.clone());
-            if !p.supports_cookie() {
-                report.skipped_api_key += 1;
-                continue;
-            }
+            !p.supports_cookie()
+        } else {
+            false
+        };
+        if preset_disallows_cookie || is_api_key_pt_extra(inst) {
+            report.skipped_api_key += 1;
+            continue;
         }
 
         let mut hosts = Vec::new();
@@ -614,6 +624,27 @@ pub fn sync_cookies_to_pt_instances(
     }
 
     report
+}
+
+fn is_api_key_pt_extra(inst: &PluginInstanceConfig) -> bool {
+    let driver = inst
+        .extra
+        .get("driver")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if driver.eq_ignore_ascii_case("mteam_api") || driver.eq_ignore_ascii_case("torznab") {
+        return true;
+    }
+    let auth_type = inst
+        .extra
+        .get("auth_type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    auth_type.eq_ignore_ascii_case("apikey")
+        || auth_type.eq_ignore_ascii_case("api_key")
+        || auth_type.eq_ignore_ascii_case("token")
 }
 
 fn insert_extra_string<V>(map: &mut BTreeMap<String, V>, key: &str, value: &str)
@@ -745,5 +776,174 @@ mod tests {
             instances[0].extra.get("user_agent").and_then(|v| v.as_str()),
             Some("Mozilla/5.0 CustomUA")
         );
+    }
+
+    #[test]
+    fn wave26_d4_cookiesync_skips_non_preset_api_key_pt_instances() {
+        let mut cookie_data = BTreeMap::new();
+        for host in [
+            "custom-mteam.example.com",
+            "custom-torznab.example.com",
+            "custom-apikey1.example.com",
+            "custom-apikey2.example.com",
+            "custom-token.example.com",
+            "custom-cookie.example.com",
+        ] {
+            cookie_data.insert(
+                host.to_owned(),
+                vec![CookieCloudItem {
+                    name: "c_secure_uid".into(),
+                    value: "synced_val".into(),
+                    domain: format!(".{host}"),
+                    ..Default::default()
+                }],
+            );
+        }
+        let payload = CookieCloudPayload {
+            cookie_data,
+            ..Default::default()
+        };
+
+        let make_inst = |id: &str, url: &str, token: &str, driver: Option<&str>, auth: Option<&str>| {
+            let mut inst = PluginInstanceConfig {
+                id: id.into(),
+                plugin_type: "pt".into(),
+                base_url: url.into(),
+                token: token.into(),
+                ..Default::default()
+            };
+            if let Some(d) = driver {
+                insert_extra_string(&mut inst.extra, "driver", d);
+            }
+            if let Some(a) = auth {
+                insert_extra_string(&mut inst.extra, "auth_type", a);
+            }
+            inst
+        };
+
+        let mut instances = vec![
+            make_inst(
+                "pt_custom_mteam",
+                "https://custom-mteam.example.com",
+                "keep-mteam-key",
+                Some(" mteam_api "),
+                None,
+            ),
+            make_inst(
+                "pt_custom_torznab",
+                "https://custom-torznab.example.com",
+                "keep-torznab-key",
+                Some("Torznab"),
+                None,
+            ),
+            make_inst(
+                "pt_custom_api_key",
+                "https://custom-apikey1.example.com",
+                "keep-api-key",
+                None,
+                Some(" api_key "),
+            ),
+            make_inst(
+                "pt_custom_apikey",
+                "https://custom-apikey2.example.com",
+                "keep-apikey",
+                None,
+                Some("APIKEY"),
+            ),
+            make_inst(
+                "pt_custom_token",
+                "https://custom-token.example.com",
+                "keep-token",
+                None,
+                Some("Token"),
+            ),
+            make_inst(
+                "pt_custom_cookie",
+                "https://custom-cookie.example.com",
+                "old-cookie",
+                Some("nexusphp"),
+                Some("cookie"),
+            ),
+        ];
+
+        let report = sync_cookies_to_pt_instances(
+            &mut instances,
+            &payload,
+            false,
+            None,
+            Some(1_700_000_000.0),
+        );
+
+        assert_eq!(report.skipped_api_key, 5);
+        assert_eq!(report.updated, 1);
+        assert_eq!(instances[0].token, "keep-mteam-key");
+        assert_eq!(instances[1].token, "keep-torznab-key");
+        assert_eq!(instances[2].token, "keep-api-key");
+        assert_eq!(instances[3].token, "keep-apikey");
+        assert_eq!(instances[4].token, "keep-token");
+        assert_eq!(instances[5].token, "c_secure_uid=synced_val");
+    }
+
+    #[tokio::test]
+    async fn wave26_d2_fetch_cookiecloud_accepts_direct_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut cookie_data = BTreeMap::new();
+        cookie_data.insert(
+            "chdbits.co".into(),
+            vec![CookieCloudItem {
+                name: "uid".into(),
+                value: "ok".into(),
+                domain: ".chdbits.co".into(),
+                ..Default::default()
+            }],
+        );
+        let payload = CookieCloudPayload {
+            cookie_data,
+            ..Default::default()
+        };
+        let encrypted = encrypt_cookiecloud_payload(&payload, "test-uuid", "secret").unwrap();
+        let body = serde_json::json!({ "encrypted": encrypted }).to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body_clone = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_clone.len(),
+                        body_clone
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        for proxy_opt in [
+            Some("direct"),
+            Some(" DIRECT "),
+            Some("none"),
+            Some("off"),
+            Some(""),
+            None,
+        ] {
+            let fetched = fetch_cookiecloud(&base_url, "test-uuid", "secret", proxy_opt)
+                .await
+                .unwrap_or_else(|e| panic!("proxy={proxy_opt:?} failed: {e}"));
+            assert_eq!(fetched.cookie_data.len(), 1);
+            assert_eq!(fetched.cookie_data["chdbits.co"][0].value, "ok");
+        }
+
+        server.abort();
     }
 }

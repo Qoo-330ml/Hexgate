@@ -2556,7 +2556,11 @@ async fn run_cookiecloud_sync_once(state: &AppState) -> bool {
         let Some(sc) = effective_cookiecloud_config(&cfg) else {
             return false;
         };
-        let p = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
+        let p = if crate::state::is_private_or_local_base_url(&sc.cookiecloud_url) {
+            Some("direct".to_owned())
+        } else {
+            (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone())
+        };
         (sc, p)
     };
 
@@ -4303,22 +4307,6 @@ pub(crate) async fn save_pt_rss_persisted_state(
     }
 }
 
-fn build_pt_rss_http_client(proxy: Option<&str>, insecure_tls: bool) -> reqwest::Client {
-    let mut b = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("Hexgate-PT-RSS/1.0");
-    if insecure_tls {
-        b = b.danger_accept_invalid_certs(true);
-    }
-    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty())
-        && !matches!(p.to_ascii_lowercase().as_str(), "direct" | "none" | "off")
-        && let Ok(prx) = reqwest::Proxy::all(p)
-    {
-        b = b.proxy(prx);
-    }
-    b.build().unwrap_or_default()
-}
-
 /// PT RSS Autofill scheduled worker:
 /// - Auto-discovers NexusPHP passkey + `auto_rss_url` for enabled PT instances missing an RSS URL
 ///   (persisting discovered fields without overriding custom `rss_url`).
@@ -4436,32 +4424,36 @@ async fn run_pt_rss_autofill_pass_inner(state: &AppState, manual: bool) -> Resul
         let has_cred = !inst.token.trim().is_empty()
             || !plugin_extra_string(inst, "cookie").is_empty()
             || !plugin_extra_string(inst, "passkey").is_empty();
-        if auto_discover
-            && effective_rss.is_empty()
-            && has_cred
-            && let Some(pt_src) =
-                build_pt_source_from_instance(state, inst, &state_dir, global_proxy.as_deref())
-        {
-            let disc = pt_src.discover_rss(false).await;
-            site_state.supported = disc.supported;
-            site_state.last_discover_at = now_iso.clone();
-            if disc.supported && (!disc.passkey.is_empty() || !disc.auto_rss_url.is_empty()) {
-                discovered_count += 1;
-                site_state.discovered = true;
-                site_state.has_passkey = !disc.passkey.is_empty()
-                    || !plugin_extra_string(inst, "passkey").is_empty();
-                if !disc.feed_channel.trim().is_empty() {
-                    feed_channel = disc.feed_channel.clone();
+        if auto_discover && effective_rss.is_empty() && has_cred {
+            let discover_proxy = crate::routes::hexpool_pt_mcp::effective_proxy_for_pt_rss(
+                inst,
+                &inst.base_url,
+                global_proxy.as_deref().unwrap_or(""),
+            );
+            if let Some(pt_src) =
+                build_pt_source_from_instance(state, inst, &state_dir, discover_proxy.as_deref())
+            {
+                let disc = pt_src.discover_rss(false).await;
+                site_state.supported = disc.supported;
+                site_state.last_discover_at = now_iso.clone();
+                if disc.supported && (!disc.passkey.is_empty() || !disc.auto_rss_url.is_empty()) {
+                    discovered_count += 1;
+                    site_state.discovered = true;
+                    site_state.has_passkey = !disc.passkey.is_empty()
+                        || !plugin_extra_string(inst, "passkey").is_empty();
+                    if !disc.feed_channel.trim().is_empty() {
+                        feed_channel = disc.feed_channel.clone();
+                    }
+                    if !disc.auto_rss_url.is_empty() {
+                        effective_rss = disc.auto_rss_url.clone();
+                        site_state.auto_rss_url = mask_pt_rss_url_credentials(&disc.auto_rss_url);
+                    }
+                    discovered_config_updates.push((
+                        inst.id.clone(),
+                        disc.passkey.clone(),
+                        disc.auto_rss_url.clone(),
+                    ));
                 }
-                if !disc.auto_rss_url.is_empty() {
-                    effective_rss = disc.auto_rss_url.clone();
-                    site_state.auto_rss_url = mask_pt_rss_url_credentials(&disc.auto_rss_url);
-                }
-                discovered_config_updates.push((
-                    inst.id.clone(),
-                    disc.passkey.clone(),
-                    disc.auto_rss_url.clone(),
-                ));
             }
         }
 
@@ -4477,20 +4469,8 @@ async fn run_pt_rss_autofill_pass_inner(state: &AppState, manual: bool) -> Resul
         site_state.supported = true;
         site_state.effective_rss_url_masked = mask_pt_rss_url_credentials(&effective_rss);
 
-        let inst_proxy = {
-            let p = plugin_extra_string(inst, "proxy_url");
-            if !p.is_empty() {
-                Some(p)
-            } else {
-                let p2 = plugin_extra_string(inst, "proxy");
-                if !p2.is_empty() {
-                    Some(p2)
-                } else {
-                    global_proxy.clone()
-                }
-            }
-        };
-        let client = build_pt_rss_http_client(inst_proxy.as_deref(), inst.insecure_tls);
+        let client =
+            crate::routes::hexpool_pt_mcp::build_pt_rss_http_client(state, inst, &effective_rss);
         match fetch_pt_rss_feed(&client, &effective_rss, &site_id, &site_name, false).await {
             Ok(mut feed_items) => {
                 if max_items_per_site > 0 && feed_items.len() > max_items_per_site {
@@ -7899,9 +7879,13 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
 
             if paused_for_selection {
                 // Short-poll task detail until the torrent file list is populated (or unsupported in mocks).
+                let mut detail_files: Option<Vec<hexgate_sources::DownloaderFile>> = None;
                 for attempt in 0..4usize {
                     match dl.get_task_detail(&hash, true, false, false).await {
-                        Ok(Some(detail)) if !detail.files.is_empty() => break,
+                        Ok(Some(detail)) if !detail.files.is_empty() => {
+                            detail_files = Some(detail.files);
+                            break;
+                        }
                         Err(HexError::Unsupported(_)) => break,
                         Ok(_) | Err(_) => {
                             if attempt < 3 {
@@ -7914,77 +7898,111 @@ impl PtDeliveryBackend for ServerPtDeliveryBackend {
                     }
                 }
 
-                let selected_set: HashSet<usize> = selected.iter().copied().collect();
-                let mut selection_applied = false;
-                let mut last_sel_err: Option<String> = None;
-                for attempt in 0..5usize {
-                    match dl.set_file_selection(&hash, &selected).await {
-                        Ok(true) => {
-                            selection_applied = true;
-                            break;
+                // D3-P1-1: For pre-existing torrents (`already_exists == true`), NEVER destructively
+                // deselect existing files, NEVER resume, and NEVER delete. Compute an additive union
+                // of currently selected files and wanted indices, skipping when already covered or
+                // when the existing file list cannot be inspected.
+                let target_selection: Option<Vec<usize>> = if already_exists {
+                    if let Some(files) = detail_files.as_deref() {
+                        let currently_selected: BTreeSet<usize> = files
+                            .iter()
+                            .filter(|f| f.selected)
+                            .map(|f| f.index)
+                            .collect();
+                        if selected.iter().all(|idx| currently_selected.contains(idx)) {
+                            None
+                        } else {
+                            let mut union_set = currently_selected;
+                            union_set.extend(selected.iter().copied());
+                            Some(union_set.into_iter().collect())
                         }
-                        Ok(false) => {
-                            if let Ok(Some(detail)) =
-                                dl.get_task_detail(&hash, true, false, false).await
-                                && selection_matches_target(&detail.files, &selected_set)
-                            {
-                                selection_applied = true;
-                                break;
-                            }
-                            last_sel_err = Some("set_file_selection returned false".into());
-                            if attempt < 4 {
-                                tokio::time::sleep(Duration::from_millis(
-                                    50 * (attempt as u64 + 1),
-                                ))
-                                .await;
-                            }
-                        }
-                        Err(e) => {
-                            debug!(
-                                downloader = %downloader_id,
-                                info_hash = %hash,
-                                attempt = attempt + 1,
-                                error = %e,
-                                "trial torrent set_file_selection transient failure; retrying"
-                            );
-                            last_sel_err = Some(e.to_string());
-                            if attempt < 4 {
-                                tokio::time::sleep(Duration::from_millis(
-                                    50 * (attempt as u64 + 1),
-                                ))
-                                .await;
-                            }
-                        }
-                    }
-                }
-
-                if selection_applied {
-                    dl.resume(std::slice::from_ref(&hash)).await?;
-                } else {
-                    let reason = last_sel_err.unwrap_or_else(|| {
-                        "set_file_selection did not confirm selected files".into()
-                    });
-                    warn!(
-                        downloader = %downloader_id,
-                        info_hash = %hash,
-                        already_exists,
-                        selected_count = selected.len(),
-                        error = %reason,
-                        "trial torrent file selection failed; refusing to resume torrent"
-                    );
-                    if !already_exists
-                        && let Err(del_err) = dl.delete(std::slice::from_ref(&hash), true).await
-                    {
+                    } else {
                         warn!(
                             downloader = %downloader_id,
                             info_hash = %hash,
-                            error = %del_err,
-                            "failed to clean up owned paused trial torrent after selection failure"
+                            "pre-existing trial torrent file list unavailable; skipping destructive file selection"
                         );
+                        None
                     }
-                    return Err(HexError::Other(format!(
-                        "trial torrent file selection failed for {hash} on {downloader_id}: {reason}"
-                    )));
+                } else {
+                    Some(selected.clone())
+                };
+
+                if let Some(target_selection) = target_selection {
+                    let selected_set: HashSet<usize> = target_selection.iter().copied().collect();
+                    let mut selection_applied = false;
+                    let mut last_sel_err: Option<String> = None;
+                    for attempt in 0..5usize {
+                        match dl.set_file_selection(&hash, &target_selection).await {
+                            Ok(true) => {
+                                selection_applied = true;
+                                break;
+                            }
+                            Ok(false) => {
+                                if let Ok(Some(detail)) =
+                                    dl.get_task_detail(&hash, true, false, false).await
+                                    && selection_matches_target(&detail.files, &selected_set)
+                                {
+                                    selection_applied = true;
+                                    break;
+                                }
+                                last_sel_err = Some("set_file_selection returned false".into());
+                                if attempt < 4 {
+                                    tokio::time::sleep(Duration::from_millis(
+                                        50 * (attempt as u64 + 1),
+                                    ))
+                                    .await;
+                                }
+                            }
+                            Err(e) => {
+                                debug!(
+                                    downloader = %downloader_id,
+                                    info_hash = %hash,
+                                    attempt = attempt + 1,
+                                    error = %e,
+                                    "trial torrent set_file_selection transient failure; retrying"
+                                );
+                                last_sel_err = Some(e.to_string());
+                                if attempt < 4 {
+                                    tokio::time::sleep(Duration::from_millis(
+                                        50 * (attempt as u64 + 1),
+                                    ))
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+
+                    if selection_applied {
+                        if !already_exists {
+                            dl.resume(std::slice::from_ref(&hash)).await?;
+                        }
+                    } else {
+                        let reason = last_sel_err.unwrap_or_else(|| {
+                            "set_file_selection did not confirm selected files".into()
+                        });
+                        warn!(
+                            downloader = %downloader_id,
+                            info_hash = %hash,
+                            already_exists,
+                            selected_count = target_selection.len(),
+                            error = %reason,
+                            "trial torrent file selection failed; refusing to resume torrent"
+                        );
+                        if !already_exists
+                            && let Err(del_err) = dl.delete(std::slice::from_ref(&hash), true).await
+                        {
+                            warn!(
+                                downloader = %downloader_id,
+                                info_hash = %hash,
+                                error = %del_err,
+                                "failed to clean up owned paused trial torrent after selection failure"
+                            );
+                        }
+                        return Err(HexError::Other(format!(
+                            "trial torrent file selection failed for {hash} on {downloader_id}: {reason}"
+                        )));
+                    }
                 }
             }
 
@@ -11248,31 +11266,34 @@ pub(crate) async fn run_post_delivery_cycle(state: &AppState) {
         Err(e) => warn!(error = %e, "PostDeliveryOrchestrator::poll_cloud_offline_attempts failed"),
     }
 
-    match orchestrator.poll_pt_attempts(&pt_backend, now).await {
-        Ok(rep) => {
-            bind_snapshots_for_pipeline_jobs(state, &rep.pipeline_jobs_created).await;
-            if rep.staged_uploaded > 0
-                || rep.seed_cleaned > 0
-                || rep.trial_started > 0
-                || rep.stalled_fallback > 0
-            {
-                any_activity = true;
-                state.emit_system_log(
-                    "info",
-                    "subscription",
-                    format!(
-                        "PT 投递闭环：检查 {}、转存上传 {}、试下 {}、卡死换源 {}、做种清理 {}",
-                        rep.checked_attempts,
-                        rep.staged_uploaded,
-                        rep.trial_started,
-                        rep.stalled_fallback,
-                        rep.seed_cleaned
-                    ),
-                    Some(json!(rep)),
-                );
+    {
+        let _pt_poll_guard = state.pt_poll_lock.lock().await;
+        match orchestrator.poll_pt_attempts(&pt_backend, now).await {
+            Ok(rep) => {
+                bind_snapshots_for_pipeline_jobs(state, &rep.pipeline_jobs_created).await;
+                if rep.staged_uploaded > 0
+                    || rep.seed_cleaned > 0
+                    || rep.trial_started > 0
+                    || rep.stalled_fallback > 0
+                {
+                    any_activity = true;
+                    state.emit_system_log(
+                        "info",
+                        "subscription",
+                        format!(
+                            "PT 投递闭环：检查 {}、转存上传 {}、试下 {}、卡死换源 {}、做种清理 {}",
+                            rep.checked_attempts,
+                            rep.staged_uploaded,
+                            rep.trial_started,
+                            rep.stalled_fallback,
+                            rep.seed_cleaned
+                        ),
+                        Some(json!(rep)),
+                    );
+                }
             }
+            Err(e) => warn!(error = %e, "PostDeliveryOrchestrator::poll_pt_attempts failed"),
         }
-        Err(e) => warn!(error = %e, "PostDeliveryOrchestrator::poll_pt_attempts failed"),
     }
 
     match orchestrator.poll_organizing_wanted(&wash_backend, now).await {
@@ -12800,6 +12821,23 @@ async fn cleanup_caches_and_strm_for_purged_deletion(
             .await;
     }
 
+    // D1-P2-2: Evict cached non-115 direct URLs for non-115 drivers across raw and canonical keys.
+    let drv_trimmed = item.driver_name.trim();
+    if !drv_trimmed.is_empty() {
+        let is_115_driver = resolve_storage_driver(state, drv_trimmed, "")
+            .map(|d| matches!(d.kind(), VfsKind::P115 | VfsKind::P115Open))
+            .unwrap_or_else(|| {
+                is_generic_115_driver_alias(strip_115_driver_ref_prefixes(drv_trimmed))
+            });
+        if !is_115_driver {
+            let _ = state.evict_non115_url_cache(Some(drv_trimmed));
+            let canon_trimmed = canonical_driver.trim();
+            if !canon_trimmed.is_empty() && canon_trimmed != drv_trimmed {
+                let _ = state.evict_non115_url_cache(Some(canon_trimmed));
+            }
+        }
+    }
+
     // 3. Remove associated local `.strm` (or explicitly targeted local) files under strict safe-deletion guardrails.
     let allowed_roots = crate::state::collect_allowed_local_deletion_roots(state, cfg);
     let candidates = resolve_local_strm_paths_for_deletion(
@@ -13270,6 +13308,19 @@ pub(crate) async fn run_delayed_pending_deletions_once(state: &AppState) -> Resu
                 || is_generic_115_driver_alias(strip_115_driver_ref_prefixes(&driver_name))
             {
                 let _ = state.pool115.clear_direct_cache();
+            } else {
+                let drv_trimmed = driver_name.trim();
+                let canonical_driver = state
+                    .services
+                    .filemanager
+                    .resolve_canonical_driver_key(drv_trimmed);
+                let canon_trimmed = canonical_driver.trim();
+                if !drv_trimmed.is_empty() {
+                    let _ = state.evict_non115_url_cache(Some(drv_trimmed));
+                }
+                if !canon_trimmed.is_empty() && canon_trimmed != drv_trimmed {
+                    let _ = state.evict_non115_url_cache(Some(canon_trimmed));
+                }
             }
         }
     }
@@ -22919,15 +22970,19 @@ mod tests {
     #[tokio::test]
     async fn wave24_b6_add_trial_torrent_selection_failure_never_resumes_and_cleans_owned_and_preserves_already_exists() {
         type DeleteCallLog = Arc<Mutex<Vec<(Vec<String>, bool)>>>;
+        type SelectionCallLog = Arc<Mutex<Vec<Vec<usize>>>>;
+        type DetailFileList = Arc<Mutex<Vec<hexgate_sources::DownloaderFile>>>;
         struct ConfigurableTrialDownloader {
             already_exists: Arc<AtomicBool>,
             selection_succeeds: Arc<AtomicBool>,
             return_empty_hash: Arc<AtomicBool>,
             tasks: Arc<Mutex<Vec<hexgate_sources::DownloaderTask>>>,
+            detail_files: DetailFileList,
             add_url_calls: Arc<Mutex<Vec<(String, AddTorrentOptions)>>>,
             resumed: Arc<Mutex<Vec<String>>>,
             deleted: DeleteCallLog,
             selection_attempts: Arc<AtomicUsize>,
+            selection_calls: SelectionCallLog,
         }
 
         #[async_trait]
@@ -22998,19 +23053,33 @@ mod tests {
             }
             async fn get_task_detail(
                 &self,
-                _hash: &str,
+                hash: &str,
                 _include_files: bool,
                 _include_trackers: bool,
                 _include_peers: bool,
             ) -> Result<Option<hexgate_sources::DownloaderTask>> {
-                Err(HexError::Unsupported("mock".into()))
+                let files = self.detail_files.lock().unwrap().clone();
+                if files.is_empty() {
+                    Err(HexError::Unsupported("mock".into()))
+                } else {
+                    Ok(Some(hexgate_sources::DownloaderTask {
+                        hash: hash.to_owned(),
+                        info_hash: hash.to_owned(),
+                        files,
+                        ..Default::default()
+                    }))
+                }
             }
             async fn set_file_selection(
                 &self,
                 _hash: &str,
-                _selected_indices: &[usize],
+                selected_indices: &[usize],
             ) -> Result<bool> {
                 self.selection_attempts.fetch_add(1, Ordering::SeqCst);
+                self.selection_calls
+                    .lock()
+                    .unwrap()
+                    .push(selected_indices.to_vec());
                 Ok(self.selection_succeeds.load(Ordering::SeqCst))
             }
         }
@@ -23025,10 +23094,12 @@ mod tests {
         let selection_succeeds = Arc::new(AtomicBool::new(false));
         let return_empty_hash = Arc::new(AtomicBool::new(false));
         let tasks = Arc::new(Mutex::new(Vec::new()));
+        let detail_files = Arc::new(Mutex::new(Vec::new()));
         let add_url_calls = Arc::new(Mutex::new(Vec::new()));
         let resumed = Arc::new(Mutex::new(Vec::new()));
         let deleted = Arc::new(Mutex::new(Vec::new()));
         let selection_attempts = Arc::new(AtomicUsize::new(0));
+        let selection_calls = Arc::new(Mutex::new(Vec::new()));
 
         state.downloaders.insert(
             "qb-w24-b6".into(),
@@ -23037,10 +23108,12 @@ mod tests {
                 selection_succeeds: selection_succeeds.clone(),
                 return_empty_hash: return_empty_hash.clone(),
                 tasks: tasks.clone(),
+                detail_files: detail_files.clone(),
                 add_url_calls: add_url_calls.clone(),
                 resumed: resumed.clone(),
                 deleted: deleted.clone(),
                 selection_attempts: selection_attempts.clone(),
+                selection_calls: selection_calls.clone(),
             }),
         );
 
@@ -23072,12 +23145,40 @@ mod tests {
             "owned paused trial torrent must be deleted on selection failure"
         );
 
-        // 2. Pre-existing torrent (`already_exists = true`) whose selection fails:
+        // 2. Pre-existing torrent (`already_exists = true`) whose additive union selection fails:
+        //    MUST pass additive union `[0, 1]` (never deselecting existing file 0),
         //    MUST NOT call resume AND MUST NOT delete the pre-existing user torrent.
         resumed.lock().unwrap().clear();
         deleted.lock().unwrap().clear();
+        selection_calls.lock().unwrap().clear();
         selection_attempts.store(0, Ordering::SeqCst);
         already_exists.store(true, Ordering::SeqCst);
+        *detail_files.lock().unwrap() = vec![
+            hexgate_sources::DownloaderFile {
+                index: 0,
+                name: "S01E01.mkv".into(),
+                size: 1_000_000,
+                progress: 1.0,
+                priority: 1,
+                selected: true,
+            },
+            hexgate_sources::DownloaderFile {
+                index: 1,
+                name: "S01E02.mkv".into(),
+                size: 1_000_000,
+                progress: 0.0,
+                priority: 0,
+                selected: false,
+            },
+            hexgate_sources::DownloaderFile {
+                index: 2,
+                name: "S01E03.mkv".into(),
+                size: 1_000_000,
+                progress: 0.0,
+                priority: 0,
+                selected: false,
+            },
+        ];
         let _ = backend
             .add_trial_torrent("qb-w24-b6", &cand_hash_only, &[1], 3)
             .await
@@ -23087,10 +23188,17 @@ mod tests {
             deleted.lock().unwrap().is_empty(),
             "already_exists=true torrent must NEVER be deleted on selection failure"
         );
+        let calls = selection_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 5);
+        assert!(
+            calls.iter().all(|c| c.as_slice() == [0, 1]),
+            "pre-existing torrent selection must use additive union [0, 1], got: {calls:?}"
+        );
 
         // 3. Pre-existing torrent where all files are selected (`selected.len() == total_files`):
         //    submitted unpaused, preserves `already_exists == true` in TrialTorrentSubmitResult.
         add_url_calls.lock().unwrap().clear();
+        detail_files.lock().unwrap().clear();
         selection_succeeds.store(true, Ordering::SeqCst);
         let res_existing = backend
             .add_trial_torrent("qb-w24-b6", &cand_hash_only, &[0, 1], 2)
@@ -23478,5 +23586,237 @@ mod tests {
                 .is_none(),
             "delayed purge must clean `files` table by remote_file_id for pure pickcode deletions"
         );
+    }
+
+    #[tokio::test]
+    async fn wave26_d1_d3_delayed_purge_evicts_non115_cache_and_trial_already_exists_preserves_selection()
+    {
+        type SelectionCalls = Arc<Mutex<Vec<Vec<usize>>>>;
+        type DetailFiles = Arc<Mutex<Vec<hexgate_sources::DownloaderFile>>>;
+
+        struct AlreadyExistsAdditiveMockDl {
+            detail_files: DetailFiles,
+            selection_calls: SelectionCalls,
+            resumed: Arc<Mutex<Vec<String>>>,
+            deleted: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl DownloaderClient for AlreadyExistsAdditiveMockDl {
+            fn id(&self) -> &str {
+                "qb-w26-b7"
+            }
+            fn kind(&self) -> &str {
+                "qbittorrent"
+            }
+            async fn list_tasks(&self) -> Result<Vec<hexgate_sources::DownloaderTask>> {
+                Ok(Vec::new())
+            }
+            async fn add_url(
+                &self,
+                _url: &str,
+                _save_path: Option<&str>,
+                _category: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn add_url_with_options(
+                &self,
+                url: &str,
+                _opts: &AddTorrentOptions,
+            ) -> Result<hexgate_sources::downloaders::SubmitTorrentResult> {
+                let ih = hexgate_sources::extract_magnet_info_hash(url).unwrap_or_default();
+                Ok(hexgate_sources::downloaders::SubmitTorrentResult {
+                    info_hash: ih,
+                    name: "ExistingSeasonPack".into(),
+                    already_exists: true,
+                })
+            }
+            async fn get_task_detail(
+                &self,
+                hash: &str,
+                _include_files: bool,
+                _include_trackers: bool,
+                _include_peers: bool,
+            ) -> Result<Option<hexgate_sources::DownloaderTask>> {
+                Ok(Some(hexgate_sources::DownloaderTask {
+                    hash: hash.to_owned(),
+                    info_hash: hash.to_owned(),
+                    files: self.detail_files.lock().unwrap().clone(),
+                    ..Default::default()
+                }))
+            }
+            async fn set_file_selection(
+                &self,
+                _hash: &str,
+                selected_indices: &[usize],
+            ) -> Result<bool> {
+                self.selection_calls
+                    .lock()
+                    .unwrap()
+                    .push(selected_indices.to_vec());
+                Ok(true)
+            }
+            async fn pause(&self, _hashes: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn resume(&self, hashes: &[String]) -> Result<()> {
+                self.resumed.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+            async fn delete(&self, hashes: &[String], _delete_files: bool) -> Result<()> {
+                self.deleted.lock().unwrap().extend(hashes.iter().cloned());
+                Ok(())
+            }
+        }
+
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+
+        // 1. D1-P2-2: Delayed purge cleanup evicts `state.non115_url_cache` for the purged
+        //    non-115 WebDAV driver while preserving entries belonging to other drivers.
+        let now = Instant::now();
+        state.non115_url_cache.insert(
+            "webdav_nas|/Movies/Purged.mkv|UA".into(),
+            crate::state::CachedNon115Url {
+                resolution: hexgate_core::StreamResolution {
+                    url: "https://nas.local/Movies/Purged.mkv".into(),
+                    ..Default::default()
+                },
+                created_at: now,
+                expires_at: now + Duration::from_secs(60),
+            },
+        );
+        state.non115_url_cache.insert(
+            "alist_other|/Movies/Keep.mkv|UA".into(),
+            crate::state::CachedNon115Url {
+                resolution: hexgate_core::StreamResolution {
+                    url: "https://alist.local/Movies/Keep.mkv".into(),
+                    ..Default::default()
+                },
+                created_at: now,
+                expires_at: now + Duration::from_secs(60),
+            },
+        );
+
+        let cfg = state.config.read().clone();
+        let item = PendingDeletionRow {
+            id: 101,
+            source: "emby_webhook".into(),
+            driver_name: "webdav_nas".into(),
+            remote_file_id: "wd-fid-1".into(),
+            remote_path: "/Movies/Purged.mkv".into(),
+            local_path: String::new(),
+            size_bytes: 1024,
+            reason: "emby_delete".into(),
+            status: "purged".into(),
+            purge_after: String::new(),
+            error_message: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let _ = cleanup_caches_and_strm_for_purged_deletion(&state, &cfg, &item, &[]).await;
+        assert!(
+            !state
+                .non115_url_cache
+                .contains_key("webdav_nas|/Movies/Purged.mkv|UA"),
+            "purged non-115 WebDAV driver cache entry must be evicted"
+        );
+        assert!(
+            state
+                .non115_url_cache
+                .contains_key("alist_other|/Movies/Keep.mkv|UA"),
+            "unrelated non-115 driver cache entry must be preserved"
+        );
+
+        // 2. D3-P1-1: `add_trial_torrent` on an `already_exists == true` torrent applies an
+        //    additive union `[0, 1]` instead of deselecting file 0, and NEVER calls `resume`.
+        let detail_files = Arc::new(Mutex::new(vec![
+            hexgate_sources::DownloaderFile {
+                index: 0,
+                name: "S01E01.mkv".into(),
+                size: 1_000_000,
+                progress: 1.0,
+                priority: 1,
+                selected: true,
+            },
+            hexgate_sources::DownloaderFile {
+                index: 1,
+                name: "S01E02.mkv".into(),
+                size: 1_000_000,
+                progress: 0.0,
+                priority: 0,
+                selected: false,
+            },
+            hexgate_sources::DownloaderFile {
+                index: 2,
+                name: "S01E03.mkv".into(),
+                size: 1_000_000,
+                progress: 0.0,
+                priority: 0,
+                selected: false,
+            },
+        ]));
+        let selection_calls = Arc::new(Mutex::new(Vec::new()));
+        let resumed = Arc::new(Mutex::new(Vec::new()));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+
+        state.downloaders.insert(
+            "qb-w26-b7".into(),
+            Arc::new(AlreadyExistsAdditiveMockDl {
+                detail_files: detail_files.clone(),
+                selection_calls: selection_calls.clone(),
+                resumed: resumed.clone(),
+                deleted: deleted.clone(),
+            }),
+        );
+
+        let backend = ServerPtDeliveryBackend { state };
+        let btih = "abcdef0123456789abcdef0123456789abcdef01";
+        let cand = ResourceCandidateRow {
+            title: "ExistingSeasonPack".into(),
+            download_url: String::new(),
+            info_hash: btih.into(),
+            ..Default::default()
+        };
+
+        let res = backend
+            .add_trial_torrent("qb-w26-b7", &cand, &[1], 3)
+            .await
+            .unwrap();
+        assert_eq!(res.info_hash, btih);
+        assert!(res.already_exists);
+        assert_eq!(
+            *selection_calls.lock().unwrap(),
+            vec![vec![0, 1]],
+            "must send additive union [0, 1], never [1] alone"
+        );
+        assert!(
+            resumed.lock().unwrap().is_empty(),
+            "already_exists == true torrent must NEVER be resumed"
+        );
+        assert!(
+            deleted.lock().unwrap().is_empty(),
+            "already_exists == true torrent must NEVER be deleted"
+        );
+
+        // When wanted file is already selected in the existing torrent, skip set_file_selection cleanly.
+        detail_files.lock().unwrap()[1].selected = true;
+        selection_calls.lock().unwrap().clear();
+        let res2 = backend
+            .add_trial_torrent("qb-w26-b7", &cand, &[1], 3)
+            .await
+            .unwrap();
+        assert!(res2.already_exists);
+        assert!(
+            selection_calls.lock().unwrap().is_empty(),
+            "already-selected wanted files must skip set_file_selection"
+        );
+        assert!(resumed.lock().unwrap().is_empty());
     }
 }

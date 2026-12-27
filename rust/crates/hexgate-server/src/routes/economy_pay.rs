@@ -10,7 +10,7 @@ use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use chrono::{DateTime, Duration as ChronoDuration, Local, TimeZone as _, Utc};
+use chrono::{Duration as ChronoDuration, Local, Utc};
 use hexgate_core::HexError;
 use hexgate_db::parse_compat_timestamp;
 use hexgate_services::{
@@ -588,22 +588,6 @@ impl FullCouponRow {
     }
 }
 
-/// Compute the local-timezone start of today (`00:00:00` local time) in UTC,
-/// matching Go `database.EmbyUserAccountExpired` (`expiryDate.Before(today)`).
-fn local_day_start(now: DateTime<Utc>) -> DateTime<Utc> {
-    let local_now = now.with_timezone(&Local);
-    let naive_midnight = local_now
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap_or_else(|| local_now.naive_local());
-    Local
-        .from_local_datetime(&naive_midnight)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&naive_midnight).latest())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or(now)
-}
-
 async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Response {
     let uid = claims.emby_user_id.trim();
     let uname = if claims.user.trim().is_empty() {
@@ -709,21 +693,17 @@ async fn my_me(UserAuth(claims): UserAuth, State(state): State<AppState>) -> Res
         )
     };
 
-    let now = Utc::now();
-    let today_start = local_day_start(now);
-    let exp_dt = acct
-        .expires_at
-        .as_deref()
-        .and_then(parse_compat_timestamp);
-    let is_expired = !acct.never_expires && exp_dt.is_some_and(|dt| dt < today_start);
-    let days_left = if !acct.never_expires
-        && !is_expired
-        && let Some(dt) = exp_dt
-    {
-        ((dt - now).num_hours() / 24) + 1
-    } else {
-        0
-    };
+    let now_local = Local::now();
+    let is_expired = hexgate_db::is_emby_account_expired(
+        acct.expires_at.as_deref(),
+        acct.never_expires,
+        now_local,
+    );
+    let days_left = hexgate_db::emby_account_days_left(
+        acct.expires_at.as_deref(),
+        acct.never_expires,
+        now_local,
+    );
 
     let display_name = if !acct.display_name.trim().is_empty() {
         acct.display_name.clone()
@@ -4279,12 +4259,29 @@ async fn admin_test_pay_settings(_auth: AdminAuth, State(state): State<AppState>
 mod tests {
     use super::*;
 
+    use std::path::PathBuf;
+
     use axum::body::Body;
     use axum::http::{header, Request};
+    use chrono::{DateTime, TimeZone as _};
     use hexgate_db::Database;
     use tower::ServiceExt;
 
     use crate::routes::build_router;
+
+    fn local_day_start(now: DateTime<Utc>) -> DateTime<Utc> {
+        let local_now = now.with_timezone(&Local);
+        let naive_midnight = local_now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap_or_else(|| local_now.naive_local());
+        Local
+            .from_local_datetime(&naive_midnight)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&naive_midnight).latest())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(now)
+    }
 
     async fn setup_pay_test_app() -> (tempfile::TempDir, AppState, Router, String) {
         let dir = tempfile::tempdir().unwrap();
@@ -4793,6 +4790,80 @@ mod tests {
         assert_eq!(
             item["user_redeemed"], 4,
             "user_redeemed must count done/active/reverted/pending and exclude failed/cancelled/other users: {item}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave26_d1_my_me_bare_date_expiry_matches_local_calendar() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+
+        let today_local = Local::now().date_naive();
+        let yesterday_bare = (today_local - ChronoDuration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let today_bare = today_local.format("%Y-%m-%d").to_string();
+
+        // 1. Yesterday's bare `YYYY-MM-DD` must be expired with 0 days left in local calendar.
+        state
+            .services
+            .economy
+            .ensure_user_account("u-bare-yest", "BareYest")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET expires_at = ?, never_expires = 0 WHERE emby_user_id = 'u-bare-yest'",
+        )
+        .bind(&yesterday_bare)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let tok_yest =
+            issue_user_token(&state.jwt_secret(), "u-bare-yest", "BareYest", 24).unwrap();
+        let (st1, res1) = send_json(&app, "GET", "/api/my/me", Some(&tok_yest), None).await;
+        assert_eq!(st1, StatusCode::OK, "res1={res1}");
+        assert_eq!(
+            res1["data"]["is_expired"], true,
+            "yesterday bare date {yesterday_bare} must be expired: {res1}"
+        );
+        assert_eq!(
+            res1["data"]["days_left"], 0,
+            "yesterday bare date {yesterday_bare} must have 0 days_left: {res1}"
+        );
+
+        // 2. Today's bare `YYYY-MM-DD` remains active through today with 1 day left.
+        state
+            .services
+            .economy
+            .ensure_user_account("u-bare-today", "BareToday")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE emby_user_accounts SET expires_at = ?, never_expires = 0 WHERE emby_user_id = 'u-bare-today'",
+        )
+        .bind(&today_bare)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+
+        let tok_today =
+            issue_user_token(&state.jwt_secret(), "u-bare-today", "BareToday", 24).unwrap();
+        let (st2, res2) = send_json(&app, "GET", "/api/my/me", Some(&tok_today), None).await;
+        assert_eq!(st2, StatusCode::OK, "res2={res2}");
+        assert_eq!(
+            res2["data"]["is_expired"], false,
+            "today bare date {today_bare} must not be expired: {res2}"
+        );
+        assert_eq!(
+            res2["data"]["days_left"], 1,
+            "today bare date {today_bare} must have 1 day_left: {res2}"
         );
     }
 }

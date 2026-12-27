@@ -656,6 +656,7 @@ pub struct AppState {
     pub wecom_msg_dedupe: Arc<DashMap<String, Instant>>,
     pub pt_keepalive_lock: Arc<tokio::sync::Mutex<()>>,
     pub pt_rss_lock: Arc<tokio::sync::Mutex<()>>,
+    pub pt_poll_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) pt_rss_config_cache:
         Arc<RwLock<Option<crate::routes::hexpool_pt_mcp::PtRssAutofillConfig>>>,
     pub plugin_oauth_states: Arc<DashMap<String, PluginOAuthPendingState>>,
@@ -2288,6 +2289,63 @@ pub(crate) fn effective_emby_detail_preheat_debounce_ms(cfg: &HexgateConfig) -> 
     cfg.emby.effective_detail_preheat_debounce_ms()
 }
 
+fn open115_extra_str(acc: &OpenPlatformAccount, key: &str) -> String {
+    acc.extra
+        .get(key)
+        .and_then(|v| match v {
+            serde_yaml_ng::Value::String(s) => Some(s.trim().to_owned()),
+            serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+pub(crate) fn open115_quota_key_and_budget(
+    acc: &OpenPlatformAccount,
+    cfg: &HexgateConfig,
+    client_id_override: Option<&str>,
+) -> (String, u64) {
+    let known_uid = [
+        acc.effective_user_id(),
+        open115_extra_str(acc, "uid"),
+        open115_extra_str(acc, "open_uid"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty() && s.parse::<i64>().is_ok_and(|n| n > 0));
+
+    let effective_client_id = client_id_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| cfg.open_platform.client_id.trim().to_owned());
+
+    let quota_key = if let Some(ref uid) = known_uid {
+        format!("uid:{uid}")
+    } else if !acc.name.trim().is_empty() {
+        format!("open:{}", acc.name.trim())
+    } else {
+        format!("open:{effective_client_id}")
+    };
+
+    let acc_budget = acc
+        .extra
+        .get("daily_budget")
+        .and_then(|v| match v {
+            serde_yaml_ng::Value::Number(n) => n.as_u64(),
+            serde_yaml_ng::Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let eff_budget = if acc_budget > 0 {
+        acc_budget
+    } else {
+        cfg.cookies.daily_budget
+    };
+
+    (quota_key, eff_budget)
+}
+
 /// Built-in compiled Rust plugin IDs registered with `PluginHostManager` so external UDS
 /// binaries sharing one of these IDs are classified as `"override"` with built-in fallback.
 pub fn builtin_plugin_ids() -> HashSet<String> {
@@ -2835,6 +2893,10 @@ impl AppState {
         let mut services = ServicesHub::new(store.clone(), pool115.clone(), drivers.clone());
         // Wave 13: Wire FileManagerService SQLite store for persistent remote_dir_cache / transfer_logs
         services.filemanager.set_store(store.clone());
+        // Wave 26 D2-P2-2: Wire initial system proxy onto FileManagerService
+        services
+            .filemanager
+            .set_system_proxy(Some(cfg.system.proxy.as_str()));
         if !cfg.emby.url.trim().is_empty() {
             services.segments = services.segments.with_emby_config(cfg.emby.clone());
         }
@@ -3155,6 +3217,7 @@ impl AppState {
             wecom_msg_dedupe: Arc::new(DashMap::new()),
             pt_keepalive_lock: Arc::new(tokio::sync::Mutex::new(())),
             pt_rss_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pt_poll_lock: Arc::new(tokio::sync::Mutex::new(())),
             pt_rss_config_cache: Arc::new(RwLock::new(None)),
             plugin_oauth_states: Arc::new(DashMap::new()),
             tg_sources: Arc::new(DashMap::new()),
@@ -5063,6 +5126,17 @@ impl AppState {
                 .and_modify(|cur| *cur = (*cur).max(eff_budget))
                 .or_insert(eff_budget);
         }
+        // Wave 26 D6-P2-1: Aggregate enabled Open115 accounts into desired_budgets using the same
+        // max-wins rule across same-UID accounts and resetting cleared caps back to 0.
+        for acc in cfg.open_platform.accounts.iter().filter(|a| {
+            a.enabled && (!a.access_token.trim().is_empty() || !a.refresh_token.trim().is_empty())
+        }) {
+            let (quota_key, eff_budget) = open115_quota_key_and_budget(acc, &cfg, None);
+            desired_budgets
+                .entry(quota_key)
+                .and_modify(|cur| *cur = (*cur).max(eff_budget))
+                .or_insert(eff_budget);
+        }
         for (quota_key, eff_budget) in desired_budgets {
             self.budgets.set_daily_budget(&quota_key, eff_budget);
         }
@@ -5272,7 +5346,10 @@ impl AppState {
             .segments
             .update_config(cfg.emby.media_segments.clone(), proxy);
 
-        // File Manager local roots
+        // File Manager system proxy & local roots (Wave 26 D2-P2-2)
+        self.services
+            .filemanager
+            .set_system_proxy(Some(cfg.system.proxy.as_str()));
         if let Err(e) = self
             .services
             .filemanager
@@ -5969,17 +6046,7 @@ impl AppState {
         cfg: &HexgateConfig,
         client_id_override: Option<&str>,
     ) -> Result<Open115Client> {
-        let extra_str = |key: &str| -> String {
-            acc.extra
-                .get(key)
-                .and_then(|v| match v {
-                    serde_yaml_ng::Value::String(s) => Some(s.trim().to_owned()),
-                    serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_default()
-        };
+        let extra_str = |key: &str| -> String { open115_extra_str(acc, key) };
 
         let effective_proxy = {
             let p = extra_str("proxy_url");
@@ -6010,13 +6077,7 @@ impl AppState {
             .map(str::to_owned)
             .unwrap_or_else(|| cfg.open_platform.client_id.trim().to_owned());
 
-        let quota_key = if let Some(ref uid) = known_uid {
-            format!("uid:{uid}")
-        } else if !acc.name.trim().is_empty() {
-            format!("open:{}", acc.name.trim())
-        } else {
-            format!("open:{effective_client_id}")
-        };
+        let (quota_key, _) = open115_quota_key_and_budget(acc, cfg, client_id_override);
 
         let effective_qps = ["api_qps", "qps"]
             .into_iter()
@@ -6029,21 +6090,6 @@ impl AppState {
             })
             .find(|&q| q > 0.0)
             .unwrap_or(if cfg.cookies.qps > 0.0 { cfg.cookies.qps } else { 1.0 });
-
-        let acc_budget = acc
-            .extra
-            .get("daily_budget")
-            .and_then(|v| match v {
-                serde_yaml_ng::Value::Number(n) => n.as_u64(),
-                serde_yaml_ng::Value::String(s) => s.trim().parse::<u64>().ok(),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let eff_budget = if acc_budget > 0 {
-            acc_budget
-        } else {
-            cfg.cookies.daily_budget
-        };
 
         let hook = self.make_open115_token_refresh_hook(
             (!acc.name.trim().is_empty()).then(|| acc.name.clone()),
@@ -6067,9 +6113,6 @@ impl AppState {
         client = client
             .with_pacer_registry(self.pool115.pacers(), &quota_key, effective_qps)
             .with_budget(self.budgets.clone(), &quota_key);
-        if eff_budget > 0 {
-            self.budgets.set_daily_budget(&quota_key, eff_budget);
-        }
 
         let resolve_base = |k: &str| -> String {
             let from_acc = extra_str(k);
@@ -7308,6 +7351,10 @@ mod tests {
             }];
             cfg.open_platform.accounts = vec![open_acc.clone()];
         }
+
+        // Sync runtime budgets from config (Wave 26 D6-P2-1: sync_runtime_from_config is the
+        // single authority for AccountBudgetRegistry daily_budget registration).
+        state.sync_runtime_from_config().unwrap();
 
         // 1. Verify build_open115_client wires expiry, user_id, quota_key, budget, and proxy
         let cfg_snap = state.config_snapshot();
@@ -10266,5 +10313,110 @@ UnixServer(sock, Handler).serve_forever()
                 "stopped/crashed external source plugin must still inherit system.proxy via resolve_external_category, got: {payload}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wave26_d6_open115_daily_budget_reset_and_same_uid_cookie_preservation() {
+        let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
+        let dir = tempfile::tempdir_in(base_tmp).unwrap();
+
+        let cfg_path = dir.path().join("config.yaml");
+        let db = Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(cfg_path, db).await.unwrap();
+
+        // 1. Open115 account with extra["daily_budget"] = 100 -> sync -> 100 -> clear to 0 -> sync -> 0
+        let mut open_only_acc = OpenPlatformAccount {
+            name: "open-budget-reset".into(),
+            user_id: "556677".into(),
+            enabled: true,
+            access_token: "at-open-only".into(),
+            refresh_token: "rt-open-only".into(),
+            ..Default::default()
+        };
+        open_only_acc.extra.insert(
+            "daily_budget".into(),
+            serde_yaml_ng::Value::Number(100.into()),
+        );
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.daily_budget = 0;
+            cfg.cookies.main_cookies.clear();
+            cfg.open_platform.accounts = vec![open_only_acc.clone()];
+        }
+        state.sync_runtime_from_config().unwrap();
+        let open_cap_before = state
+            .budgets
+            .list_snapshots()
+            .into_iter()
+            .find(|s| s.account_name == "uid:556677")
+            .map(|s| s.daily_budget);
+        assert_eq!(
+            open_cap_before,
+            Some(100),
+            "sync_runtime_from_config must register Open115 daily_budget=100"
+        );
+
+        open_only_acc.extra.insert(
+            "daily_budget".into(),
+            serde_yaml_ng::Value::Number(0.into()),
+        );
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.daily_budget = 0;
+            cfg.open_platform.accounts = vec![open_only_acc];
+        }
+        state.sync_runtime_from_config().unwrap();
+        let open_cap_after = state
+            .budgets
+            .list_snapshots()
+            .into_iter()
+            .find(|s| s.account_name == "uid:556677")
+            .map(|s| s.daily_budget);
+        assert_eq!(
+            open_cap_after,
+            Some(0),
+            "sync_runtime_from_config must reset Open115 daily_budget back to 0 when cap is cleared"
+        );
+
+        // 2. Same UID shared by Cookie account (daily_budget = 500) and Open115 account
+        //    (global cfg.cookies.daily_budget = 100, no Open115 override) -> preserves 500!
+        let shared_cookie = hexgate_core::CookieAccount {
+            name: "cookie-shared-uid".into(),
+            cookie: "UID=889900_A1_1; CID=cid-shared; SEID=seid-shared".into(),
+            enabled: true,
+            daily_budget: 500,
+            ..Default::default()
+        };
+        let shared_quota_key = shared_cookie.quota_key();
+        assert_eq!(shared_quota_key, "uid:889900");
+
+        let shared_open = OpenPlatformAccount {
+            name: "open-shared-uid".into(),
+            user_id: "889900".into(),
+            enabled: true,
+            access_token: "at-shared".into(),
+            refresh_token: "rt-shared".into(),
+            ..Default::default()
+        };
+        {
+            let mut cfg = state.config.write();
+            cfg.cookies.daily_budget = 100;
+            cfg.cookies.main_cookies = vec![shared_cookie];
+            cfg.open_platform.accounts = vec![shared_open];
+        }
+        state.sync_runtime_from_config().unwrap();
+        let shared_cap = state
+            .budgets
+            .list_snapshots()
+            .into_iter()
+            .find(|s| s.account_name == shared_quota_key)
+            .map(|s| s.daily_budget);
+        assert_eq!(
+            shared_cap,
+            Some(500),
+            "same-UID Cookie daily_budget=500 must never be clobbered down to Open115 fallback 100"
+        );
     }
 }

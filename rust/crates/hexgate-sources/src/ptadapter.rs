@@ -2586,6 +2586,19 @@ pub async fn execute_preview(
     input: &ExecutionInput,
     opts: &RuntimeOptions,
 ) -> Result<AdapterPreviewResult> {
+    execute_preview_with_http_client(pkg, operation, input, opts, None).await
+}
+
+/// Strictly read-only preview execution backed by an optional caller-provided `reqwest::Client`
+/// (e.g., inheriting PT instance `proxy` / `insecure_tls` settings; callers should configure
+/// `reqwest::redirect::Policy::none()` on the client).
+pub async fn execute_preview_with_http_client(
+    pkg: &AdapterPackage,
+    operation: &str,
+    input: &ExecutionInput,
+    opts: &RuntimeOptions,
+    http_client: Option<reqwest::Client>,
+) -> Result<AdapterPreviewResult> {
     let op = operation.trim().to_ascii_lowercase();
     if !PREVIEW_OPS.contains(&op.as_str()) {
         return Err(HexError::RiskBlocked(format!(
@@ -2601,14 +2614,16 @@ pub async fn execute_preview(
     }
 
     if op == "profile" {
-        let profile = execute_profile(pkg, &preview_opts).await?;
+        let profile = execute_profile_with_http_client(pkg, &preview_opts, http_client).await?;
         return Ok(AdapterPreviewResult::Profile { profile });
     }
     let mut bounded_input = input.clone();
     if bounded_input.limit == 0 || bounded_input.limit > MAX_PREVIEW_ITEMS + 1 {
         bounded_input.limit = MAX_PREVIEW_ITEMS + 1;
     }
-    let mut items = execute_items(pkg, &op, &bounded_input, &preview_opts).await?;
+    let mut items =
+        execute_items_with_http_client(pkg, &op, &bounded_input, &preview_opts, http_client)
+            .await?;
     let truncated = items.len() > MAX_PREVIEW_ITEMS;
     if truncated {
         items.truncate(MAX_PREVIEW_ITEMS);

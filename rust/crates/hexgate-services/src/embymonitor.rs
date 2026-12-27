@@ -1390,10 +1390,10 @@ impl EmbyMonitorService {
             if season <= 0 || ep_start <= 0 {
                 continue;
             }
-            let (tmdb_id, fallback_series_name) = series_tmdb
-                .get(ep.series_id.trim())
-                .cloned()
-                .unwrap_or_else(|| (parse_tmdb_from_provider_ids(&ep.provider_ids), String::new()));
+            let Some((tmdb_id, fallback_series_name)) = series_tmdb.get(ep.series_id.trim()) else {
+                continue;
+            };
+            let tmdb_id = *tmdb_id;
             if tmdb_id <= 0 {
                 continue;
             }
@@ -1402,7 +1402,7 @@ impl EmbyMonitorService {
             let series_name = if !ep.series_name.trim().is_empty() {
                 ep.series_name.clone()
             } else {
-                fallback_series_name
+                fallback_series_name.clone()
             };
             for ep_num in ep_start..=ep_end {
                 batch.push(EmbyShadowEpisodeRow {
@@ -2881,5 +2881,114 @@ mod tests {
             assert_eq!(active, 1);
             assert!(cleared_at.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn wave26_d1_shadow_sync_skips_episodes_without_series_tmdb_id() {
+        use hexgate_db::Database;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("IncludeItemTypes=Series") {
+                        serde_json::json!({
+                            "Items": [
+                                {
+                                    "Id": "series-no-tmdb",
+                                    "Name": "Series Without TMDB",
+                                    "ProviderIds": {}
+                                },
+                                {
+                                    "Id": "series-with-tmdb",
+                                    "Name": "Series With TMDB",
+                                    "ProviderIds": { "Tmdb": "1399" }
+                                }
+                            ],
+                            "TotalRecordCount": 2
+                        })
+                        .to_string()
+                    } else if req.contains("IncludeItemTypes=Episode") {
+                        serde_json::json!({
+                            "Items": [
+                                {
+                                    "Id": "ep-no-series-tmdb",
+                                    "Name": "Orphan Ep",
+                                    "SeriesId": "series-no-tmdb",
+                                    "SeriesName": "Series Without TMDB",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 1,
+                                    "ProviderIds": { "Tmdb": "999888" },
+                                    "Path": "/media/no_tmdb/S01E01.mkv"
+                                },
+                                {
+                                    "Id": "ep-with-series-tmdb",
+                                    "Name": "Valid Ep",
+                                    "SeriesId": "series-with-tmdb",
+                                    "SeriesName": "Series With TMDB",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": 2,
+                                    "ProviderIds": { "Tmdb": "777666" },
+                                    "Path": "/media/with_tmdb/S01E02.mkv"
+                                }
+                            ],
+                            "TotalRecordCount": 2
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({ "Items": [], "TotalRecordCount": 0 }).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let monitor = EmbyMonitorService::new(store.clone());
+        monitor.update_emby_config(Some(EmbyConfig {
+            url: format!("http://{addr}"),
+            api_key: "test-api-key".into(),
+            ..Default::default()
+        }));
+
+        let summary = monitor.sync_emby_shadow_episodes(true).await.unwrap();
+        server.abort();
+
+        assert_eq!(summary.series_count, 2);
+        assert_eq!(summary.episodes_upserted, 1);
+
+        let rows: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT item_id, series_id, tmdb_id, season_number, episode_number FROM emby_shadow_episodes ORDER BY item_id ASC",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![(
+                "ep-with-series-tmdb".to_owned(),
+                "series-with-tmdb".to_owned(),
+                1399,
+                1,
+                2
+            )],
+            "episodes whose parent Series lacks TMDB ID must be skipped instead of falling back to episode ProviderIds.Tmdb"
+        );
     }
 }
