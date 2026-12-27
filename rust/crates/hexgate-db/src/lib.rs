@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Utc};
 use hexgate_core::{HexError, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 use tokio::sync::{mpsc, oneshot};
-use tracing::warn;
+use tracing::{info, warn};
 
 pub use models::*;
 pub use repos::{Store, INTERNAL_STATE_SCOPE};
@@ -829,6 +829,64 @@ fn is_non_null_timestamp_column(table: &str, col: &str) -> bool {
     )
 }
 
+/// Build a SQLite `CASE` expression that normalizes common legacy Go / SQLite / pure-Go `modernc`
+/// space-formatted timestamps to UTC RFC3339 (`YYYY-MM-DDTHH:MM:SS[.fff]+00:00`) in a single
+/// set-based `UPDATE` pass. Any exotic format (e.g. fractional `modernc` with non-UTC offset,
+/// leading/trailing whitespace, or unparseable text) is left unchanged so the `rowid`-indexed
+/// Rust fallback can parse it via [`parse_compat_timestamp`].
+fn build_sql_normalize_timestamp_expr(col: &str) -> String {
+    let q = format!("\"{col}\"");
+    const DT: &str =
+        "[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9] [0-2][0-9]:[0-5][0-9]:[0-5][0-9]";
+    format!(
+        r#"CASE
+            WHEN typeof({q}) != 'text' OR {q} NOT LIKE '% %' THEN {q}
+            WHEN {q} GLOB '{DT}+00:00'
+              THEN substr({q}, 1, 10) || 'T' || substr({q}, 12)
+            WHEN {q} GLOB '{DT}.*+00:00'
+                 AND length({q}) > 26 AND length({q}) <= 35
+                 AND substr({q}, 21, length({q}) - 26) NOT GLOB '*[^0-9]*'
+              THEN substr({q}, 1, 10) || 'T' || substr({q}, 12)
+            WHEN {q} GLOB '{DT}'
+              THEN substr({q}, 1, 10) || 'T' || substr({q}, 12) || '+00:00'
+            WHEN {q} GLOB '{DT}.*'
+                 AND length({q}) > 20 AND length({q}) <= 29
+                 AND substr({q}, 21) NOT GLOB '*[^0-9]*'
+              THEN substr({q}, 1, 10) || 'T' || substr({q}, 12) || '+00:00'
+            WHEN {q} GLOB '{DT}Z'
+              THEN substr({q}, 1, 10) || 'T' || substr({q}, 12, 8) || '+00:00'
+            WHEN {q} GLOB '{DT}.*Z'
+                 AND length({q}) > 21 AND length({q}) <= 30
+                 AND substr({q}, 21, length({q}) - 21) NOT GLOB '*[^0-9]*'
+              THEN substr({q}, 1, 10) || 'T' || substr({q}, 12, length({q}) - 12) || '+00:00'
+            WHEN {q} GLOB '{DT} +0000 UTC'
+              THEN substr({q}, 1, 10) || 'T' || substr({q}, 12, 8) || '+00:00'
+            WHEN {q} GLOB '{DT}.* +0000 UTC'
+                 AND length({q}) > 30 AND length({q}) <= 39
+                 AND substr({q}, 21, length({q}) - 30) NOT GLOB '*[^0-9]*'
+              THEN substr({q}, 1, 10) || 'T' || substr({q}, 12, length({q}) - 21) || '+00:00'
+            WHEN {q} GLOB '{DT}[+-][0-2][0-9]:[0-5][0-9]'
+              THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%S+00:00', {q}), {q})
+            WHEN {q} GLOB '{DT}.*[+-][0-2][0-9]:[0-5][0-9]'
+                 AND length({q}) > 26 AND length({q}) <= 35
+                 AND substr({q}, 21, length({q}) - 26) NOT GLOB '*[^0-9]*'
+              THEN COALESCE(
+                strftime('%Y-%m-%dT%H:%M:%S', substr({q}, 1, 19) || substr({q}, length({q}) - 5))
+                  || substr({q}, 20, length({q}) - 25)
+                  || '+00:00',
+                {q}
+              )
+            WHEN {q} GLOB '{DT} [+-][0-2][0-9][0-5][0-9]*'
+                 AND (length({q}) = 25 OR substr({q}, 26, 1) = ' ')
+              THEN COALESCE(
+                strftime('%Y-%m-%dT%H:%M:%S+00:00', substr({q}, 1, 19) || substr({q}, 21, 3) || ':' || substr({q}, 24, 2)),
+                {q}
+              )
+            ELSE {q}
+        END"#
+    )
+}
+
 /// Top-level database handle managing the SQLite pool, schema migration, and log batcher.
 #[derive(Clone)]
 pub struct Database {
@@ -1380,6 +1438,8 @@ impl Database {
         // 4. Scrub legacy NULL values across ALL 73+ tables (even when Go GORM declared `notnull = 0`!),
         // while preserving NULL in legitimately nullable business time/pointer columns and BLOBs.
         let all_tables = self.list_all_tables().await?;
+        let mut table_col_map: HashMap<String, HashSet<String>> =
+            HashMap::with_capacity(all_tables.len());
         for table in &all_tables {
             let pragma_sql = sqlx::AssertSqlSafe(format!(
                 "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('{table}')"
@@ -1389,8 +1449,10 @@ impl Database {
                 .await
                 .unwrap_or_default();
 
+            let mut existing_cols = HashSet::with_capacity(info.len());
             let mut scrub_cols: Vec<(String, &'static str)> = Vec::new();
             for (col, col_type, notnull, dflt, pk) in info {
+                existing_cols.insert(col.clone());
                 if pk > 0 {
                     continue;
                 }
@@ -1422,12 +1484,13 @@ impl Database {
                         .as_deref()
                         .is_some_and(|d| d.to_ascii_uppercase().contains("CURRENT_TIMESTAMP"))
                 {
-                    "CURRENT_TIMESTAMP"
+                    "strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')"
                 } else {
                     "''"
                 };
                 scrub_cols.push((col, fallback));
             }
+            table_col_map.insert(table.clone(), existing_cols);
 
             if scrub_cols.is_empty() {
                 continue;
@@ -1459,117 +1522,137 @@ impl Database {
         }
 
         // 5. Normalize legacy Go & pure-Go modernc space-formatted timestamps
-        // (e.g. "2026-01-01 12:00:00 +0800 CST" or "2026-12-25 23:59:59+08:00") to UTC RFC3339
-        // across all time-compared columns inside per-table transactions.
-        const TIMESTAMP_COLS: &[(&str, &str, &str)] = &[
-            ("remote_dir_cache", "id", "updated_at"),
-            ("remote_folder_cache", "id", "updated_at"),
-            ("remote_file_dir_cache", "id", "updated_at"),
-            ("remote_file_cache", "id", "updated_at"),
-            ("binding_generation_states", "scope_key", "updated_at"),
-            ("pending_deletions", "id", "purge_after"),
-            ("pending_deletions", "id", "created_at"),
-            ("pending_deletions", "id", "updated_at"),
-            ("emby_invites", "code", "expires_at"),
-            ("emby_invites", "code", "used_at"),
-            ("emby_invites", "code", "created_at"),
-            ("emby_invites", "code", "updated_at"),
-            ("emby_user_accounts", "emby_user_id", "expires_at"),
-            ("emby_user_accounts", "emby_user_id", "grace_started_at"),
-            ("emby_user_accounts", "emby_user_id", "bound_at"),
-            ("emby_user_accounts", "emby_user_id", "last_login_at"),
-            ("emby_user_accounts", "emby_user_id", "created_at"),
-            ("emby_user_accounts", "emby_user_id", "updated_at"),
-            ("emby_user_ban_states", "emby_user_id", "cleared_at"),
-            ("emby_user_ban_states", "emby_user_id", "updated_at"),
-            ("playback_stat_dedupes", "dedupe_key", "expires_at"),
-            ("download_episode_claims", "id", "expires_at"),
-            ("points_coupons", "id", "expires_at"),
-            ("points_redeem_orders", "id", "expires_at"),
-            ("points_redeem_orders", "id", "reverted_at"),
-            ("points_redeem_orders", "id", "created_at"),
-            ("payment_orders", "order_id", "expires_at"),
-            ("payment_orders", "order_id", "paid_at"),
-            ("payment_orders", "order_id", "granted_at"),
-            ("payment_orders", "order_id", "created_at"),
-            ("payment_orders", "order_id", "updated_at"),
-            ("payment_events", "id", "created_at"),
-            ("payment_refunds", "id", "created_at"),
-            ("payment_refunds", "id", "updated_at"),
-            ("wallet_transactions", "id", "created_at"),
-            ("ip_location_cache", "ip", "expires_at"),
-            ("ip_location_cache", "ip", "uploaded_at"),
-            ("media_items", "id", "metadata_refreshed_at"),
-            ("media_items", "id", "next_refresh_at"),
-            ("subscriptions", "id", "last_activity_at"),
-            ("subscription_wanted_items", "id", "next_search_at"),
-            ("subscription_wanted_items", "id", "grabbed_at"),
-            ("subscription_wanted_items", "id", "fulfilled_at"),
-            ("subscription_attempts", "id", "stalled_since"),
-            ("subscription_attempts", "id", "next_upload_retry"),
-            ("resource_candidates", "id", "published_at"),
-            ("resource_candidates", "id", "observed_at"),
-            ("resource_candidates", "id", "expires_at"),
-            ("resource_candidates", "id", "last_seen_at"),
-            ("resource_candidates", "id", "created_at"),
-            ("subscription_share_list_cache", "share_code", "expires_at"),
-            ("subscription_share_skips", "id", "expires_at"),
-            ("share_transfer_snapshots", "id", "created_at"),
-            ("share_transfer_snapshots", "id", "updated_at"),
-            ("media_pipeline_jobs", "id", "last_attempt_at"),
-            ("media_pipeline_jobs", "id", "created_at"),
-            ("media_pipeline_jobs", "id", "updated_at"),
-            ("media_segments", "id", "checked_at"),
-            ("media_segments", "id", "updated_at"),
-            ("segment_backfill_queue", "item_id", "next_retry_at"),
-            ("segment_backfill_queue", "item_id", "updated_at"),
-            ("segment_source_circuit_state", "source", "open_until"),
-            ("segment_source_circuit_state", "source", "last_failure_at"),
-            ("segment_source_circuit_state", "source", "last_success_at"),
-            ("segment_source_circuit_state", "source", "updated_at"),
-            ("log_anomaly_throttle", "id", "first_seen_at"),
-            ("log_anomaly_throttle", "id", "last_seen_at"),
-            ("log_anomaly_throttle", "id", "last_notified_at"),
-            ("log_anomaly_throttle", "id", "cooldown_until"),
-            ("log_anomaly_throttle", "id", "updated_at"),
-            ("emby_playback_sessions", "id", "started_at"),
-            ("emby_playback_sessions", "id", "ended_at"),
-            ("system_logs", "id", "created_at"),
-            ("api_request_logs", "id", "created_at"),
-            ("transfer_logs", "id", "created_at"),
-            ("upload_records", "id", "created_at"),
-            ("strm_task_records", "id", "started_at"),
-            ("strm_task_records", "id", "completed_at"),
-            ("strm_task_records", "id", "created_at"),
-            ("strm_life_event_state", "account_key", "last_poll_at"),
-            ("strm_life_event_state", "account_key", "last_event_at"),
-            ("strm_life_event_processed", "id", "processed_at"),
-            ("strm_incremental_baselines", "task_key", "last_full_sync_at"),
-            ("strm_incremental_baselines", "task_key", "updated_at"),
-            ("path_pickcode", "id", "updated_at"),
-            ("emby_path_cache", "id", "updated_at"),
-            ("subscription_activities", "id", "created_at"),
-            ("subscription_activities", "id", "updated_at"),
-            ("hexpool_published_files", "id", "published_at"),
-            ("hexpool_published_files", "id", "updated_at"),
-            ("hexpool_transfer_logs", "id", "created_at"),
-            ("emby_risk_events", "id", "created_at"),
-            ("emby_shadow_episodes", "id", "seen_at"),
-            ("emby_shadow_episodes", "id", "emby_date_created"),
-            ("emby_shadow_episodes", "id", "emby_date_last_saved"),
-            ("emby_shadow_sync_state", "id", "last_synced"),
-            ("movie_search_schedules", "id", "next_search_at"),
-            ("movie_search_schedules", "id", "last_searched_at"),
-            ("movie_search_schedules", "id", "last_rescheduled_at"),
-            ("subscription_schedule_obligations", "id", "air_at"),
-            ("subscription_schedule_obligations", "id", "previous_air_at"),
-            ("subscription_schedule_obligations", "id", "last_rescheduled_at"),
+        // (e.g. "2026-12-20 07:45:13.158525836+00:00", "2026-01-01 12:00:00 +0800 CST",
+        // or "2026-12-25 23:59:59+08:00") to UTC RFC3339 across all time-compared columns.
+        // Groups all timestamp columns per table into ONE set-based SQL UPDATE (O(N)), with a
+        // `rowid`-indexed (O(log N) B-Tree lookup) Rust fallback for exotic formats.
+        const TIMESTAMP_TABLE_COLS: &[(&str, &[&str])] = &[
+            ("remote_dir_cache", &["updated_at"]),
+            ("remote_folder_cache", &["updated_at"]),
+            ("remote_file_dir_cache", &["updated_at"]),
+            ("remote_file_cache", &["updated_at"]),
+            ("binding_generation_states", &["updated_at"]),
+            ("pending_deletions", &["purge_after", "created_at", "updated_at"]),
+            ("emby_invites", &["expires_at", "used_at", "created_at", "updated_at"]),
+            (
+                "emby_user_accounts",
+                &[
+                    "expires_at",
+                    "grace_started_at",
+                    "bound_at",
+                    "last_login_at",
+                    "created_at",
+                    "updated_at",
+                ],
+            ),
+            ("emby_user_ban_states", &["cleared_at", "updated_at"]),
+            ("playback_stat_dedupes", &["expires_at"]),
+            ("download_episode_claims", &["expires_at"]),
+            ("points_coupons", &["expires_at"]),
+            ("points_redeem_orders", &["expires_at", "reverted_at", "created_at"]),
+            (
+                "payment_orders",
+                &["expires_at", "paid_at", "granted_at", "created_at", "updated_at"],
+            ),
+            ("payment_events", &["created_at"]),
+            ("payment_refunds", &["created_at", "updated_at"]),
+            ("wallet_transactions", &["created_at"]),
+            ("ip_location_cache", &["expires_at", "uploaded_at"]),
+            ("media_items", &["metadata_refreshed_at", "next_refresh_at"]),
+            ("subscriptions", &["last_activity_at"]),
+            ("subscription_wanted_items", &["next_search_at", "grabbed_at", "fulfilled_at"]),
+            ("subscription_attempts", &["stalled_since", "next_upload_retry"]),
+            (
+                "resource_candidates",
+                &[
+                    "published_at",
+                    "observed_at",
+                    "expires_at",
+                    "last_seen_at",
+                    "created_at",
+                    "updated_at",
+                ],
+            ),
+            ("subscription_share_list_cache", &["expires_at"]),
+            ("subscription_share_skips", &["expires_at"]),
+            ("share_transfer_snapshots", &["created_at", "updated_at"]),
+            ("media_pipeline_jobs", &["last_attempt_at", "created_at", "updated_at"]),
+            ("media_segments", &["checked_at", "updated_at"]),
+            ("segment_backfill_queue", &["next_retry_at", "updated_at"]),
+            (
+                "segment_source_circuit_state",
+                &["open_until", "last_failure_at", "last_success_at", "updated_at"],
+            ),
+            (
+                "log_anomaly_throttle",
+                &[
+                    "first_seen_at",
+                    "last_seen_at",
+                    "last_notified_at",
+                    "cooldown_until",
+                    "updated_at",
+                ],
+            ),
+            ("emby_playback_sessions", &["started_at", "ended_at"]),
+            ("system_logs", &["created_at"]),
+            ("api_request_logs", &["created_at"]),
+            ("transfer_logs", &["created_at"]),
+            ("upload_records", &["created_at"]),
+            ("strm_task_records", &["started_at", "completed_at", "created_at"]),
+            ("strm_life_event_state", &["last_poll_at", "last_event_at"]),
+            ("strm_life_event_processed", &["processed_at"]),
+            ("strm_incremental_baselines", &["last_full_sync_at", "updated_at"]),
+            ("path_pickcode", &["updated_at"]),
+            ("emby_path_cache", &["updated_at"]),
+            ("subscription_activities", &["created_at", "updated_at"]),
+            ("hexpool_published_files", &["published_at", "created_at", "updated_at"]),
+            ("hexpool_transfer_logs", &["created_at"]),
+            ("emby_risk_events", &["created_at"]),
+            (
+                "emby_shadow_episodes",
+                &[
+                    "seen_at",
+                    "emby_date_created",
+                    "emby_date_last_saved",
+                    "created_at",
+                    "updated_at",
+                ],
+            ),
+            ("emby_shadow_sync_state", &["last_synced"]),
+            (
+                "movie_search_schedules",
+                &["next_search_at", "last_searched_at", "last_rescheduled_at"],
+            ),
+            (
+                "subscription_schedule_obligations",
+                &["air_at", "previous_air_at", "last_rescheduled_at"],
+            ),
         ];
-        for (table, pk_col, ts_col) in TIMESTAMP_COLS {
-            let probe_sql = sqlx::AssertSqlSafe(format!(
-                "SELECT 1 FROM {table} WHERE {ts_col} IS NOT NULL AND {ts_col} LIKE '% %' LIMIT 1"
-            ));
-            let has_space: Option<(i64,)> = sqlx::query_as(probe_sql)
+
+        let ts_norm_start = Instant::now();
+        let mut normalized_tables = 0usize;
+        let mut normalized_rows = 0u64;
+
+        for (table, cols) in TIMESTAMP_TABLE_COLS {
+            let Some(existing_cols) = table_col_map.get(*table) else {
+                continue;
+            };
+            let active_cols: Vec<&str> = cols
+                .iter()
+                .copied()
+                .filter(|c| existing_cols.contains(*c))
+                .collect();
+            if active_cols.is_empty() {
+                continue;
+            }
+
+            let space_where = active_cols
+                .iter()
+                .map(|c| format!("(\"{c}\" IS NOT NULL AND typeof(\"{c}\") = 'text' AND \"{c}\" LIKE '% %')"))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let probe_sql = format!("SELECT 1 FROM \"{table}\" WHERE {space_where} LIMIT 1");
+            let has_space: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(probe_sql.as_str()))
                 .fetch_optional(&self.pool)
                 .await
                 .ok()
@@ -1577,32 +1660,119 @@ impl Database {
             if has_space.is_none() {
                 continue;
             }
-            let select_sql = sqlx::AssertSqlSafe(format!(
-                "SELECT CAST({pk_col} AS TEXT), {ts_col} FROM {table} WHERE {ts_col} IS NOT NULL AND {ts_col} LIKE '% %'"
+
+            let mut table_touched = false;
+
+            // Step 5.1: Single-pass set-based SQL UPDATE covering all timestamp columns of `table`.
+            let set_clause = active_cols
+                .iter()
+                .map(|c| format!("\"{c}\" = {}", build_sql_normalize_timestamp_expr(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let set_update_sql = sqlx::AssertSqlSafe(format!(
+                "UPDATE \"{table}\" SET {set_clause} WHERE {space_where}"
             ));
-            let rows: Vec<(String, String)> = sqlx::query_as(select_sql)
-                .fetch_all(&self.pool)
-                .await
-                .unwrap_or_default();
-            if rows.is_empty() {
-                continue;
+            match sqlx::query(set_update_sql).execute(&self.pool).await {
+                Ok(res) if res.rows_affected() > 0 => {
+                    table_touched = true;
+                    normalized_rows += res.rows_affected();
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(table = *table, error = %err, "set-based timestamp normalization failed; falling back to rowid pass");
+                }
             }
-            if let Ok(mut tx) = self.store.begin_immediate().await {
-                for (pk_val, raw_ts) in rows {
-                    if let Some(dt) = parse_compat_timestamp(&raw_ts) {
-                        let norm = dt.to_rfc3339();
-                        let update_sql = sqlx::AssertSqlSafe(format!(
-                            "UPDATE {table} SET {ts_col} = ? WHERE CAST({pk_col} AS TEXT) = ?"
-                        ));
-                        let _ = sqlx::query(update_sql)
-                            .bind(&norm)
-                            .bind(&pk_val)
-                            .execute(&mut *tx)
-                            .await;
+
+            // Step 5.2: Re-probe whether any exotic space-formatted timestamps remain (e.g.
+            // fractional pure-Go modernc with non-UTC offset or leading/trailing whitespace).
+            let remaining: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(probe_sql.as_str()))
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten();
+            if remaining.is_some() {
+                let select_cols = active_cols
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "CASE WHEN typeof(\"{c}\") = 'text' AND \"{c}\" LIKE '% %' THEN \"{c}\" ELSE NULL END"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let select_sql = sqlx::AssertSqlSafe(format!(
+                    "SELECT rowid, {select_cols} FROM \"{table}\" WHERE {space_where}"
+                ));
+                if let Ok(rows) = sqlx::query(select_sql).fetch_all(&self.pool).await
+                    && !rows.is_empty()
+                {
+                    let mut pending_updates: Vec<(i64, Vec<Option<String>>)> = Vec::new();
+                    for row in rows {
+                        let Ok(rowid) = row.try_get::<i64, _>(0) else {
+                            continue;
+                        };
+                        let mut col_updates: Vec<Option<String>> =
+                            Vec::with_capacity(active_cols.len());
+                        let mut changed = false;
+                        for idx in 0..active_cols.len() {
+                            let raw: Option<String> = row.try_get(idx + 1).ok().flatten();
+                            if let Some(raw_ts) = raw
+                                && let Some(dt) = parse_compat_timestamp(&raw_ts)
+                            {
+                                col_updates.push(Some(dt.to_rfc3339()));
+                                changed = true;
+                            } else {
+                                col_updates.push(None);
+                            }
+                        }
+                        if changed {
+                            pending_updates.push((rowid, col_updates));
+                        }
+                    }
+
+                    if !pending_updates.is_empty()
+                        && let Ok(mut tx) = self.store.begin_immediate().await
+                    {
+                        let update_set = active_cols
+                            .iter()
+                            .map(|c| format!("\"{c}\" = COALESCE(?, \"{c}\")"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let update_sql_str =
+                            format!("UPDATE \"{table}\" SET {update_set} WHERE rowid = ?");
+                        let mut fallback_rows = 0u64;
+                        for (rowid, col_updates) in pending_updates {
+                            let mut q =
+                                sqlx::query(sqlx::AssertSqlSafe(update_sql_str.as_str()));
+                            for val in col_updates {
+                                q = q.bind(val);
+                            }
+                            q = q.bind(rowid);
+                            if let Ok(res) = q.execute(&mut *tx).await {
+                                fallback_rows += res.rows_affected();
+                            }
+                        }
+                        let _ = tx.commit().await;
+                        if fallback_rows > 0 {
+                            table_touched = true;
+                            normalized_rows += fallback_rows;
+                        }
                     }
                 }
-                let _ = tx.commit().await;
             }
+
+            if table_touched {
+                normalized_tables += 1;
+            }
+        }
+
+        if normalized_tables > 0 {
+            info!(
+                tables = normalized_tables,
+                rows = normalized_rows,
+                elapsed_ms = ts_norm_start.elapsed().as_millis() as u64,
+                "normalized legacy space-formatted timestamps to UTC RFC3339"
+            );
         }
 
         Ok(())
@@ -4913,5 +5083,317 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert!(exp_m5 > now_evening_m5);
+    }
+
+    #[tokio::test]
+    async fn legacy_timestamp_normalization_handles_all_formats_pk_types_and_edge_cases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("ts_formats.db");
+
+        // Initialize full schema first, then inject legacy space-formatted timestamps across both
+        // INTEGER PRIMARY KEY (`resource_candidates`) and TEXT PRIMARY KEY (`payment_orders`,
+        // `emby_user_accounts`) tables, and re-run `Database::connect`.
+        {
+            let db = Database::connect(&db_path).await.unwrap();
+            let pool = db.pool();
+
+            let cases: &[(&str, Option<&str>, &str, &str)] = &[
+                // (fingerprint, published_at, observed_at, expected_published_or_observed)
+                (
+                    "utc-nano",
+                    Some("2026-12-20 07:45:13.158525836+00:00"),
+                    "2026-12-20 07:45:13+00:00",
+                    "2026-12-20T07:45:13.158525836+00:00|2026-12-20T07:45:13+00:00",
+                ),
+                (
+                    "utc-z-and-naive",
+                    Some("2026-12-20 07:45:13.123Z"),
+                    "2026-12-20 07:45:13",
+                    "2026-12-20T07:45:13.123+00:00|2026-12-20T07:45:13+00:00",
+                ),
+                (
+                    "naive-frac-and-z",
+                    Some("2026-12-20 07:45:13.654321"),
+                    "2026-12-20 07:45:13Z",
+                    "2026-12-20T07:45:13.654321+00:00|2026-12-20T07:45:13+00:00",
+                ),
+                (
+                    "modernc-utc",
+                    Some("2026-01-01 12:00:00.123456 +0000 UTC"),
+                    "2026-01-01 12:00:00 +0000 UTC",
+                    "2026-01-01T12:00:00.123456+00:00|2026-01-01T12:00:00+00:00",
+                ),
+                (
+                    "offset-plus8-cross-year",
+                    Some("2026-01-01 00:30:00.158525836+08:00"),
+                    "2026-12-25 23:59:59+08:00",
+                    "2025-12-31T16:30:00.158525836+00:00|2026-12-25T15:59:59+00:00",
+                ),
+                (
+                    "offset-neg-and-halfhour",
+                    Some("2026-12-25 23:59:59-07:00"),
+                    "2026-12-20 07:45:13.5+05:30",
+                    "2026-12-26T06:59:59+00:00|2026-12-20T02:15:13.5+00:00",
+                ),
+                (
+                    "modernc-cst-and-monotonic-fallback",
+                    Some("2026-01-01 12:00:00.123456 +0800 CST m=+0.042"),
+                    "2026-01-01 12:00:00 +0800 CST",
+                    "2026-01-01T04:00:00.123456+00:00|2026-01-01T04:00:00+00:00",
+                ),
+                (
+                    "trimmed-fallback-and-already-rfc3339",
+                    Some("  2026-12-20 07:45:13+00:00  "),
+                    "2026-12-20T07:45:13+00:00",
+                    "2026-12-20T07:45:13+00:00|2026-12-20T07:45:13+00:00",
+                ),
+                (
+                    "null-and-unparseable",
+                    None,
+                    "not a valid timestamp",
+                    "<NULL>|not a valid timestamp",
+                ),
+            ];
+
+            for (fp, pub_at, obs_at, _) in cases {
+                sqlx::query(
+                    "INSERT INTO resource_candidates (fingerprint, title, published_at, observed_at, last_seen_at, created_at, updated_at) VALUES (?, 't', ?, ?, '2026-12-20 07:45:13+00:00', '2026-12-20 07:45:13+00:00', '2026-12-20 07:45:13.999+00:00')",
+                )
+                .bind(fp)
+                .bind(pub_at)
+                .bind(obs_at)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+
+            // TEXT PRIMARY KEY table (`payment_orders`) with both SQL fast-path & Rust fallback rows.
+            sqlx::query(
+                "INSERT INTO payment_orders (order_id, product_id, product_name, product_type, emby_user_id, original_amount_cents, amount_cents, provider, pay_type, pay_status, query_token_hash, expires_at, paid_at, created_at, updated_at) VALUES ('ord-1', 'p1', 'VIP', 'renew', 'u1', 100, 100, 'epay', 'alipay', 'paid', 'qtok-1', '2026-12-25 23:59:59+08:00', '2026-01-01 12:00:00.250 +0800 CST m=+0.1', '2026-12-20 07:45:13+00:00', '2026-12-20 07:45:13')",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+
+            // TEXT PRIMARY KEY table (`emby_user_accounts`) preserving bare YYYY-MM-DD and NULL.
+            sqlx::query(
+                "INSERT INTO emby_user_accounts (emby_user_id, emby_user_name, expires_at, bound_at, created_at, updated_at) VALUES ('u-bare', 'alice', '2026-12-31', NULL, '2026-12-20 07:45:13+00:00', '2026-12-20 07:45:13.500+08:00')",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        // Reconnect triggers `migrate_legacy_go_schema`.
+        let db = Database::connect(&db_path).await.unwrap();
+        let pool = db.pool();
+
+        let expected: &[(&str, Option<&str>, &str)] = &[
+            (
+                "utc-nano",
+                Some("2026-12-20T07:45:13.158525836+00:00"),
+                "2026-12-20T07:45:13+00:00",
+            ),
+            (
+                "utc-z-and-naive",
+                Some("2026-12-20T07:45:13.123+00:00"),
+                "2026-12-20T07:45:13+00:00",
+            ),
+            (
+                "naive-frac-and-z",
+                Some("2026-12-20T07:45:13.654321+00:00"),
+                "2026-12-20T07:45:13+00:00",
+            ),
+            (
+                "modernc-utc",
+                Some("2026-01-01T12:00:00.123456+00:00"),
+                "2026-01-01T12:00:00+00:00",
+            ),
+            (
+                "offset-plus8-cross-year",
+                Some("2025-12-31T16:30:00.158525836+00:00"),
+                "2026-12-25T15:59:59+00:00",
+            ),
+            (
+                "offset-neg-and-halfhour",
+                Some("2026-12-26T06:59:59+00:00"),
+                "2026-12-20T02:15:13.5+00:00",
+            ),
+            (
+                "modernc-cst-and-monotonic-fallback",
+                Some("2026-01-01T04:00:00.123456+00:00"),
+                "2026-01-01T04:00:00+00:00",
+            ),
+            (
+                "trimmed-fallback-and-already-rfc3339",
+                Some("2026-12-20T07:45:13+00:00"),
+                "2026-12-20T07:45:13+00:00",
+            ),
+            ("null-and-unparseable", None, "not a valid timestamp"),
+        ];
+
+        for (fp, exp_pub, exp_obs) in expected {
+            let (pub_at, obs_at, last_seen, created_at, updated_at): (
+                Option<String>,
+                String,
+                String,
+                String,
+                String,
+            ) = sqlx::query_as(
+                "SELECT published_at, observed_at, last_seen_at, created_at, updated_at FROM resource_candidates WHERE fingerprint = ?",
+            )
+            .bind(fp)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(pub_at.as_deref(), *exp_pub, "published_at mismatch for {fp}");
+            assert_eq!(obs_at, *exp_obs, "observed_at mismatch for {fp}");
+            assert_eq!(last_seen, "2026-12-20T07:45:13+00:00");
+            assert_eq!(created_at, "2026-12-20T07:45:13+00:00");
+            assert_eq!(updated_at, "2026-12-20T07:45:13.999+00:00");
+        }
+
+        let (ord_exp, ord_paid, ord_created, ord_updated): (String, Option<String>, String, String) =
+            sqlx::query_as(
+                "SELECT expires_at, paid_at, created_at, updated_at FROM payment_orders WHERE order_id = 'ord-1'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(ord_exp, "2026-12-25T15:59:59+00:00");
+        assert_eq!(ord_paid.as_deref(), Some("2026-01-01T04:00:00.250+00:00"));
+        assert_eq!(ord_created, "2026-12-20T07:45:13+00:00");
+        assert_eq!(ord_updated, "2026-12-20T07:45:13+00:00");
+
+        let (u_exp, u_bound, u_created, u_updated): (Option<String>, Option<String>, String, String) =
+            sqlx::query_as(
+                "SELECT expires_at, bound_at, created_at, updated_at FROM emby_user_accounts WHERE emby_user_id = 'u-bare'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(u_exp.as_deref(), Some("2026-12-31"));
+        assert!(u_bound.is_none());
+        assert_eq!(u_created, "2026-12-20T07:45:13+00:00");
+        assert_eq!(u_updated, "2026-12-19T23:45:13.500+00:00");
+    }
+
+    #[tokio::test]
+    async fn legacy_timestamp_normalization_is_linear_on_large_tables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("ts_large_perf.db");
+
+        // Seed 50,000 rows in `hexpool_published_files` (3 space timestamp cols) and 10,000 rows
+        // in `resource_candidates` (5 space timestamp cols, including 2,000 rows that exercise the
+        // `rowid`-indexed Rust fallback path with fractional `modernc` `+0800 CST m=+...`).
+        {
+            let db = Database::connect(&db_path).await.unwrap();
+            let store = db.store();
+            let mut tx = store.begin_immediate().await.unwrap();
+
+            sqlx::query(
+                r#"WITH RECURSIVE cnt(x) AS (
+                     SELECT 1
+                     UNION ALL
+                     SELECT x + 1 FROM cnt WHERE x < 50000
+                   )
+                   INSERT INTO hexpool_published_files
+                     (driver_name, sha1, file_size, file_name, file_path, pick_code, published_at, created_at, updated_at)
+                   SELECT
+                     '115',
+                     printf('sha1-%06d', x),
+                     1024,
+                     'movie.mkv',
+                     printf('/m/%d.mkv', x),
+                     printf('pc%d', x),
+                     '2026-12-20 07:45:13.158525836+00:00',
+                     '2026-12-20 07:45:13.158525836+00:00',
+                     '2026-12-20 07:45:13.158525836+00:00'
+                   FROM cnt"#,
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+            sqlx::query(
+                r#"WITH RECURSIVE cnt(x) AS (
+                     SELECT 1
+                     UNION ALL
+                     SELECT x + 1 FROM cnt WHERE x < 10000
+                   )
+                   INSERT INTO resource_candidates
+                     (fingerprint, title, published_at, observed_at, last_seen_at, created_at, updated_at)
+                   SELECT
+                     printf('fp-%06d', x),
+                     'Test.Movie.2026',
+                     CASE WHEN x <= 2000
+                       THEN '2026-01-01 12:00:00.123456 +0800 CST m=+0.042'
+                       ELSE '2013-01-31 18:17:14+00:00'
+                     END,
+                     '2026-12-20 15:45:13+08:00',
+                     '2026-12-20 07:45:13.123+00:00',
+                     '2026-12-20 07:45:13',
+                     '2026-12-20 07:45:13+00:00'
+                   FROM cnt"#,
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+            tx.commit().await.unwrap();
+        }
+
+        // Reconnect and time full migration (including all 60,000 legacy rows).
+        // Under the old O(N^2) CAST(pk AS TEXT) implementation, 50k x 3 + 10k x 5 took hours;
+        // set-based SQL + rowid-indexed fallback must finish in a small fraction of 15 seconds.
+        let started = Instant::now();
+        let db = Database::connect(&db_path).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "legacy timestamp migration on 60,000 rows took too long: {elapsed:?}"
+        );
+
+        let (hp_left,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM hexpool_published_files WHERE published_at LIKE '% %' OR created_at LIKE '% %' OR updated_at LIKE '% %'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(hp_left, 0);
+
+        let (rc_left,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM resource_candidates WHERE published_at LIKE '% %' OR observed_at LIKE '% %' OR last_seen_at LIKE '% %' OR created_at LIKE '% %' OR updated_at LIKE '% %'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(rc_left, 0);
+
+        let (sample_hp,): (String,) = sqlx::query_as(
+            "SELECT published_at FROM hexpool_published_files WHERE sha1 = 'sha1-000001'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(sample_hp, "2026-12-20T07:45:13.158525836+00:00");
+
+        let (sample_rc_fb, sample_rc_obs): (String, String) = sqlx::query_as(
+            "SELECT published_at, observed_at FROM resource_candidates WHERE fingerprint = 'fp-000001'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(sample_rc_fb, "2026-01-01T04:00:00.123456+00:00");
+        assert_eq!(sample_rc_obs, "2026-12-20T07:45:13+00:00");
+
+        // Second connect must be completely idempotent and fast.
+        let second_start = Instant::now();
+        let _db2 = Database::connect(&db_path).await.unwrap();
+        assert!(
+            second_start.elapsed() < Duration::from_secs(5),
+            "second connect on already-migrated DB took too long: {:?}",
+            second_start.elapsed()
+        );
     }
 }
