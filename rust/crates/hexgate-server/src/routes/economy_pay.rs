@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Path, Query, RawQuery, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -46,11 +46,13 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/public/pay/notify/{provider}",
-            get(public_pay_notify).post(public_pay_notify),
+            get(public_pay_notify)
+                .post(public_pay_notify)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/api/public/pay/callback/xorpay",
-            get(public_xorpay_callback).post(public_xorpay_callback),
+            post(public_xorpay_callback).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         // User Portal (/api/my/*)
         .route("/api/my/me", get(my_me))
@@ -186,18 +188,30 @@ fn parse_json_string_vec(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
 }
 
-fn resolve_public_base_url(state: &AppState, headers: &HeaderMap) -> String {
+/// Resolve a configured public base URL strictly from server config (never from untrusted
+/// request `Host` / `X-Forwarded-Proto` headers) for payment webhooks and return redirects.
+fn resolve_configured_public_base_url(state: &AppState) -> String {
     let cfg = state.config.read();
-    for cand in [cfg.system.public_host.trim(), cfg.system.host.trim()] {
-        if !cand.is_empty() {
-            let trimmed = cand.trim_end_matches('/');
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                return trimmed.to_owned();
-            }
-            return format!("http://{trimmed}");
+    for cand in [
+        cfg.payment.xorpay.notify_base_url.trim(),
+        cfg.system.public_host.trim(),
+        cfg.system.host.trim(),
+    ] {
+        let norm = hexgate_services::payment::normalize_public_base_url(cand);
+        if !norm.is_empty() {
+            return norm;
         }
     }
-    drop(cfg);
+    String::new()
+}
+
+/// Resolve a display base URL for non-payment invite sharing links (config first, falling back to
+/// request `Host`/`X-Forwarded-Proto` only for UI display links, NEVER for payment callbacks).
+fn resolve_public_base_url(state: &AppState, headers: &HeaderMap) -> String {
+    let configured = resolve_configured_public_base_url(state);
+    if !configured.is_empty() {
+        return configured;
+    }
     if let Some(host) = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -207,12 +221,37 @@ fn resolve_public_base_url(state: &AppState, headers: &HeaderMap) -> String {
         let proto = headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
-            .filter(|p| p.eq_ignore_ascii_case("https"))
-            .map(|_| "https")
+            .map(str::trim)
+            .filter(|s| *s == "http" || *s == "https")
             .unwrap_or("http");
-        return format!("{proto}://{host}");
+        return format!("{proto}://{host}").trim_end_matches('/').to_owned();
     }
     String::new()
+}
+
+fn parse_order_filter_bound(raw: &str, is_end: bool) -> String {
+    let s = raw.trim();
+    if s.len() == 10
+        && let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+    {
+        let naive = if is_end {
+            date.and_hms_nano_opt(23, 59, 59, 999_999_999)
+        } else {
+            date.and_hms_opt(0, 0, 0)
+        };
+        if let Some(dt_naive) = naive {
+            let local_dt = chrono::TimeZone::from_local_datetime(&Local, &dt_naive)
+                .earliest()
+                .unwrap_or_else(|| {
+                    chrono::DateTime::<Utc>::from_naive_utc_and_offset(dt_naive, Utc)
+                        .with_timezone(&Local)
+                });
+            return local_dt.with_timezone(&Utc).to_rfc3339();
+        }
+    }
+    hexgate_db::parse_compat_timestamp(s)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| s.to_owned())
 }
 
 fn payment_display_status(pay_status: &str, grant_status: &str) -> &'static str {
@@ -262,13 +301,14 @@ fn map_hex_error_status(err: &HexError) -> StatusCode {
 fn sync_payment_runtime_if_needed(state: &AppState) {
     let (pay_cfg, emby_cfg, notify_base, reserved) = {
         let cfg = state.config.read();
-        let notify_base = if !cfg.payment.xorpay.notify_base_url.trim().is_empty() {
-            cfg.payment.xorpay.notify_base_url.trim().to_owned()
+        let raw_notify_base = if !cfg.payment.xorpay.notify_base_url.trim().is_empty() {
+            cfg.payment.xorpay.notify_base_url.trim()
         } else if !cfg.system.public_host.trim().is_empty() {
-            cfg.system.public_host.trim().to_owned()
+            cfg.system.public_host.trim()
         } else {
-            cfg.system.host.trim().to_owned()
+            cfg.system.host.trim()
         };
+        let notify_base = hexgate_services::payment::normalize_public_base_url(raw_notify_base);
         let mut reserved = Vec::new();
         let admin_u = cfg.server.admin_username.trim();
         if !admin_u.is_empty() {
@@ -430,7 +470,7 @@ async fn user_portal_login(
         let cfg = state.config.read();
         extract_client_ip(&cfg, &headers, peer_addr_from_extensions(&extensions))
     };
-    if let Err(rej) = state.rate_limiter.check_login(&client_ip) {
+    if let Err(rej) = state.rate_limiter.check_my_login(&client_ip) {
         return rej.into_response();
     }
 
@@ -894,6 +934,44 @@ async fn my_redeem_by_id(
     my_redeem_inner(claims, state, headers, id).await
 }
 
+fn map_economy_error_status(err: &HexError) -> StatusCode {
+    match err {
+        HexError::NotFound(_) => StatusCode::NOT_FOUND,
+        HexError::InvalidInput(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if msg.contains("暂未开启") || msg.contains("未开启") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else if msg.contains("封禁")
+                || msg.contains("停用")
+                || lower.contains("banned")
+                || msg.contains("无需解封")
+                || msg.contains("不可自助解封")
+            {
+                StatusCode::FORBIDDEN
+            } else if msg.contains("积分不足")
+                || lower.contains("insufficient granules")
+                || lower.contains("out of stock")
+                || msg.contains("售罄")
+                || msg.contains("库存不足")
+                || lower.contains("limit reached")
+                || msg.contains("限购")
+                || lower.contains("already claimed")
+                || msg.contains("已领取")
+                || lower.contains("exhausted")
+                || lower.contains("expired")
+                || msg.contains("已领完")
+                || msg.contains("已过期")
+                || msg.contains("永久有效")
+            {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
 async fn my_redeem_inner(
     claims: crate::auth::JwtClaims,
     state: AppState,
@@ -962,7 +1040,7 @@ async fn my_redeem_inner(
                 "balance_after": balance,
             }))
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => api_err(map_economy_error_status(&e), e.to_string()),
     }
 }
 
@@ -979,7 +1057,7 @@ async fn my_unban(UserAuth(claims): UserAuth, State(state): State<AppState>) -> 
             "balance_after": res.balance_after,
             "emby_synced": res.emby_synced,
         })),
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => api_err(map_economy_error_status(&e), e.to_string()),
     }
 }
 
@@ -1207,7 +1285,7 @@ async fn my_create_invite(
                 "balance_after": res.balance_after,
             }))
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => api_err(map_economy_error_status(&e), e.to_string()),
     }
 }
 
@@ -1256,7 +1334,7 @@ async fn my_claim_coupon(
                 "balance_after": res.balance_after,
             }))
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => api_err(map_economy_error_status(&e), e.to_string()),
     }
 }
 
@@ -1331,7 +1409,7 @@ async fn my_create_coupon(
                 "code": cpn.code,
             }))
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => api_err(map_economy_error_status(&e), e.to_string()),
     }
 }
 
@@ -1552,6 +1630,7 @@ async fn admin_delete_points_item(
     Path(id): Path<String>,
 ) -> Response {
     match state.services.economy.delete_shop_item(&id).await {
+        Ok(0) => api_err(StatusCode::NOT_FOUND, "积分商品不存在或已删除"),
         Ok(n) => api_ok(json!({ "deleted": n, "message": "积分商品已删除" })),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -1587,10 +1666,11 @@ async fn admin_points_airdrop(
     State(state): State<AppState>,
     Json(req): Json<AirdropReq>,
 ) -> Response {
-    if req.amount_granules == 0 {
-        return api_err(StatusCode::BAD_REQUEST, "amount must be non-zero");
+    if req.amount_granules <= 0 {
+        return api_err(StatusCode::BAD_REQUEST, "amount must be positive");
     }
 
+    let scope_norm = req.scope.trim().to_ascii_lowercase();
     let mut target_ids: Vec<String> = Vec::new();
     if !req.user_ids.is_empty() {
         target_ids = req
@@ -1600,7 +1680,7 @@ async fn admin_points_airdrop(
             .filter(|s| !s.is_empty())
             .collect();
     } else {
-        match req.scope.trim().to_ascii_lowercase().as_str() {
+        match scope_norm.as_str() {
             "single" | "" => {
                 if !req.emby_user_id.trim().is_empty() {
                     let uid = req.emby_user_id.trim().to_owned();
@@ -1654,19 +1734,36 @@ async fn admin_points_airdrop(
         }
     }
 
+    let batch_id = format!("airdrop_{}", &Uuid::now_v7().simple().to_string()[..10]);
     if target_ids.is_empty() {
+        if matches!(scope_norm.as_str(), "group" | "all_active" | "all") {
+            return api_ok(json!({
+                "applied": 0,
+                "data": {
+                    "batch_id": batch_id,
+                    "target_count": 0,
+                    "credited_count": 0,
+                    "total_granules": 0,
+                }
+            }));
+        }
         return api_err(StatusCode::BAD_REQUEST, "no target users matched for airdrop");
     }
 
     let target_count = target_ids.len();
-    let batch_id = format!("airdrop_{}", &Uuid::now_v7().simple().to_string()[..10]);
     match state
         .services
         .economy
-        .admin_airdrop(&target_ids, req.amount_granules, &req.note, &claims.user)
+        .admin_airdrop_batch(
+            &target_ids,
+            req.amount_granules,
+            &req.note,
+            &claims.user,
+            Some(&batch_id),
+        )
         .await
     {
-        Ok(applied) => api_ok(json!({
+        Ok((applied, batch_id)) => api_ok(json!({
             "applied": applied,
             "data": {
                 "batch_id": batch_id,
@@ -1721,13 +1818,23 @@ async fn admin_create_redpacket(
     State(state): State<AppState>,
     Json(req): Json<AdminCreateRedPacketReq>,
 ) -> Response {
-    let expires_in_hours = if let Some(h) = req.expires_in_hours.filter(|&h| h > 0) {
-        Some(h)
-    } else if let Some(raw_exp) = req.expires_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        parse_compat_timestamp(raw_exp).map(|dt| ((dt - Utc::now()).num_hours()).max(1))
-    } else {
-        None
-    };
+    let mut expires_at = None;
+    let mut expires_in_hours = req.expires_in_hours.filter(|&h| h > 0);
+    if let Some(raw_exp) = req
+        .expires_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(dt) = parse_compat_timestamp(raw_exp) else {
+            return api_err(StatusCode::BAD_REQUEST, "expires_at 时间格式无效");
+        };
+        if dt <= Utc::now() {
+            return api_err(StatusCode::BAD_REQUEST, "expires_at 必须晚于当前时间");
+        }
+        expires_at = Some(dt);
+        expires_in_hours = None;
+    }
 
     let payload = CreateAdminCouponRequest {
         code: req.code,
@@ -1741,6 +1848,7 @@ async fn admin_create_redpacket(
         per_claim_granules: req.per_claim_granules.unwrap_or(0),
         max_claims: req.max_claims,
         expires_in_hours,
+        expires_at,
         note: req.note,
         operator: claims.user,
     };
@@ -1782,7 +1890,8 @@ async fn admin_toggle_redpacket(
         .set_coupon_enabled(&id, req.enabled)
         .await
     {
-        Ok(()) => {
+        Ok(0) => api_err(StatusCode::NOT_FOUND, "口令红包不存在"),
+        Ok(_) => {
             let full: Option<FullCouponRow> = sqlx::query_as(
                 r#"SELECT id, code, title, creator_type, creator_emby_user_id, creator_name,
                           split_mode, total_granules, remaining_granules, fee_granules,
@@ -1984,33 +2093,60 @@ async fn admin_put_points_settings(
         Some(inner) if inner.is_object() => inner.clone(),
         _ => raw,
     };
-    if let Ok(settings) = serde_json::from_value::<EconomySettings>(payload.clone()) {
-        match state
-            .services
-            .economy
-            .save_economy_settings(&settings)
-            .await
-        {
-            Ok(saved) => return api_ok(json!({ "data": saved, "saved": true })),
-            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        }
-    }
-    // Legacy flat string map fallback
-    if let Ok(kv) = serde_json::from_value::<BTreeMap<String, String>>(payload) {
-        match state.services.economy.put_settings(&kv).await {
-            Ok(()) => {
-                let current = state
-                    .services
-                    .economy
-                    .get_economy_settings()
-                    .await
-                    .unwrap_or_default();
-                return api_ok(json!({ "data": current, "saved": true }));
+    let Some(incoming) = payload.as_object() else {
+        return api_err(StatusCode::BAD_REQUEST, "invalid economy settings payload");
+    };
+
+    let current = state
+        .services
+        .economy
+        .get_economy_settings()
+        .await
+        .unwrap_or_default();
+    let mut merged = match serde_json::to_value(&current) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+
+    for (raw_key, val) in incoming {
+        let key = match raw_key.as_str() {
+            "unban_cost_granules" => "unban_cost",
+            other => other,
+        };
+        let coerced = if let Some(s) = val.as_str() {
+            let trimmed = s.trim();
+            match merged.get(key) {
+                Some(Value::Bool(_)) => match trimmed.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => Value::Bool(true),
+                    "false" | "0" | "no" | "off" => Value::Bool(false),
+                    _ => return api_err(StatusCode::BAD_REQUEST, format!("invalid bool for {raw_key}")),
+                },
+                Some(Value::Number(n)) if n.is_i64() || n.is_u64() => match trimmed.parse::<i64>() {
+                    Ok(i) => Value::Number(i.into()),
+                    Err(_) => return api_err(StatusCode::BAD_REQUEST, format!("invalid integer for {raw_key}")),
+                },
+                Some(Value::Number(_)) => match trimmed.parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+                    Some(f) => Value::Number(f),
+                    None => return api_err(StatusCode::BAD_REQUEST, format!("invalid number for {raw_key}")),
+                },
+                _ => val.clone(),
             }
-            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        }
+        } else {
+            val.clone()
+        };
+        merged.insert(key.to_owned(), coerced);
     }
-    api_err(StatusCode::BAD_REQUEST, "invalid economy settings payload")
+
+    match serde_json::from_value::<EconomySettings>(Value::Object(merged)) {
+        Ok(settings) => match state.services.economy.save_economy_settings(&settings).await {
+            Ok(saved) => api_ok(json!({ "data": saved, "saved": true })),
+            Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+        Err(e) => api_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid economy settings payload: {e}"),
+        ),
+    }
 }
 
 async fn admin_run_grace(_auth: AdminAuth, State(state): State<AppState>) -> Response {
@@ -2292,23 +2428,29 @@ async fn public_preview_discount(
         )
     };
     if !pay_enabled {
-        return api_err(StatusCode::FORBIDDEN, "在线支付暂未开启");
+        return api_err(StatusCode::SERVICE_UNAVAILABLE, "在线支付暂未开启");
     }
     if let Err(rej) = state.rate_limiter.check_public(&client_ip, rate_limit) {
         return rej.into_response();
     }
 
-    let prod_price: Option<(i64,)> = sqlx::query_as(
-        "SELECT price_cents FROM payment_products WHERE id = ? AND deleted_at IS NULL LIMIT 1",
+    let prod_price: Option<(i64, String)> = sqlx::query_as(
+        "SELECT price_cents, product_type FROM payment_products WHERE id = ? AND deleted_at IS NULL AND enabled = 1 LIMIT 1",
     )
     .bind(req.product_id.trim())
     .fetch_optional(state.store.pool())
     .await
     .ok()
     .flatten();
-    let Some((orig_cents,)) = prod_price else {
+    let Some((orig_cents, prod_type_raw)) = prod_price else {
         return api_err(StatusCode::NOT_FOUND, "套餐不存在或已下架");
     };
+    if matches!(
+        prod_type_raw.trim().to_ascii_lowercase().as_str(),
+        "plan_new" | "new"
+    ) {
+        return api_err(StatusCode::NOT_FOUND, "新用户开号套餐不支持积分抵扣");
+    }
 
     let bearer_claims = extract_bearer_header(&headers)
         .and_then(|tok| decode_token(&state.jwt_secret(), &tok).ok())
@@ -2397,12 +2539,13 @@ async fn public_create_order(
     Json(req): Json<PublicCreateOrderReq>,
 ) -> Response {
     sync_payment_runtime_if_needed(&state);
-    let (client_ip, pay_cfg, emby_url, epay_secret) = {
+    let (client_ip, pay_cfg, emby_url, emby_configured, epay_secret) = {
         let cfg = state.config.read();
         (
             extract_client_ip(&cfg, &headers, peer_addr_from_extensions(&extensions)),
             cfg.payment.clone(),
             normalize_emby_base_url(&cfg.emby.url),
+            !cfg.emby.url.trim().is_empty() && !cfg.emby.api_key.trim().is_empty(),
             cfg.system.effective_payment_secret().to_owned(),
         )
     };
@@ -2437,6 +2580,12 @@ async fn public_create_order(
         .filter(|c| c.role == "user" && !c.emby_user_id.trim().is_empty());
 
     let (bound_uid, bound_uname, prov_password) = if is_plan_new {
+        if !emby_configured {
+            return api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Emby 服务未配置，暂无法自助开号",
+            );
+        }
         let desired_username = if !req.username.trim().is_empty() {
             req.username.trim().to_owned()
         } else {
@@ -2517,6 +2666,12 @@ async fn public_create_order(
                     "支付通道（EPay）尚未配置完整",
                 );
             }
+            if resolve_configured_public_base_url(&state).is_empty() {
+                return api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "支付回调公网地址未配置（请配置 notify_base_url 或 public_host）",
+                );
+            }
         }
         _ => {
             return api_err(
@@ -2525,7 +2680,9 @@ async fn public_create_order(
             );
         }
     }
-    let pay_type = if !req.pay_type.trim().is_empty() {
+    let pay_type = if provider == "xorpay" {
+        pay_cfg.xorpay.effective_pay_type()
+    } else if !req.pay_type.trim().is_empty() {
         req.pay_type.trim().to_ascii_lowercase()
     } else {
         pay_cfg.xorpay.effective_pay_type()
@@ -2564,21 +2721,13 @@ async fn public_create_order(
             .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())))
             .unwrap_or_default();
         if !epay_base.is_empty() && !epay_pid.is_empty() {
-            let public_base = resolve_public_base_url(&state, &headers);
-            let notify_url = if public_base.is_empty() {
-                "/api/public/pay/notify/epay".to_owned()
-            } else {
-                format!("{public_base}/api/public/pay/notify/epay")
-            };
-            let return_url = if public_base.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "{public_base}/pay?order_id={}&token={}",
-                    urlencoding::encode(&out.summary.order_id),
-                    urlencoding::encode(&out.summary.query_token),
-                )
-            };
+            let public_base = resolve_configured_public_base_url(&state);
+            let notify_url = format!("{public_base}/api/public/pay/notify/epay");
+            let return_url = format!(
+                "{public_base}/pay?order_id={}&token={}",
+                urlencoding::encode(&out.summary.order_id),
+                urlencoding::encode(&out.summary.query_token),
+            );
             let epay_url = build_epay_pay_url(
                 epay_base,
                 &epay_pid,
@@ -2666,8 +2815,23 @@ async fn public_get_order(
     Path(order_id): Path<String>,
     Query(q): Query<OrderTokenQuery>,
     headers: HeaderMap,
+    extensions: Extensions,
 ) -> Response {
+    let (client_ip, rate_limit) = {
+        let cfg = state.config.read();
+        (
+            extract_client_ip(&cfg, &headers, peer_addr_from_extensions(&extensions)),
+            cfg.payment.effective_rate_limit_per_ip().max(30),
+        )
+    };
+    if let Err(rej) = state.rate_limiter.check_public(&client_ip, rate_limit) {
+        return rej.into_response();
+    }
+
     let token = extract_order_query_token(&q, &headers);
+    if token.len() < 16 {
+        return api_err(StatusCode::NOT_FOUND, "order not found");
+    }
     match state
         .services
         .payment
@@ -2675,7 +2839,7 @@ async fn public_get_order(
         .await
     {
         Ok(true) => {}
-        Ok(false) => return api_err(StatusCode::FORBIDDEN, "invalid or missing query_token"),
+        Ok(false) => return api_err(StatusCode::NOT_FOUND, "order not found"),
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 
@@ -2686,7 +2850,6 @@ async fn public_get_order(
             api_ok(json!({
                 "data": view,
                 "order_id": ord.order_id,
-                "emby_user_id": ord.emby_user_id,
                 "emby_user_name": ord.emby_user_name,
                 "pay_status": ord.pay_status,
                 "grant_status": ord.grant_status,
@@ -2701,8 +2864,23 @@ async fn public_refresh_order(
     Path(order_id): Path<String>,
     Query(q): Query<OrderTokenQuery>,
     headers: HeaderMap,
+    extensions: Extensions,
 ) -> Response {
+    let (client_ip, rate_limit) = {
+        let cfg = state.config.read();
+        (
+            extract_client_ip(&cfg, &headers, peer_addr_from_extensions(&extensions)),
+            cfg.payment.effective_rate_limit_per_ip().max(30),
+        )
+    };
+    if let Err(rej) = state.rate_limiter.check_public(&client_ip, rate_limit) {
+        return rej.into_response();
+    }
+
     let token = extract_order_query_token(&q, &headers);
+    if token.len() < 16 {
+        return api_err(StatusCode::NOT_FOUND, "order not found");
+    }
     match state
         .services
         .payment
@@ -2710,7 +2888,7 @@ async fn public_refresh_order(
         .await
     {
         Ok(true) => {}
-        Ok(false) => return api_err(StatusCode::FORBIDDEN, "invalid or missing query_token"),
+        Ok(false) => return api_err(StatusCode::NOT_FOUND, "order not found"),
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 
@@ -2730,7 +2908,7 @@ async fn public_refresh_order(
             api_ok(json!({
                 "data": view,
                 "order_id": ord.order_id,
-                "emby_user_id": ord.emby_user_id,
+                "emby_user_name": ord.emby_user_name,
                 "pay_status": ord.pay_status,
                 "grant_status": ord.grant_status,
             }))
@@ -2808,7 +2986,7 @@ async fn public_pay_notify(
     let provider_norm = provider.trim().to_ascii_lowercase();
     match provider_norm.as_str() {
         "xorpay" => {
-            return public_xorpay_callback(State(state), headers, RawQuery(raw_query), body).await;
+            return public_xorpay_callback(State(state), headers, body).await;
         }
         "epay" => {}
         _ => {
@@ -2867,26 +3045,19 @@ async fn public_pay_notify(
 async fn public_xorpay_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
-    RawQuery(raw_query): RawQuery,
     body: Bytes,
 ) -> Response {
-    let secret = {
-        let cfg = state.config.read();
-        let xor_sec = cfg.payment.xorpay.app_secret.trim();
-        if !xor_sec.is_empty() {
-            xor_sec.to_owned()
-        } else {
-            cfg.system.effective_payment_secret().to_owned()
-        }
-    };
+    let secret = state.config.read().payment.xorpay.app_secret.trim().to_owned();
     if secret.is_empty() {
-        return api_err(
+        return (
             StatusCode::SERVICE_UNAVAILABLE,
             "xorpay callback secret is not configured",
-        );
+        )
+            .into_response();
     }
 
-    let (params, is_json) = extract_callback_params(&headers, raw_query.as_deref(), &body);
+    // XorPay webhooks are strictly POST body-only (never read URL query parameters).
+    let (params, is_json) = extract_callback_params(&headers, None, &body);
     match state
         .services
         .payment
@@ -2907,13 +3078,12 @@ async fn public_xorpay_callback(
                 (StatusCode::OK, "ok").into_response()
             }
         }
-        Err(HexError::Auth(msg)) => api_err(StatusCode::UNAUTHORIZED, msg),
-        Err(HexError::InvalidInput(msg)) | Err(HexError::Parse(msg)) => {
-            api_err(StatusCode::BAD_REQUEST, msg)
-        }
-        Err(HexError::NotFound(msg)) => api_err(StatusCode::NOT_FOUND, msg),
-        Err(HexError::Config(msg)) => api_err(StatusCode::SERVICE_UNAVAILABLE, msg),
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(HexError::Auth(msg))
+        | Err(HexError::InvalidInput(msg))
+        | Err(HexError::Parse(msg))
+        | Err(HexError::NotFound(msg)) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        Err(HexError::Config(msg)) => (StatusCode::SERVICE_UNAVAILABLE, msg).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -3044,6 +3214,21 @@ async fn save_admin_pay_product_inner(
         );
     }
     let norm_type = normalize_payment_product_type(&req.product_type);
+    if !matches!(
+        norm_type.as_str(),
+        "plan_renew" | "permanent" | "plan_new" | "whitelist" | "points" | "granules"
+    ) {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("不支持的商品类型: {}", req.product_type.trim()),
+        );
+    }
+    if matches!(norm_type.as_str(), "plan_renew" | "plan_new") && req.duration_days <= 0 {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "续费与新用户开号套餐的有效天数 duration_days 必须大于 0",
+        );
+    }
     let features_json = if let Some(list) = req.features {
         serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())
     } else if let Some(raw) = req.features_json.filter(|s| !s.trim().is_empty()) {
@@ -3064,8 +3249,25 @@ async fn save_admin_pay_product_inner(
         "all".to_owned()
     };
 
+    let is_update = id_override.is_some();
+    let effective_enabled = if let Some(v) = req.enabled {
+        v
+    } else if let Some(ref existing_id) = id_override {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT enabled FROM payment_products WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(existing_id)
+        .fetch_optional(state.store.pool())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(true)
+    } else {
+        true
+    };
+
     let row = PaymentProductRow {
-        id: id_override.unwrap_or_else(|| req.id.trim().to_owned()),
+        id: id_override.clone().unwrap_or_else(|| req.id.trim().to_owned()),
         name: req.name.trim().to_owned(),
         description: req.description.trim().to_owned(),
         product_type: norm_type,
@@ -3080,7 +3282,7 @@ async fn save_admin_pay_product_inner(
         library_scope,
         badge: req.badge.trim().to_owned(),
         features_json,
-        enabled: req.enabled.unwrap_or(true),
+        enabled: effective_enabled,
         sort_order: req.sort_order,
         stock: req.stock.max(0),
         reserved: 0,
@@ -3088,35 +3290,52 @@ async fn save_admin_pay_product_inner(
         per_user_limit: req.per_user_limit.max(0),
     };
 
-    match state.services.payment.save_product(&row).await {
-        Ok(saved_id) => {
-            let _ = sqlx::query(
-                "UPDATE payment_products SET allowed_library_ids_json = ? WHERE id = ?",
-            )
-            .bind(&allowed_libs_json)
-            .bind(&saved_id)
-            .execute(state.store.pool())
-            .await;
-
-            let saved_json: Value = sqlx::query_as::<_, AdminPayProductFullRow>(
-                r#"SELECT id, name, description, product_type, price_cents, currency, duration_days,
-                          group_id, library_scope, allowed_library_ids_json, badge, features_json,
-                          enabled, sort_order, stock, reserved, sold, per_user_limit,
-                          created_at, updated_at, deleted_at
-                   FROM payment_products WHERE id = ?"#,
-            )
-            .bind(&saved_id)
-            .fetch_optional(state.store.pool())
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.to_json())
-            .unwrap_or_else(|| json!({ "id": saved_id }));
-
-            api_ok(json!({ "id": saved_id, "data": saved_json }))
+    let saved_id = if is_update {
+        let target_id = id_override.unwrap_or_default();
+        match state.services.payment.update_product(&target_id, &row).await {
+            Ok(true) => target_id,
+            Ok(false) => return api_err(StatusCode::NOT_FOUND, "商品不存在或已删除"),
+            Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()),
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
-    }
+    } else {
+        match state.services.payment.create_product(&row).await {
+            Ok(id) => id,
+            Err(e) => {
+                let msg = e.to_string();
+                let status = if msg.contains("已存在") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return api_err(status, msg);
+            }
+        }
+    };
+
+    let _ = sqlx::query(
+        "UPDATE payment_products SET allowed_library_ids_json = ? WHERE id = ?",
+    )
+    .bind(&allowed_libs_json)
+    .bind(&saved_id)
+    .execute(state.store.pool())
+    .await;
+
+    let saved_json: Value = sqlx::query_as::<_, AdminPayProductFullRow>(
+        r#"SELECT id, name, description, product_type, price_cents, currency, duration_days,
+                  group_id, library_scope, allowed_library_ids_json, badge, features_json,
+                  enabled, sort_order, stock, reserved, sold, per_user_limit,
+                  created_at, updated_at, deleted_at
+           FROM payment_products WHERE id = ?"#,
+    )
+    .bind(&saved_id)
+    .fetch_optional(state.store.pool())
+    .await
+    .ok()
+    .flatten()
+    .map(|r| r.to_json())
+    .unwrap_or_else(|| json!({ "id": saved_id }));
+
+    api_ok(json!({ "id": saved_id, "data": saved_json }))
 }
 
 async fn admin_list_pay_products(_auth: AdminAuth, State(state): State<AppState>) -> Response {
@@ -3149,6 +3368,7 @@ async fn admin_delete_pay_product(
     Path(id): Path<String>,
 ) -> Response {
     match state.services.payment.delete_product(&id).await {
+        Ok(0) => api_err(StatusCode::NOT_FOUND, "商品不存在或已删除"),
         Ok(n) => api_ok(json!({ "deleted": n, "message": "商品已下架并软删除" })),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -3243,10 +3463,16 @@ async fn admin_list_pay_orders(
                 .push(")");
         }
         if let Some(f) = from {
-            qb.push(" AND created_at >= ").push_bind(f.to_owned());
+            let bound = parse_order_filter_bound(f, false);
+            qb.push(" AND datetime(created_at) >= datetime(")
+                .push_bind(bound)
+                .push(")");
         }
         if let Some(t) = to {
-            qb.push(" AND created_at <= ").push_bind(t.to_owned());
+            let bound = parse_order_filter_bound(t, true);
+            qb.push(" AND datetime(created_at) <= datetime(")
+                .push_bind(bound)
+                .push(")");
         }
     };
 
@@ -3415,18 +3641,45 @@ async fn admin_grant_pay_order(
         .grant_order_with_options(&order_id, true)
         .await
     {
-        Ok(granted) => {
+        Ok(true) => {
             let ord = load_full_order(&state, &order_id)
                 .await
                 .map(|o| o.to_admin_json())
                 .unwrap_or(Value::Null);
             api_ok(json!({
-                "granted": granted,
+                "granted": true,
                 "data": ord,
-                "message": if granted { "权益发放已完成" } else { "订单无需重复发放" },
+                "message": "权益发放已完成",
             }))
         }
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(false) => match load_full_order(&state, &order_id).await {
+            None => api_err(StatusCode::NOT_FOUND, "订单不存在"),
+            Some(ord) if ord.pay_status != "paid" => {
+                api_err(StatusCode::CONFLICT, "订单尚未支付，无法发放权益")
+            }
+            Some(ord) if ord.grant_status == "pending" => {
+                api_err(StatusCode::CONFLICT, "订单正在发放中，请稍候")
+            }
+            Some(ord) => api_ok(json!({
+                "granted": false,
+                "data": ord.to_admin_json(),
+                "message": "订单已完成发放，无需重复操作",
+            })),
+        },
+        Err(e) => {
+            let ord = load_full_order(&state, &order_id)
+                .await
+                .map(|o| o.to_admin_json())
+                .unwrap_or(Value::Null);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": e.to_string(),
+                    "data": ord,
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -3559,7 +3812,7 @@ async fn admin_pay_stats(
     let cutoff = (Utc::now() - ChronoDuration::days(days)).to_rfc3339();
 
     let (total_orders,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM payment_orders WHERE created_at >= ?",
+        "SELECT COUNT(*) FROM payment_orders WHERE datetime(created_at) >= datetime(?)",
     )
     .bind(&cutoff)
     .fetch_one(state.store.pool())
@@ -3569,7 +3822,7 @@ async fn admin_pay_stats(
     let (paid_orders, gmv_cents, refunded_cents): (i64, i64, i64) = sqlx::query_as(
         r#"SELECT COUNT(*), COALESCE(SUM(amount_cents), 0), COALESCE(SUM(refunded_cents), 0)
            FROM payment_orders
-           WHERE created_at >= ? AND pay_status IN ('paid', 'partial_refunded', 'refunded')"#,
+           WHERE datetime(created_at) >= datetime(?) AND pay_status IN ('paid', 'partial_refunded', 'refunded')"#,
     )
     .bind(&cutoff)
     .fetch_one(state.store.pool())
@@ -3577,7 +3830,7 @@ async fn admin_pay_stats(
     .unwrap_or((0, 0, 0));
 
     let (unpaid_orders,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM payment_orders WHERE created_at >= ? AND pay_status = 'unpaid'",
+        "SELECT COUNT(*) FROM payment_orders WHERE datetime(created_at) >= datetime(?) AND pay_status = 'unpaid'",
     )
     .bind(&cutoff)
     .fetch_one(state.store.pool())
@@ -3585,9 +3838,8 @@ async fn admin_pay_stats(
     .unwrap_or((0,));
 
     let (failed_grant_orders,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM payment_orders WHERE created_at >= ? AND pay_status = 'paid' AND grant_status = 'failed'",
+        "SELECT COUNT(*) FROM payment_orders WHERE pay_status = 'paid' AND grant_status IN ('failed', 'manual_review')",
     )
-    .bind(&cutoff)
     .fetch_one(state.store.pool())
     .await
     .unwrap_or((0,));
@@ -3595,7 +3847,7 @@ async fn admin_pay_stats(
     let by_product_rows: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
         r#"SELECT product_id, product_name, product_type, COUNT(*), COALESCE(SUM(amount_cents), 0)
            FROM payment_orders
-           WHERE created_at >= ? AND pay_status IN ('paid', 'partial_refunded', 'refunded')
+           WHERE datetime(created_at) >= datetime(?) AND pay_status IN ('paid', 'partial_refunded', 'refunded')
            GROUP BY product_id, product_name, product_type
            ORDER BY SUM(amount_cents) DESC"#,
     )
@@ -3619,7 +3871,7 @@ async fn admin_pay_stats(
     let by_type_rows: Vec<(String, i64, i64)> = sqlx::query_as(
         r#"SELECT product_type, COUNT(*), COALESCE(SUM(amount_cents), 0)
            FROM payment_orders
-           WHERE created_at >= ? AND pay_status IN ('paid', 'partial_refunded', 'refunded')
+           WHERE datetime(created_at) >= datetime(?) AND pay_status IN ('paid', 'partial_refunded', 'refunded')
            GROUP BY product_type"#,
     )
     .bind(&cutoff)
@@ -3674,28 +3926,7 @@ async fn admin_pay_reconcile_report(
         .await
     {
         Ok(report) => {
-            let refund_issues: Vec<Value> = sqlx::query_as::<_, PaymentRefundFullRow>(
-                r#"SELECT id, order_id, provider, provider_order_id, amount_cents, status,
-                          revoke_entitlement, revoke_result_json, reason, operator, provider_raw,
-                          created_at, updated_at
-                   FROM payment_refunds WHERE status IN ('pending', 'failed', 'conflict_manual_review')
-                   ORDER BY created_at DESC LIMIT 50"#,
-            )
-            .fetch_all(state.store.pool())
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| r.to_json())
-            .collect();
-
-            let mut report_val = serde_json::to_value(&report).unwrap_or(Value::Null);
-            if let Some(anom) = report_val
-                .get_mut("anomalies")
-                .and_then(Value::as_object_mut)
-            {
-                anom.insert("refund_issues".into(), Value::Array(refund_issues));
-            }
-
+            let report_val = serde_json::to_value(&report).unwrap_or(Value::Null);
             let rec_status = state.payment_reconciler.status();
             api_ok(json!({
                 "data": {
@@ -3809,6 +4040,7 @@ async fn admin_pay_readiness(
     State(state): State<AppState>,
     Query(q): Query<ReadinessQuery>,
 ) -> Response {
+    sync_payment_runtime_if_needed(&state);
     let live_probe = q
         .live
         .as_deref()
@@ -3816,7 +4048,7 @@ async fn admin_pay_readiness(
 
     let cfg = state.config_snapshot();
     let p = &cfg.payment;
-    let mut checks: Vec<Value> = Vec::with_capacity(10);
+    let mut checks: Vec<Value> = Vec::with_capacity(11);
 
     // 1. Master switch
     if p.enabled {
@@ -3868,6 +4100,15 @@ async fn admin_pay_readiness(
                     "target_tab": "settings",
                 })),
             }
+        } else {
+            checks.push(json!({
+                "key": "xorpay_credentials",
+                "title": "支付通道凭证（实时探测）",
+                "status": "fail",
+                "message": "运行时 XorPay 客户端未初始化，请重新保存支付配置",
+                "action_hint": "前往「通道与风控」保存并重试",
+                "target_tab": "settings",
+            }));
         }
     } else {
         checks.push(json!({
@@ -4007,7 +4248,27 @@ async fn admin_pay_readiness(
         }));
     }
 
-    // 9. Anomalies
+    // 9. Background payment reconciler worker
+    let rec_status = state.payment_reconciler.status();
+    if rec_status.running {
+        checks.push(json!({
+            "key": "reconciler",
+            "title": "后台对账补单巡检器",
+            "status": "pass",
+            "message": format!("运行中（周期 {}s，已巡检 {} 次）", rec_status.interval_seconds, rec_status.run_count),
+        }));
+    } else {
+        checks.push(json!({
+            "key": "reconciler",
+            "title": "后台对账补单巡检器",
+            "status": "warn",
+            "message": "后台对账巡检器未处于运行状态，漏回调订单与失败发放将无法自动恢复",
+            "action_hint": "检查服务启动日志或在「对账巡检」手动执行一次巡检",
+            "target_tab": "reconcile",
+        }));
+    }
+
+    // 10. Anomalies
     let anomalies = state
         .services
         .payment
@@ -4044,7 +4305,6 @@ async fn admin_pay_readiness(
         }
     }
 
-    let rec_status = state.payment_reconciler.status();
     api_ok(json!({
         "ready": fail_count == 0,
         "webhook_secret_configured": has_webhook_secret,
@@ -4192,6 +4452,7 @@ async fn admin_put_pay_settings(
 }
 
 async fn admin_test_pay_settings(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    sync_payment_runtime_if_needed(&state);
     let cfg = state.config_snapshot();
     let mut checks = Vec::with_capacity(3);
     let mut ok_all = true;
@@ -4219,6 +4480,13 @@ async fn admin_test_pay_settings(_auth: AdminAuth, State(state): State<AppState>
                 }));
             }
         }
+    } else {
+        ok_all = false;
+        checks.push(json!({
+            "name": "xorpay_credentials",
+            "ok": false,
+            "message": "运行时 XorPay 客户端未就绪，请检查凭证配置",
+        }));
     }
 
     let notify_url = state.services.payment.notify_callback_url();
@@ -4384,6 +4652,7 @@ mod tests {
             let mut cfg = state.config.write();
             cfg.payment.provider = "epay".into();
             cfg.system.payment_secret = "epay-test-secret".into();
+            cfg.system.public_host = "https://pay.example.com".into();
             cfg.payment.extra.insert(
                 "epay_url".into(),
                 serde_yaml_ng::Value::String("https://epay.example.com/submit.php".into()),
@@ -4428,7 +4697,11 @@ mod tests {
     #[tokio::test]
     async fn p1_32_public_pay_notify_strictly_whitelists_provider() {
         let (_dir, state, app, _admin_tok) = setup_pay_test_app().await;
-        state.config.write().system.payment_secret = "epay-secret-123".into();
+        {
+            let mut cfg = state.config.write();
+            cfg.system.payment_secret = "epay-secret-123".into();
+            cfg.payment.xorpay.app_secret = "xorpay-secret-123".into();
+        }
 
         // Arbitrary unknown providers MUST be rejected with 400 Bad Request (never routed to epay).
         for bad_provider in ["stripe", "alipay", "wechat", "evil_gw"] {
@@ -4472,7 +4745,7 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st_xorpay, StatusCode::UNAUTHORIZED);
+        assert_eq!(st_xorpay, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -4865,5 +5138,251 @@ mod tests {
             res2["data"]["days_left"], 1,
             "today bare date {today_bare} must have 1 day_left: {res2}"
         );
+    }
+
+    #[tokio::test]
+    async fn payment_economy_audit_p0_p1_p2_http_guards_and_settings() {
+        let (_dir, state, app, admin_tok) = setup_pay_test_app().await;
+
+        // P1-1: GET /api/public/pay/callback/xorpay must be 405; POST without xorpay.app_secret
+        // must NOT fall back to system.payment_secret (503).
+        {
+            let mut cfg = state.config.write();
+            cfg.payment.enabled = true;
+            cfg.payment.provider = "epay".into();
+            cfg.system.payment_secret = "epay_only_secret".into();
+            cfg.system.public_host = String::new();
+            cfg.payment.extra.insert(
+                "epay_url".into(),
+                serde_yaml_ng::Value::String("https://epay.example.com/submit.php".into()),
+            );
+            cfg.payment.extra.insert(
+                "epay_pid".into(),
+                serde_yaml_ng::Value::String("1001".into()),
+            );
+            cfg.payment.xorpay.app_secret = String::new();
+            cfg.payment.xorpay.notify_base_url = String::new();
+            cfg.emby.url = String::new();
+            cfg.emby.api_key = String::new();
+        }
+        sync_payment_runtime_if_needed(&state);
+
+        let (st_get_xor, _) =
+            send_json(&app, "GET", "/api/public/pay/callback/xorpay", None, None).await;
+        assert_eq!(st_get_xor, StatusCode::METHOD_NOT_ALLOWED);
+
+        let xor_req = Request::builder()
+            .method("POST")
+            .uri("/api/public/pay/callback/xorpay")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("aoid=a1&order_id=o1&pay_price=10.00&pay_time=2026-01-01+00:00:00&sign=bad"))
+            .unwrap();
+        let xor_resp = app.clone().oneshot(xor_req).await.unwrap();
+        assert_eq!(
+            xor_resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "xorpay callback must not fall back to epay.key"
+        );
+
+        // Configure xorpay.app_secret -> invalid signature must return 400.
+        {
+            let mut cfg = state.config.write();
+            cfg.payment.xorpay.app_secret = "real_xorpay_secret".into();
+        }
+        sync_payment_runtime_if_needed(&state);
+        let xor_bad_sig = Request::builder()
+            .method("POST")
+            .uri("/api/public/pay/callback/xorpay")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("aoid=a1&order_id=o1&pay_price=10.00&pay_time=2026-01-01+00:00:00&sign=bad"))
+            .unwrap();
+        let xor_bad_resp = app.clone().oneshot(xor_bad_sig).await.unwrap();
+        assert_eq!(xor_bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // P1-15: Product CRUD returns 409 on duplicate create, 404 on missing update/delete.
+        state
+            .services
+            .payment
+            .save_product(&PaymentProductRow {
+                id: "prod_dup".into(),
+                name: "Dup".into(),
+                description: String::new(),
+                product_type: "plan_renew".into(),
+                price_cents: 1000,
+                currency: "CNY".into(),
+                duration_days: 30,
+                group_id: String::new(),
+                library_scope: "all".into(),
+                badge: String::new(),
+                features_json: "[]".into(),
+                enabled: true,
+                sort_order: 1,
+                stock: 0,
+                reserved: 0,
+                sold: 0,
+                per_user_limit: 0,
+            })
+            .await
+            .unwrap();
+
+        let (st_dup, _) = send_json(
+            &app,
+            "POST",
+            "/api/admin/pay/products",
+            Some(&admin_tok),
+            Some(json!({
+                "id": "prod_dup",
+                "name": "Dup2",
+                "product_type": "plan_renew",
+                "price_cents": 1200,
+                "duration_days": 30
+            })),
+        )
+        .await;
+        assert_eq!(st_dup, StatusCode::CONFLICT);
+
+        let (st_put_404, _) = send_json(
+            &app,
+            "PUT",
+            "/api/admin/pay/products/prod_missing",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "Missing",
+                "product_type": "plan_renew",
+                "price_cents": 1200,
+                "duration_days": 30
+            })),
+        )
+        .await;
+        assert_eq!(st_put_404, StatusCode::NOT_FOUND);
+
+        let (st_del_404, _) = send_json(
+            &app,
+            "DELETE",
+            "/api/admin/pay/products/prod_missing",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_del_404, StatusCode::NOT_FOUND);
+
+        // P0-4: EPay public_create_order fails closed (503) when public base URL is unconfigured.
+        state
+            .services
+            .economy
+            .ensure_user_account("u-epay-guard", "EpayGuard")
+            .await
+            .unwrap();
+        let user_tok =
+            issue_user_token(&state.jwt_secret(), "u-epay-guard", "EpayGuard", 24).unwrap();
+        let (st_no_base, _) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/orders",
+            Some(&user_tok),
+            Some(json!({
+                "product_id": "prod_dup",
+                "pay_type": "alipay"
+            })),
+        )
+        .await;
+        assert_eq!(st_no_base, StatusCode::SERVICE_UNAVAILABLE);
+
+        // P2-5: public_get_order returns 404 on short/invalid token and omits top-level emby_user_id.
+        {
+            let mut cfg = state.config.write();
+            cfg.system.public_host = "https://pay.example.com".into();
+        }
+        sync_payment_runtime_if_needed(&state);
+        let (st_create_ok, created) = send_json(
+            &app,
+            "POST",
+            "/api/public/pay/orders",
+            Some(&user_tok),
+            Some(json!({
+                "product_id": "prod_dup",
+                "pay_type": "alipay"
+            })),
+        )
+        .await;
+        assert_eq!(st_create_ok, StatusCode::OK, "created={created}");
+        let oid = created["data"]["order_id"].as_str().unwrap();
+        let qtok = created["data"]["query_token"].as_str().unwrap();
+
+        let (st_short_tok, _) = send_json(
+            &app,
+            "GET",
+            &format!("/api/public/pay/orders/{oid}?token=short"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_short_tok, StatusCode::NOT_FOUND);
+
+        let (st_valid_tok, pub_ord) = send_json(
+            &app,
+            "GET",
+            &format!("/api/public/pay/orders/{oid}?token={qtok}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_valid_tok, StatusCode::OK, "pub_ord={pub_ord}");
+        assert!(
+            pub_ord["data"].get("emby_user_id").is_none(),
+            "public order view must not leak internal emby_user_id: {pub_ord}"
+        );
+
+        // P1-14: readiness includes reconciler telemetry.
+        let (st_ready, ready) = send_json(
+            &app,
+            "GET",
+            "/api/admin/pay/readiness",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_ready, StatusCode::OK, "ready={ready}");
+        assert!(ready["data"].get("reconciler").is_some(), "missing reconciler: {ready}");
+
+        // P2-11: legacy flat string map settings update persists into economy_settings_v2.
+        let (st_set, set_resp) = send_json(
+            &app,
+            "PUT",
+            "/api/admin/points/settings",
+            Some(&admin_tok),
+            Some(json!({ "unban_cost_granules": "222" })),
+        )
+        .await;
+        assert_eq!(st_set, StatusCode::OK, "set_resp={set_resp}");
+        assert_eq!(set_resp["data"]["unban_cost"], 222);
+        let reloaded = state
+            .services
+            .economy
+            .get_economy_settings()
+            .await
+            .unwrap();
+        assert_eq!(reloaded.unban_cost, 222);
+
+        // P2-13: missing coupon toggle & missing shop item redeem return 404.
+        let (st_tog_404, _) = send_json(
+            &app,
+            "PUT",
+            "/api/admin/points/redpackets/cpn_missing/toggle",
+            Some(&admin_tok),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(st_tog_404, StatusCode::NOT_FOUND);
+
+        let (st_rdm_404, _) = send_json(
+            &app,
+            "POST",
+            "/api/my/shop/shop_missing/redeem",
+            Some(&user_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_rdm_404, StatusCode::NOT_FOUND);
     }
 }

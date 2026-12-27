@@ -751,6 +751,8 @@ async fn p0_12_payment_full_lifecycle_late_cas_provisioning_rollback_refund_and_
     )
     .unwrap();
 
+    pay.seed_default_products().await.unwrap();
+
     pay.save_product(&PaymentProductRow {
         id: "prod_new".into(),
         name: "新号月卡".into(),

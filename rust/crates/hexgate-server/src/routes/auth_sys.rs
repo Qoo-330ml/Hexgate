@@ -2462,6 +2462,9 @@ async fn update_config(
         }
     };
 
+    let payload_has_payment = payload
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("payment"));
     let mut next: HexgateConfig = match serde_json::from_value(payload) {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -2482,6 +2485,16 @@ async fn update_config(
     // Resolve masked ("********") secrets BEFORE normalization so explicit "" clears a secret
     // and explicit server.admin_password updates are never shadowed by legacy admin.password.
     next.merge_secrets_from(&existing);
+
+    // Go `internal/server/config.go` parity: payment settings are managed via `/api/admin/pay/settings`.
+    // Never let a general `PUT /api/config` wipe `payment.xorpay.app_secret` when omitted or empty.
+    if !payload_has_payment {
+        next.payment = existing.payment.clone();
+    } else if next.payment.xorpay.app_secret.trim().is_empty()
+        && !existing.payment.xorpay.app_secret.trim().is_empty()
+    {
+        next.payment.xorpay.app_secret = existing.payment.xorpay.app_secret.clone();
+    }
 
     // Go `internal/server/config.go` parity: lock HexPool sharing scope to STRM tasks & inbox,
     // preserve server-assigned node identity (`node_id` / `approval_status`) when omitted from

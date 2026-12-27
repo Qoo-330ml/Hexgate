@@ -5566,13 +5566,14 @@ impl AppState {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| self.jwt_secret());
-        let notify_base = if !cfg.payment.xorpay.notify_base_url.trim().is_empty() {
-            cfg.payment.xorpay.notify_base_url.trim().to_owned()
+        let raw_notify_base = if !cfg.payment.xorpay.notify_base_url.trim().is_empty() {
+            cfg.payment.xorpay.notify_base_url.trim()
         } else if !cfg.system.public_host.trim().is_empty() {
-            cfg.system.public_host.trim().to_owned()
+            cfg.system.public_host.trim()
         } else {
-            cfg.system.host.trim().to_owned()
+            cfg.system.host.trim()
         };
+        let notify_base = hexgate_services::payment::normalize_public_base_url(raw_notify_base);
         if let Err(e) = self.services.payment.configure(
             cfg.payment.clone(),
             Some(cfg.emby.clone()),
@@ -5581,6 +5582,26 @@ impl AppState {
         ) {
             warn!(error = %e, "payment service configure skipped");
         }
+        let mut reserved_usernames = Vec::new();
+        let admin_u = cfg.server.admin_username.trim();
+        if !admin_u.is_empty() {
+            reserved_usernames.push(admin_u.to_owned());
+        }
+        if let Some(ref admin) = cfg.admin {
+            let u = admin.user.trim();
+            if !u.is_empty()
+                && !reserved_usernames
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(u))
+            {
+                reserved_usernames.push(u.to_owned());
+            }
+        }
+        self.services
+            .payment
+            .set_reserved_usernames(reserved_usernames);
+        self.payment_reconciler
+            .set_interval_seconds(cfg.payment.effective_query_interval_seconds());
 
         // Economy
         self.services.economy.configure_emby(cfg.emby.clone());

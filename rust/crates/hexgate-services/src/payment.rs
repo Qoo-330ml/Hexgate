@@ -252,6 +252,53 @@ pub fn alipay_deeplink(qr_url: &str) -> String {
     )
 }
 
+/// Normalize a configured public base URL by trimming whitespace/trailing slashes and
+/// prepending `http://` when no scheme (`http://` / `https://`) is present.
+pub fn normalize_public_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let candidate = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return String::new();
+        }
+        trimmed.to_owned()
+    } else {
+        // Reject non-HTTP URI schemes such as `javascript:...` or `data:...` while still
+        // accepting bare `host:port` values.
+        if let Some((prefix, rest)) = trimmed.split_once(':')
+            && !prefix.is_empty()
+            && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+            && !rest.starts_with(|c: char| c.is_ascii_digit())
+            && !trimmed.starts_with('[')
+        {
+            return String::new();
+        }
+        format!("http://{trimmed}")
+    };
+    let Ok(parsed) = reqwest::Url::parse(&candidate) else {
+        return String::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return String::new();
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return String::new();
+    }
+    let Some(host) = parsed.host_str() else {
+        return String::new();
+    };
+    if host.is_empty() {
+        return String::new();
+    }
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    }
+}
+
 /// Classify a payment callback URL for go-live readiness: `"pass" | "warn" | "fail"`.
 pub fn inspect_notify_url(raw_url: &str) -> (&'static str, String) {
     let s = raw_url.trim();
@@ -283,7 +330,22 @@ pub fn inspect_notify_url(raw_url: &str) -> (&'static str, String) {
             IpAddr::V4(v4) => {
                 v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
             }
-            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                let mapped_private = v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                });
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || is_ula
+                    || is_link_local
+                    || mapped_private
+            }
         };
         if is_private {
             return (
@@ -1054,6 +1116,8 @@ pub struct MarkPaidOutcome {
     pub late_payment: bool,
     #[serde(default)]
     pub manual_review: bool,
+    #[serde(default)]
+    pub grant_status: String,
     pub verify_source: String,
 }
 
@@ -1181,6 +1245,23 @@ pub struct StockDriftItem {
     pub sold: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct RefundAnomalyItem {
+    pub id: String,
+    pub order_id: String,
+    pub provider: String,
+    pub provider_order_id: String,
+    pub amount_cents: i64,
+    pub status: String,
+    pub revoke_entitlement: bool,
+    pub revoke_result_json: String,
+    pub reason: String,
+    pub operator: String,
+    pub provider_raw: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReconcileAnomalies {
     pub total_count: usize,
@@ -1188,6 +1269,8 @@ pub struct ReconcileAnomalies {
     pub stuck_grants: Vec<AnomalyOrderItem>,
     pub late_payments: Vec<AnomalyOrderItem>,
     pub refund_issues_count: usize,
+    #[serde(default)]
+    pub refund_issues: Vec<RefundAnomalyItem>,
     pub stock_drifts: Vec<StockDriftItem>,
 }
 
@@ -1275,6 +1358,7 @@ impl Default for PaymentRuntimeConfig {
 pub struct PaymentService {
     store: Store,
     runtime: Arc<RwLock<PaymentRuntimeConfig>>,
+    economy: Arc<RwLock<Option<EconomyService>>>,
     notify_async_fulfill: Arc<AtomicBool>,
 }
 
@@ -1283,7 +1367,21 @@ impl PaymentService {
         Self {
             store,
             runtime: Arc::new(RwLock::new(PaymentRuntimeConfig::default())),
+            economy: Arc::new(RwLock::new(None)),
             notify_async_fulfill: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Attach a shared [`EconomyService`] instance so payment fulfillment/refund hooks share
+    /// the exact same per-user `unban_locks` and Emby client configuration as the rest of the app.
+    pub fn with_economy(self, economy: EconomyService) -> Self {
+        self.set_economy(economy);
+        self
+    }
+
+    pub fn set_economy(&self, economy: EconomyService) {
+        if let Ok(mut g) = self.economy.write() {
+            *g = Some(economy);
         }
     }
 
@@ -1375,21 +1473,33 @@ impl PaymentService {
                 .unwrap_or([0u8; 32])
         };
         if let Ok(mut rt) = self.runtime.write() {
-            rt.order_limiter = SlidingWindowLimiter::new(
-                payment_cfg.effective_rate_limit_per_ip(),
-                Duration::from_secs(60),
-            );
+            let new_rate_limit = payment_cfg.effective_rate_limit_per_ip();
+            if new_rate_limit != rt.payment_cfg.effective_rate_limit_per_ip() {
+                rt.order_limiter =
+                    SlidingWindowLimiter::new(new_rate_limit, Duration::from_secs(60));
+            }
             rt.payment_cfg = payment_cfg;
-            rt.emby_cfg = emby_cfg;
+            rt.emby_cfg = emby_cfg.clone();
             rt.notify_base_url = notify_base_url.into();
             rt.provisioning_key = key;
+        }
+        if let Some(emby) = emby_cfg
+            && let Ok(g) = self.economy.read()
+            && let Some(ref eco) = *g
+        {
+            eco.configure_emby(emby);
         }
         Ok(())
     }
 
     pub fn configure_emby(&self, emby_cfg: EmbyConfig) {
         if let Ok(mut rt) = self.runtime.write() {
-            rt.emby_cfg = Some(emby_cfg);
+            rt.emby_cfg = Some(emby_cfg.clone());
+        }
+        if let Ok(g) = self.economy.read()
+            && let Some(ref eco) = *g
+        {
+            eco.configure_emby(emby_cfg);
         }
     }
 
@@ -1427,15 +1537,12 @@ impl PaymentService {
         let Ok(rt) = self.runtime.read() else {
             return String::new();
         };
-        let base = if !rt.payment_cfg.xorpay.notify_base_url.trim().is_empty() {
-            rt.payment_cfg
-                .xorpay
-                .notify_base_url
-                .trim()
-                .trim_end_matches('/')
+        let raw_base = if !rt.payment_cfg.xorpay.notify_base_url.trim().is_empty() {
+            rt.payment_cfg.xorpay.notify_base_url.as_str()
         } else {
-            rt.notify_base_url.trim().trim_end_matches('/')
+            rt.notify_base_url.as_str()
         };
+        let base = normalize_public_base_url(raw_base);
         if base.is_empty() {
             String::new()
         } else {
@@ -1451,6 +1558,11 @@ impl PaymentService {
     }
 
     fn economy_service(&self) -> EconomyService {
+        if let Ok(g) = self.economy.read()
+            && let Some(ref eco) = *g
+        {
+            return eco.clone();
+        }
         if let Ok(rt) = self.runtime.read()
             && let Some(ref emby) = rt.emby_cfg
         {
@@ -1523,6 +1635,7 @@ impl PaymentService {
                  description = excluded.description,
                  product_type = excluded.product_type,
                  price_cents = excluded.price_cents,
+                 currency = excluded.currency,
                  duration_days = excluded.duration_days,
                  group_id = excluded.group_id,
                  library_scope = excluded.library_scope,
@@ -1571,10 +1684,164 @@ impl PaymentService {
         Ok(id)
     }
 
+    /// Strictly create a new product; returns `HexError::InvalidInput` if an active product with
+    /// the same ID already exists.
+    pub async fn create_product(&self, p: &PaymentProductRow) -> Result<String> {
+        let id = if p.id.trim().is_empty() {
+            format!("prod_{}", &Uuid::now_v7().simple().to_string()[..10])
+        } else {
+            p.id.trim().to_owned()
+        };
+        let now = Utc::now().to_rfc3339();
+        let mut tx = self.store.begin_immediate().await?;
+        let existing: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT deleted_at FROM payment_products WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+        if let Some((deleted_at,)) = existing {
+            if deleted_at.is_none() {
+                return Err(HexError::InvalidInput(format!("商品 ID 已存在: {id}")));
+            }
+            // Reactivate a previously soft-deleted ID cleanly with fresh counters.
+            sqlx::query(
+                r#"UPDATE payment_products
+                   SET name = ?, description = ?, product_type = ?, price_cents = ?, currency = ?,
+                       duration_days = ?, group_id = ?, library_scope = ?, badge = ?,
+                       features_json = ?, enabled = ?, sort_order = ?, stock = ?,
+                       per_user_limit = ?, deleted_at = NULL, updated_at = ?
+                   WHERE id = ?"#,
+            )
+            .bind(&p.name)
+            .bind(&p.description)
+            .bind(&p.product_type)
+            .bind(p.price_cents)
+            .bind(if p.currency.is_empty() {
+                "CNY"
+            } else {
+                &p.currency
+            })
+            .bind(p.duration_days)
+            .bind(&p.group_id)
+            .bind(if p.library_scope.is_empty() {
+                "all"
+            } else {
+                &p.library_scope
+            })
+            .bind(&p.badge)
+            .bind(if p.features_json.is_empty() {
+                "[]"
+            } else {
+                &p.features_json
+            })
+            .bind(p.enabled)
+            .bind(p.sort_order)
+            .bind(p.stock)
+            .bind(p.per_user_limit)
+            .bind(&now)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        } else {
+            sqlx::query(
+                r#"INSERT INTO payment_products
+                   (id, name, description, product_type, price_cents, currency, duration_days,
+                    group_id, library_scope, badge, features_json, enabled, sort_order, stock,
+                    reserved, sold, per_user_limit, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            )
+            .bind(&id)
+            .bind(&p.name)
+            .bind(&p.description)
+            .bind(&p.product_type)
+            .bind(p.price_cents)
+            .bind(if p.currency.is_empty() {
+                "CNY"
+            } else {
+                &p.currency
+            })
+            .bind(p.duration_days)
+            .bind(&p.group_id)
+            .bind(if p.library_scope.is_empty() {
+                "all"
+            } else {
+                &p.library_scope
+            })
+            .bind(&p.badge)
+            .bind(if p.features_json.is_empty() {
+                "[]"
+            } else {
+                &p.features_json
+            })
+            .bind(p.enabled)
+            .bind(p.sort_order)
+            .bind(p.stock)
+            .bind(p.reserved)
+            .bind(p.sold)
+            .bind(p.per_user_limit)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(id)
+    }
+
+    /// Strictly update an existing non-deleted product; returns `Ok(false)` when not found.
+    pub async fn update_product(&self, id: &str, p: &PaymentProductRow) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"UPDATE payment_products
+               SET name = ?, description = ?, product_type = ?, price_cents = ?, currency = ?,
+                   duration_days = ?, group_id = ?, library_scope = ?, badge = ?,
+                   features_json = ?, enabled = ?, sort_order = ?, stock = ?,
+                   per_user_limit = ?, updated_at = ?
+               WHERE id = ? AND deleted_at IS NULL"#,
+        )
+        .bind(&p.name)
+        .bind(&p.description)
+        .bind(&p.product_type)
+        .bind(p.price_cents)
+        .bind(if p.currency.is_empty() {
+            "CNY"
+        } else {
+            &p.currency
+        })
+        .bind(p.duration_days)
+        .bind(&p.group_id)
+        .bind(if p.library_scope.is_empty() {
+            "all"
+        } else {
+            &p.library_scope
+        })
+        .bind(&p.badge)
+        .bind(if p.features_json.is_empty() {
+            "[]"
+        } else {
+            &p.features_json
+        })
+        .bind(p.enabled)
+        .bind(p.sort_order)
+        .bind(p.stock)
+        .bind(p.per_user_limit)
+        .bind(&now)
+        .bind(id)
+        .execute(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn delete_product(&self, id: &str) -> Result<u64> {
         let now = Utc::now().to_rfc3339();
         let res = sqlx::query(
-            "UPDATE payment_products SET deleted_at = ?, updated_at = ? WHERE id = ?",
+            "UPDATE payment_products SET enabled = 0, deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(&now)
         .bind(&now)
@@ -1587,7 +1854,17 @@ impl PaymentService {
 
     /// Non-destructive product seeding (`INSERT OR IGNORE`) matching Go's 5 starter products:
     /// 3 `plan_renew` tiers + `permanent` + `plan_new`.
+    /// Skips seeding when any active product already exists (e.g. Go-migrated or customized store).
     pub async fn seed_default_products(&self) -> Result<usize> {
+        let (existing_active,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM payment_products WHERE deleted_at IS NULL",
+        )
+        .fetch_one(self.store.pool())
+        .await
+        .map_err(|e| HexError::Other(e.to_string()))?;
+        if existing_active > 0 {
+            return Ok(0);
+        }
         let defaults = [
             (
                 "prod_month",
@@ -1686,15 +1963,20 @@ impl PaymentService {
         points_to_use: i64,
         _fallback_points_per_yuan: i64,
     ) -> Result<DiscountPreview> {
-        let row: Option<(i64,)> = sqlx::query_as(
-            "SELECT price_cents FROM payment_products WHERE id = ? AND deleted_at IS NULL",
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT price_cents, product_type FROM payment_products WHERE id = ? AND deleted_at IS NULL AND enabled = 1",
         )
         .bind(product_id)
         .fetch_optional(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
-        let (orig_cents,) =
+        let (orig_cents, ptype) =
             row.ok_or_else(|| HexError::NotFound(format!("product not found: {product_id}")))?;
+        if matches!(ptype.trim().to_ascii_lowercase().as_str(), "plan_new" | "new") {
+            return Err(HexError::InvalidInput(
+                "新用户开号套餐不支持积分抵扣".into(),
+            ));
+        }
 
         let cfg = self.economy_service().get_economy_settings().await?;
         let quote = calculate_points_discount(&cfg, orig_cents, points_to_use, None);
@@ -1863,6 +2145,10 @@ impl PaymentService {
                         "该用户名已被占用，请更换用户名".into(),
                     ));
                 }
+            } else if enforce_governance && req.call_gateway {
+                return Err(HexError::Config(
+                    "Emby 服务未配置，暂无法自助开号".into(),
+                ));
             }
         }
 
@@ -1998,10 +2284,11 @@ impl PaymentService {
 
         if product.per_user_limit > 0 && !emby_user_id.is_empty() {
             let (existing_count,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM payment_orders WHERE emby_user_id = ? AND product_id = ? AND pay_status IN ('unpaid', 'paid', 'partial_refunded')",
+                "SELECT COUNT(*) FROM payment_orders WHERE emby_user_id = ? AND product_id = ? AND (pay_status IN ('paid', 'partial_refunded') OR (pay_status = 'unpaid' AND expires_at > ?))",
             )
             .bind(emby_user_id)
             .bind(&product.id)
+            .bind(&now_iso)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
@@ -2029,7 +2316,7 @@ impl PaymentService {
             0_i64
         };
 
-        let order_id = format!("HX{}", Uuid::now_v7().simple());
+        let order_id = generate_order_id();
         let query_token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
         let query_token_hash = hex::encode(Sha256::digest(query_token.as_bytes()));
 
@@ -2215,7 +2502,8 @@ impl PaymentService {
                     provider_order_id = pay_resp.provider_order_id.clone();
                     qr_code = pay_resp.qr_code.clone();
                     pay_url = pay_resp.pay_url.clone();
-                    let _ = sqlx::query(
+                    let mut ptx = self.store.begin_immediate().await?;
+                    sqlx::query(
                         "UPDATE payment_orders SET provider_order_id = ?, pay_url = ?, qr_code = ?, updated_at = ? WHERE order_id = ?",
                     )
                     .bind(&provider_order_id)
@@ -2223,8 +2511,12 @@ impl PaymentService {
                     .bind(&qr_code)
                     .bind(Utc::now().to_rfc3339())
                     .bind(&order_id)
-                    .execute(self.store.pool())
-                    .await;
+                    .execute(&mut *ptx)
+                    .await
+                    .map_err(|e| HexError::Other(format!("保存支付单号失败: {e}")))?;
+                    ptx.commit()
+                        .await
+                        .map_err(|e| HexError::Other(format!("提交支付单号失败: {e}")))?;
                     self.record_event(
                         &order_id,
                         EVENT_PROVIDER_CREATED,
@@ -2345,7 +2637,16 @@ impl PaymentService {
     /// Idempotently mark an order paid (internal/admin call without callback money field).
     pub async fn mark_order_paid(&self, order_id: &str, provider_order_id: &str) -> Result<bool> {
         let out = self
-            .mark_order_paid_core(order_id, provider_order_id, None, false, None, "manual", "{}")
+            .mark_order_paid_core(
+                order_id,
+                provider_order_id,
+                None,
+                false,
+                None,
+                None,
+                "manual",
+                "{}",
+            )
             .await?;
         Ok(out.transitioned)
     }
@@ -2359,7 +2660,16 @@ impl PaymentService {
         paid_cents: Option<i64>,
     ) -> Result<bool> {
         let out = self
-            .mark_order_paid_core(order_id, provider_order_id, paid_cents, false, None, "notify", "{}")
+            .mark_order_paid_core(
+                order_id,
+                provider_order_id,
+                paid_cents,
+                false,
+                None,
+                None,
+                "notify",
+                "{}",
+            )
             .await?;
         Ok(out.transitioned)
     }
@@ -2384,6 +2694,7 @@ impl PaymentService {
             paid_cents,
             true,
             None,
+            None,
             verify_source,
             raw_payload,
         )
@@ -2407,6 +2718,7 @@ impl PaymentService {
             paid_cents,
             true,
             expected_provider,
+            None,
             verify_source,
             raw_payload,
         )
@@ -2421,6 +2733,7 @@ impl PaymentService {
         paid_cents: Option<i64>,
         require_amount: bool,
         expected_provider: Option<&str>,
+        paid_at_override: Option<&str>,
         verify_source: &str,
         raw_payload: &str,
     ) -> Result<MarkPaidOutcome> {
@@ -2518,6 +2831,7 @@ impl PaymentService {
                 already_paid: true,
                 late_payment: false,
                 manual_review,
+                grant_status: current_grant_status,
                 verify_source: verify_source.to_owned(),
             });
         }
@@ -2590,6 +2904,11 @@ impl PaymentService {
             }
         }
 
+        let paid_at_ts = paid_at_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&now);
+
         let res = if late_points_insufficient {
             sqlx::query(
                 r#"UPDATE payment_orders
@@ -2608,7 +2927,7 @@ impl PaymentService {
             .bind(provider_order_id.trim())
             .bind(provider_order_id.trim())
             .bind(verify_source)
-            .bind(&now)
+            .bind(paid_at_ts)
             .bind(&now)
             .bind(order_id)
             .execute(&mut *tx)
@@ -2631,7 +2950,7 @@ impl PaymentService {
             .bind(provider_order_id.trim())
             .bind(verify_source)
             .bind(if is_late { 1_i64 } else { 0_i64 })
-            .bind(&now)
+            .bind(paid_at_ts)
             .bind(next_points_held)
             .bind(&now)
             .bind(order_id)
@@ -2641,6 +2960,16 @@ impl PaymentService {
         };
 
         if res.rows_affected() == 0 {
+            let latest_grant_status: String = sqlx::query_scalar(
+                "SELECT grant_status FROM payment_orders WHERE order_id = ?",
+            )
+            .bind(order_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(current_grant_status);
+            let manual_review = latest_grant_status == "manual_review";
             tx.commit()
                 .await
                 .map_err(|e| HexError::Other(e.to_string()))?;
@@ -2649,7 +2978,8 @@ impl PaymentService {
                 transitioned: false,
                 already_paid: true,
                 late_payment: false,
-                manual_review: false,
+                manual_review,
+                grant_status: latest_grant_status,
                 verify_source: verify_source.to_owned(),
             });
         }
@@ -2716,6 +3046,11 @@ impl PaymentService {
             already_paid: false,
             late_payment: is_late,
             manual_review: late_points_insufficient,
+            grant_status: if late_points_insufficient {
+                "manual_review".into()
+            } else {
+                current_grant_status
+            },
             verify_source: verify_source.to_owned(),
         })
     }
@@ -2789,7 +3124,10 @@ impl PaymentService {
             )
             .await?;
 
-        let granted = if (mark.transitioned || mark.already_paid) && !mark.manual_review {
+        let granted = if (mark.transitioned
+            || (mark.already_paid && mark.grant_status == "none"))
+            && !mark.manual_review
+        {
             if self.notify_async_fulfill() {
                 let svc = self.clone();
                 let oid = parsed.out_trade_no.clone();
@@ -2858,18 +3196,25 @@ impl PaymentService {
         )
         .await;
 
+        let paid_at_override = hexgate_db::parse_compat_timestamp(&parsed.pay_time_raw)
+            .map(|dt| dt.to_rfc3339());
         let mark = self
-            .mark_order_paid_strict_for_provider(
+            .mark_order_paid_core(
                 &parsed.order_id,
                 &parsed.provider_order_id,
                 Some(parsed.pay_price_cents),
+                true,
                 Some("xorpay"),
+                paid_at_override.as_deref(),
                 "notify",
                 &parsed.raw,
             )
             .await?;
 
-        let granted = if (mark.transitioned || mark.already_paid) && !mark.manual_review {
+        let granted = if (mark.transitioned
+            || (mark.already_paid && mark.grant_status == "none"))
+            && !mark.manual_review
+        {
             if self.notify_async_fulfill() {
                 let svc = self.clone();
                 let oid = parsed.order_id.clone();
@@ -3036,7 +3381,7 @@ impl PaymentService {
                 )
                 .await
             }
-            _ => {
+            "plan_renew" | "renew" => {
                 self.fulfill_plan_renew(
                     &emby_user_id,
                     &emby_user_name,
@@ -3045,6 +3390,9 @@ impl PaymentService {
                 )
                 .await
             }
+            _ => Err(HexError::InvalidInput(format!(
+                "unsupported product_type: {kind_lc}"
+            ))),
         };
 
         let (grant_result, newly_created_uid) = match fulfill_res {
@@ -3090,9 +3438,10 @@ impl PaymentService {
         }
 
         // Complete grant CAS and permanently wipe `provisioning_payload_enc`.
+        // Guard `pay_status = 'paid'` so a concurrent refund cannot race with in-flight grant.
         let done_iso = Utc::now().to_rfc3339();
         let grant_result_str = grant_result.to_string();
-        sqlx::query(
+        let complete_cas = sqlx::query(
             r#"UPDATE payment_orders
                SET grant_status = 'done',
                    emby_user_id = CASE WHEN ? <> '' THEN ? ELSE emby_user_id END,
@@ -3101,7 +3450,7 @@ impl PaymentService {
                    last_error = '',
                    provisioning_payload_enc = '',
                    updated_at = ?
-               WHERE order_id = ? AND grant_status = 'pending'"#,
+               WHERE order_id = ? AND pay_status = 'paid' AND grant_status = 'pending'"#,
         )
         .bind(&emby_user_id)
         .bind(&emby_user_id)
@@ -3112,6 +3461,23 @@ impl PaymentService {
         .execute(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
+
+        if complete_cas.rows_affected() == 0 {
+            let msg = format!(
+                "订单 {order_id} 发权完成 CAS 影响 0 行（可能并发退款或状态已变更），已跳过返现结算并需人工核查"
+            );
+            warn!(order_id = %order_id, "{msg}");
+            self.record_event(
+                order_id,
+                EVENT_GRANT_FAILED,
+                "system",
+                &msg,
+                &grant_result_str,
+            )
+            .await;
+            self.emit_payment_alert("grant_conflict", order_id, "支付发权状态冲突告警", &msg);
+            return Ok(false);
+        }
 
         self.record_event(
             order_id,
@@ -3221,46 +3587,59 @@ impl PaymentService {
         let new_exp = (now + ChronoDuration::days(days)).to_rfc3339();
         let pass_hash = hash_portal_password(&payload.password);
 
-        let mut tx = self.store.begin_immediate().await?;
-        sqlx::query(
-            r#"INSERT INTO emby_user_accounts
-               (emby_user_id, emby_user_name, display_name, email, enabled, expires_at,
-                never_expires, portal_pass_hash, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 1, ?, 0, ?, ?, ?)
-               ON CONFLICT(emby_user_id) DO UPDATE SET
-                 emby_user_name = excluded.emby_user_name,
-                 email = CASE WHEN excluded.email <> '' THEN excluded.email ELSE emby_user_accounts.email END,
-                 enabled = 1,
-                 expires_at = excluded.expires_at,
-                 portal_pass_hash = excluded.portal_pass_hash,
-                 updated_at = excluded.updated_at"#,
-        )
-        .bind(&user_id)
-        .bind(&user_name)
-        .bind(&user_name)
-        .bind(&payload.email)
-        .bind(&new_exp)
-        .bind(&pass_hash)
-        .bind(&now_iso)
-        .bind(&now_iso)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| HexError::Other(e.to_string()))?;
-
-        if !group_id.trim().is_empty() {
+        let local_persist_res: Result<()> = async {
+            let mut tx = self.store.begin_immediate().await?;
             sqlx::query(
-                "INSERT OR IGNORE INTO emby_user_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)",
+                r#"INSERT INTO emby_user_accounts
+                   (emby_user_id, emby_user_name, display_name, email, enabled, expires_at,
+                    never_expires, portal_pass_hash, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 1, ?, 0, ?, ?, ?)
+                   ON CONFLICT(emby_user_id) DO UPDATE SET
+                     emby_user_name = excluded.emby_user_name,
+                     email = CASE WHEN excluded.email <> '' THEN excluded.email ELSE emby_user_accounts.email END,
+                     enabled = 1,
+                     expires_at = excluded.expires_at,
+                     portal_pass_hash = excluded.portal_pass_hash,
+                     updated_at = excluded.updated_at"#,
             )
-            .bind(group_id.trim())
             .bind(&user_id)
+            .bind(&user_name)
+            .bind(&user_name)
+            .bind(&payload.email)
+            .bind(&new_exp)
+            .bind(&pass_hash)
+            .bind(&now_iso)
             .bind(&now_iso)
             .execute(&mut *tx)
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
+
+            if !group_id.trim().is_empty() {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO emby_user_group_members (group_id, user_id, created_at) VALUES (?, ?, ?)",
+                )
+                .bind(group_id.trim())
+                .bind(&user_id)
+                .bind(&now_iso)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| HexError::Other(e.to_string()))?;
+            Ok(())
         }
-        tx.commit()
-            .await
-            .map_err(|e| HexError::Other(e.to_string()))?;
+        .await;
+
+        if let Err(db_err) = local_persist_res {
+            let _ = client
+                .delete_user_for_provisioning_rollback(&user_id)
+                .await;
+            return Err(HexError::Other(format!(
+                "写入本地账号记录失败，已安全回滚 Emby 用户: {db_err}"
+            )));
+        }
 
         let result = json!({
             "product_type": "plan_new",
@@ -3281,6 +3660,11 @@ impl PaymentService {
         duration_days: i64,
         group_id: &str,
     ) -> Result<(Value, Option<String>)> {
+        if duration_days <= 0 {
+            return Err(HexError::InvalidInput(
+                "续期套餐 duration_days 必须大于 0".into(),
+            ));
+        }
         let uid = emby_user_id.trim();
         let now = Utc::now();
         let now_iso = now.to_rfc3339();
@@ -3855,11 +4239,13 @@ impl PaymentService {
                             None,
                             false,
                             Some("xorpay"),
+                            None,
                             "query",
                             &q.raw,
                         )
                         .await
-                        && mark.transitioned
+                        && (mark.transitioned
+                            || (mark.already_paid && mark.grant_status == "none"))
                         && !mark.manual_review
                     {
                         let _ = self.grant_order(&order_id).await;
@@ -3988,6 +4374,11 @@ impl PaymentService {
                 "only paid or partial_refunded orders can be refunded".into(),
             ));
         }
+        if grant_status == "pending" {
+            return Err(HexError::InvalidInput(
+                "订单正在发放权益中，请稍候待发权结束后再发起退款".into(),
+            ));
+        }
 
         let (pending_sum, pending_count): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(amount_cents), 0), COUNT(*) FROM payment_refunds WHERE order_id = ? AND status = 'pending'",
@@ -4088,11 +4479,19 @@ impl PaymentService {
         } else {
             None
         };
-        let revoke_done = revoke_res.is_some();
-        let revoke_json = revoke_res
-            .as_ref()
-            .and_then(|r| serde_json::to_string(r).ok())
-            .unwrap_or_default();
+        let revoke_done = matches!(revoke_res, Some(Ok(ref r)) if r.action != "noop");
+        let revoke_json = match &revoke_res {
+            Some(Ok(r)) => serde_json::to_string(r).unwrap_or_default(),
+            Some(Err(e)) => {
+                warn!(
+                    order_id = %order_id,
+                    error = %e,
+                    "refund succeeded upstream but entitlement revocation failed; preserving grant_status"
+                );
+                json!({ "error": e.to_string() }).to_string()
+            }
+            None => String::new(),
+        };
 
         // Atomic CAS update of payment_orders & payment_refunds (setting grant_status = 'revoked' on revoke)
         let mut tx = self.store.begin_immediate().await?;
@@ -4228,6 +4627,21 @@ impl PaymentService {
                 &revoke_json,
             )
             .await;
+        } else if let Some(Err(ref err)) = revoke_res {
+            self.record_event(
+                order_id,
+                EVENT_REFUND_FAILED,
+                operator,
+                &format!("退款已完成，但权益回收失败（需人工处理）：{err}"),
+                &revoke_json,
+            )
+            .await;
+            self.emit_payment_alert(
+                "revoke_failed",
+                order_id,
+                "退款后权益回收失败告警",
+                &format!("订单 {order_id} 已退款，但回收权益失败：{err}"),
+            );
         }
 
         Ok(RefundOrderOutput {
@@ -4237,7 +4651,7 @@ impl PaymentService {
             total_refunded_cents: next_refunded,
             pay_status: next_pay_status.into(),
             gateway_called,
-            revoke: revoke_res,
+            revoke: revoke_res.and_then(|r| r.ok()),
         })
     }
 
@@ -4274,14 +4688,14 @@ impl PaymentService {
         emby_user_id: &str,
         snapshot_json: &str,
         grant_result_json: &str,
-    ) -> RevokeResult {
+    ) -> Result<RevokeResult> {
         let uid = emby_user_id.trim();
         if uid.is_empty() {
-            return RevokeResult {
+            return Ok(RevokeResult {
                 action: "noop".into(),
                 note: "订单未关联 Emby 用户 ID".into(),
                 ..Default::default()
-            };
+            });
         }
         let snap: Value = serde_json::from_str(snapshot_json).unwrap_or_else(|_| json!({}));
         let prev: Value = serde_json::from_str(grant_result_json).unwrap_or_else(|_| json!({}));
@@ -4301,72 +4715,52 @@ impl PaymentService {
                     .map(str::to_owned)
                     .unwrap_or_else(|| now_iso.clone());
 
-                match self.store.begin_immediate().await {
-                    Ok(mut tx) => {
-                        let acct: Option<(Option<String>, bool)> = sqlx::query_as(
-                            "SELECT expires_at, never_expires FROM emby_user_accounts WHERE emby_user_id = ?",
-                        )
-                        .bind(uid)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .ok()
-                        .flatten();
+                let mut tx = self.store.begin_immediate().await?;
+                let acct: Option<(Option<String>, bool)> = sqlx::query_as(
+                    "SELECT expires_at, never_expires FROM emby_user_accounts WHERE emby_user_id = ?",
+                )
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(format!("query emby account failed: {e}")))?;
 
-                        if let Some((current_exp, current_never_expires)) = acct {
-                            preserved_never_expires = current_never_expires;
-                            target_exp = if let Some(cur) = current_exp
-                                .as_deref()
-                                .and_then(hexgate_db::parse_emby_account_expiry_end)
-                                && days > 0
-                            {
-                                (cur - ChronoDuration::days(days)).to_rfc3339()
-                            } else if let Some(p) = prev["prev_expires_at"].as_str() {
-                                p.to_owned()
-                            } else {
-                                now_iso.clone()
-                            };
-                        }
-
-                        if let Err(e) = sqlx::query(
-                            "UPDATE emby_user_accounts SET expires_at = ?, updated_at = ? WHERE emby_user_id = ?",
-                        )
-                        .bind(&target_exp)
-                        .bind(&now_iso)
-                        .bind(uid)
-                        .execute(&mut *tx)
-                        .await
-                        {
-                            warn!(
-                                emby_user_id = %uid,
-                                error = %e,
-                                "revoke_entitlement(plan_renew) failed to update expires_at"
-                            );
-                        }
-
-                        if let Err(e) = tx.commit().await {
-                            warn!(
-                                emby_user_id = %uid,
-                                error = %e,
-                                "revoke_entitlement(plan_renew) failed to commit expires_at rollback transaction"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            emby_user_id = %uid,
-                            error = %e,
-                            "revoke_entitlement(plan_renew) failed to begin immediate transaction"
-                        );
-                    }
+                if let Some((current_exp, current_never_expires)) = acct {
+                    preserved_never_expires = current_never_expires;
+                    target_exp = if let Some(cur) = current_exp
+                        .as_deref()
+                        .and_then(hexgate_db::parse_emby_account_expiry_end)
+                        && days > 0
+                    {
+                        (cur - ChronoDuration::days(days)).to_rfc3339()
+                    } else if let Some(p) = prev["prev_expires_at"].as_str() {
+                        p.to_owned()
+                    } else {
+                        now_iso.clone()
+                    };
                 }
-                RevokeResult {
+
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET expires_at = ?, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(&target_exp)
+                .bind(&now_iso)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(format!("rollback expires_at failed: {e}")))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|e| HexError::Other(format!("commit expires_at rollback failed: {e}")))?;
+
+                Ok(RevokeResult {
                     action: "rollback_days".into(),
                     restored_expiry: Some(target_exp.clone()),
                     never_expires: preserved_never_expires,
                     removed_from_group: String::new(),
                     user_disabled: false,
                     note: format!("已回退 {days} 天，当前到期日 {target_exp}"),
-                }
+                })
             }
             "permanent" | "whitelist" => {
                 let group_id = snap["group_id"]
@@ -4376,30 +4770,38 @@ impl PaymentService {
                     .unwrap_or("")
                     .trim()
                     .to_owned();
-                if !group_id.is_empty() {
-                    let _ = sqlx::query(
-                        "DELETE FROM emby_user_group_members WHERE group_id = ? AND user_id = ?",
-                    )
-                    .bind(&group_id)
-                    .bind(uid)
-                    .execute(self.store.pool())
-                    .await;
-                }
                 let prev_never = prev["prev_never_expires"].as_bool().unwrap_or(false);
                 let restore_exp = prev["prev_expires_at"]
                     .as_str()
                     .map(str::to_owned)
                     .unwrap_or_else(|| now_iso.clone());
-                let _ = sqlx::query(
+
+                let mut tx = self.store.begin_immediate().await?;
+                if !group_id.is_empty() {
+                    sqlx::query(
+                        "DELETE FROM emby_user_group_members WHERE group_id = ? AND user_id = ?",
+                    )
+                    .bind(&group_id)
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| HexError::Other(format!("remove group member failed: {e}")))?;
+                }
+                sqlx::query(
                     "UPDATE emby_user_accounts SET expires_at = ?, never_expires = ?, updated_at = ? WHERE emby_user_id = ?",
                 )
                 .bind(&restore_exp)
                 .bind(prev_never)
                 .bind(&now_iso)
                 .bind(uid)
-                .execute(self.store.pool())
-                .await;
-                RevokeResult {
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(format!("restore permanent/whitelist expiry failed: {e}")))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| HexError::Other(format!("commit permanent/whitelist revoke failed: {e}")))?;
+
+                Ok(RevokeResult {
                     action: if product_type.eq_ignore_ascii_case("whitelist") {
                         "revoke_whitelist".into()
                     } else {
@@ -4410,109 +4812,88 @@ impl PaymentService {
                     removed_from_group: group_id,
                     user_disabled: false,
                     note: "已撤销永久/白名单权益".into(),
-                }
+                })
             }
             "plan_new" | "new" => {
-                let disabled = if let Some(client) = self.emby_client() {
-                    client.set_user_disabled(uid, true).await.is_ok()
-                } else {
-                    true
+                let Some(client) = self.emby_client() else {
+                    return Err(HexError::Config(
+                        "Emby 服务未配置，无法禁用新开账号".into(),
+                    ));
                 };
-                match self.store.begin_immediate().await {
-                    Ok(mut tx) => {
-                        let acct_name: Option<String> = sqlx::query_scalar(
-                            "SELECT emby_user_name FROM emby_user_accounts WHERE emby_user_id = ?",
-                        )
-                        .bind(uid)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .ok()
-                        .flatten();
-                        let user_name = acct_name
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| {
-                                prev["emby_user_name"]
-                                    .as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                            })
-                            .unwrap_or_else(|| uid.to_owned());
+                client
+                    .set_user_disabled(uid, true)
+                    .await
+                    .map_err(|e| HexError::Other(format!("disable emby user failed: {e}")))?;
 
-                        if let Err(e) = sqlx::query(
-                            "UPDATE emby_user_accounts SET enabled = 0, expires_at = ?, never_expires = 0, updated_at = ? WHERE emby_user_id = ?",
-                        )
-                        .bind(&now_iso)
-                        .bind(&now_iso)
-                        .bind(uid)
-                        .execute(&mut *tx)
-                        .await
-                        {
-                            warn!(
-                                emby_user_id = %uid,
-                                error = %e,
-                                "revoke_entitlement(plan_new) failed to disable local emby_user_accounts row"
-                            );
-                        }
+                let mut tx = self.store.begin_immediate().await?;
+                let acct_name: Option<String> = sqlx::query_scalar(
+                    "SELECT emby_user_name FROM emby_user_accounts WHERE emby_user_id = ?",
+                )
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(format!("query emby_user_name failed: {e}")))?;
+                let user_name = acct_name
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        prev["emby_user_name"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| uid.to_owned());
 
-                        if let Err(e) = sqlx::query(
-                            r#"INSERT INTO emby_user_ban_states
-                               (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at)
-                               VALUES (?, ?, ?, 1, ?, ?, ?, NULL)
-                               ON CONFLICT(emby_user_id) DO UPDATE SET
-                                 emby_user_name = excluded.emby_user_name,
-                                 reason = excluded.reason,
-                                 active = 1,
-                                 message = excluded.message,
-                                 updated_at = excluded.updated_at,
-                                 cleared_at = NULL"#,
-                        )
-                        .bind(uid)
-                        .bind(&user_name)
-                        .bind(BAN_REASON_REFUND_REVOKED)
-                        .bind("新开账号订单已退款吊销，账号已禁用")
-                        .bind(&now_iso)
-                        .bind(&now_iso)
-                        .execute(&mut *tx)
-                        .await
-                        {
-                            warn!(
-                                emby_user_id = %uid,
-                                error = %e,
-                                "revoke_entitlement(plan_new) failed to upsert refund_revoked ban state"
-                            );
-                        }
+                sqlx::query(
+                    "UPDATE emby_user_accounts SET enabled = 0, expires_at = ?, never_expires = 0, updated_at = ? WHERE emby_user_id = ?",
+                )
+                .bind(&now_iso)
+                .bind(&now_iso)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(format!("disable local emby account failed: {e}")))?;
 
-                        if let Err(e) = tx.commit().await {
-                            warn!(
-                                emby_user_id = %uid,
-                                error = %e,
-                                "revoke_entitlement(plan_new) failed to commit local disable + ban state transaction"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            emby_user_id = %uid,
-                            error = %e,
-                            "revoke_entitlement(plan_new) failed to begin immediate transaction"
-                        );
-                    }
-                }
-                RevokeResult {
+                sqlx::query(
+                    r#"INSERT INTO emby_user_ban_states
+                       (emby_user_id, emby_user_name, reason, active, message, created_at, updated_at, cleared_at)
+                       VALUES (?, ?, ?, 1, ?, ?, ?, NULL)
+                       ON CONFLICT(emby_user_id) DO UPDATE SET
+                         emby_user_name = excluded.emby_user_name,
+                         reason = excluded.reason,
+                         active = 1,
+                         message = excluded.message,
+                         updated_at = excluded.updated_at,
+                         cleared_at = NULL"#,
+                )
+                .bind(uid)
+                .bind(&user_name)
+                .bind(BAN_REASON_REFUND_REVOKED)
+                .bind("新开账号订单已退款吊销，账号已禁用")
+                .bind(&now_iso)
+                .bind(&now_iso)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| HexError::Other(format!("upsert refund_revoked ban state failed: {e}")))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|e| HexError::Other(format!("commit plan_new revoke failed: {e}")))?;
+
+                Ok(RevokeResult {
                     action: "disable_new_account".into(),
                     restored_expiry: Some(now_iso),
                     never_expires: false,
                     removed_from_group: String::new(),
-                    user_disabled: disabled,
+                    user_disabled: true,
                     note: "已将新开账号立即过期并禁用 Emby 登录".into(),
-                }
+                })
             }
-            _ => RevokeResult {
+            _ => Ok(RevokeResult {
                 action: "noop".into(),
                 note: "无需回收 Emby 权益".into(),
                 ..Default::default()
-            },
+            }),
         }
     }
 
@@ -4564,13 +4945,26 @@ impl PaymentService {
                         None,
                         false,
                         Some("xorpay"),
+                        None,
                         "query",
                         &q.raw,
                     )
                     .await?;
-                if (mark.transitioned || mark.already_paid) && !mark.manual_review {
+                if (mark.transitioned
+                    || (mark.already_paid && mark.grant_status == "none"))
+                    && !mark.manual_review
+                {
                     let _ = self.grant_order(order_id).await;
                 }
+            }
+            REMOTE_STATUS_FEE_ERROR => {
+                let msg = format!(
+                    "通道查询返回支付金额不匹配（fee_error, order_id={order_id}, provider_order_id={}）",
+                    q.provider_order_id
+                );
+                self.record_event(order_id, EVENT_NOTIFY_REJECTED, actor, &msg, &q.raw)
+                    .await;
+                self.emit_payment_alert("fee_error", order_id, "支付金额不匹配告警 (fee_error)", &msg);
             }
             REMOTE_STATUS_EXPIRED => {
                 let _ = self
@@ -4588,7 +4982,7 @@ impl PaymentService {
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
         let (paid_orders, total_revenue_cents): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0) FROM payment_orders WHERE pay_status = 'paid'",
+            "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0) FROM payment_orders WHERE pay_status IN ('paid', 'partial_refunded', 'refunded')",
         )
         .fetch_one(self.store.pool())
         .await
@@ -4808,18 +5202,24 @@ impl PaymentService {
             .map(|o| to_item(o, "late_payment", "订单过期后到账并自动补发".into()))
             .collect();
 
-        let (refund_issues_count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM payment_refunds WHERE status IN ('pending', 'failed', 'conflict_manual_review') AND created_at >= ?",
+        let refund_issues: Vec<RefundAnomalyItem> = sqlx::query_as(
+            r#"SELECT id, order_id, provider, provider_order_id, amount_cents, status,
+                      revoke_entitlement, revoke_result_json, reason, operator, provider_raw,
+                      created_at, updated_at
+               FROM payment_refunds
+               WHERE status IN ('pending', 'failed', 'conflict_manual_review') AND created_at >= ?
+               ORDER BY created_at DESC LIMIT 50"#,
         )
         .bind(&late_since)
-        .fetch_one(self.store.pool())
+        .fetch_all(self.store.pool())
         .await
-        .unwrap_or((0,));
+        .unwrap_or_default();
+        let refund_issues_count = refund_issues.len();
 
         let stock_drifts = self.detect_stock_drifts().await?;
         let total_count = failed_grants.len()
             + stuck_grants.len()
-            + (refund_issues_count.max(0) as usize)
+            + refund_issues_count
             + stock_drifts.len();
 
         Ok(ReconcileAnomalies {
@@ -4827,7 +5227,8 @@ impl PaymentService {
             failed_grants,
             stuck_grants,
             late_payments,
-            refund_issues_count: refund_issues_count.max(0) as usize,
+            refund_issues_count,
+            refund_issues,
             stock_drifts,
         })
     }
@@ -4985,7 +5386,15 @@ impl PaymentService {
 
     pub async fn export_reconcile_csv_days(&self, days: i64) -> Result<String> {
         let days = if days <= 0 { 30 } else { days.min(365) };
-        let window_start = (Utc::now() - ChronoDuration::days(days)).to_rfc3339();
+        let now_local = Local::now();
+        let today_start_naive = now_local.date_naive().and_time(NaiveTime::MIN);
+        let today_start_local = Local
+            .from_local_datetime(&today_start_naive)
+            .earliest()
+            .unwrap_or(now_local);
+        let window_start = (today_start_local - ChronoDuration::days(days - 1))
+            .with_timezone(&Utc)
+            .to_rfc3339();
 
         #[derive(FromRow)]
         struct ExportRow {
@@ -5156,7 +5565,11 @@ impl PaymentReconciler {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let _ = rec.run_once().await;
+                        match tokio::time::timeout(Duration::from_secs(45), rec.run_once()).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => warn!(error = %e, "payment reconciler pass failed"),
+                            Err(_) => warn!("payment reconciler pass timed out after 45s"),
+                        }
                     }
                     _ = rx.changed() => {
                         if *rx.borrow() {
@@ -5252,14 +5665,21 @@ impl PaymentReconciler {
                 {
                     if q.status == REMOTE_STATUS_FEE_ERROR {
                         sum.fee_errors += 1;
+                        let detail = format!(
+                            "上游支付金额不匹配（order_id={order_id}, provider_order_id={}）",
+                            q.provider_order_id
+                        );
+                        self.service.emit_payment_alert(
+                            "fee_error",
+                            &order_id,
+                            "支付金额不匹配告警 (fee_error)",
+                            &detail,
+                        );
                         sum.detected_anomalies.push(PaymentAnomalyAlert {
                             order_id: order_id.clone(),
                             provider_order_id: q.provider_order_id.clone(),
                             kind: "fee_error".into(),
-                            detail: format!(
-                                "上游支付金额不匹配（order_id={order_id}, provider_order_id={}）",
-                                q.provider_order_id
-                            ),
+                            detail,
                         });
                     }
                     if q.status == REMOTE_STATUS_PAID {
@@ -5271,11 +5691,13 @@ impl PaymentReconciler {
                                 None,
                                 false,
                                 Some("xorpay"),
+                                None,
                                 "query",
                                 &q.raw,
                             )
                             .await
-                            && mark.transitioned
+                            && (mark.transitioned
+                                || (mark.already_paid && mark.grant_status == "none"))
                             && !mark.manual_review
                         {
                             sum.paid_recovered += 1;
@@ -7485,7 +7907,8 @@ mod tests {
                 r#"{"duration_days":30}"#,
                 r#"{"emby_user_name":"new_refund"}"#,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(rev.action, "disable_new_account");
         assert!(rev.user_disabled);
 
@@ -7496,7 +7919,8 @@ mod tests {
                 r#"{"duration_days":30}"#,
                 r#"{"emby_user_name":"grace_esc"}"#,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(rev_esc.action, "disable_new_account");
         assert!(rev_esc.user_disabled);
 
@@ -7667,7 +8091,8 @@ mod tests {
                 r#"{"duration_days":30}"#,
                 r#"{"duration_days":30}"#,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(rev.action, "rollback_days");
         assert!(
             rev.never_expires,
@@ -7893,5 +8318,275 @@ mod tests {
         );
 
         mock_xorpay.abort();
+    }
+
+    #[tokio::test]
+    async fn payment_audit_p0_refund_rejects_pending_grant_and_revoke_fails_closed() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                refund_enabled: true,
+                provider: "epay".into(),
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"audit-p0-secret",
+        )
+        .unwrap();
+
+        let now = Utc::now().to_rfc3339();
+        let exp = (Utc::now() + ChronoDuration::hours(1)).to_rfc3339();
+
+        // P0-1: Refund must be rejected while grant_status = 'pending'.
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, entitlement_snapshot_json, expires_at, created_at, updated_at)
+               VALUES ('HG_PEND_REFUND', 'prod_month', '月卡', 'plan_renew', 'u-pend', 'pend_user',
+                       1500, 1500, 'epay', 'alipay', 'tok_pend', 'paid', 'pending',
+                       '{"duration_days":30}', ?, ?, ?)"#,
+        )
+        .bind(&exp)
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let refund_err = pay
+            .refund_order_full(&RefundOrderRequest {
+                order_id: "HG_PEND_REFUND".into(),
+                amount_cents: 1500,
+                reason: "test".into(),
+                operator: "admin".into(),
+                revoke_entitlement: false,
+                call_gateway: true,
+            })
+            .await
+            .expect_err("refund must reject grant_status = 'pending'");
+        assert!(
+            refund_err.to_string().contains("发放权益中")
+                || refund_err.to_string().contains("pending"),
+            "unexpected error: {refund_err}"
+        );
+
+        // P0-2: plan_new revocation without Emby client must fail closed and leave grant_status untouched.
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, entitlement_snapshot_json, expires_at, created_at, updated_at)
+               VALUES ('HG_NEW_REVOKE', 'prod_new', '新号', 'plan_new', 'u-new-1', 'new_user',
+                       2000, 2000, 'epay', 'alipay', 'tok_new', 'paid', 'succeeded',
+                       '{"duration_days":30}', ?, ?, ?)"#,
+        )
+        .bind(&exp)
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        assert!(
+            pay.revoke_entitlement("plan_new", "u-new-1", r#"{"duration_days":30}"#, "{}")
+                .await
+                .is_err(),
+            "plan_new revoke without Emby must fail closed"
+        );
+        let ord_after = pay.get_order("HG_NEW_REVOKE").await.unwrap().unwrap();
+        assert_eq!(ord_after.grant_status, "succeeded");
+
+        // P0-3 / P2-8: public_base_url normalization and IPv6 SSRF guard.
+        assert_eq!(
+            normalize_public_base_url("https://pay.example.com:8443/sub/path?x=1"),
+            "https://pay.example.com:8443"
+        );
+        assert_eq!(normalize_public_base_url("javascript:alert(1)"), "");
+        assert_eq!(normalize_public_base_url("http://user:pass@example.com"), "");
+        assert_ne!(inspect_notify_url("http://[fd00::1]/cb").0, "pass");
+        assert_ne!(inspect_notify_url("http://[fe80::1]/cb").0, "pass");
+        assert_ne!(inspect_notify_url("http://[::ffff:127.0.0.1]/cb").0, "pass");
+        assert_eq!(
+            inspect_notify_url("https://pay.example.com/api/public/pay/notify/epay").0,
+            "pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn payment_audit_p1_p2_notify_no_regrant_unknown_product_order_id_limit_and_stats() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let pay = PaymentService::with_config(
+            store.clone(),
+            PaymentConfig {
+                enabled: true,
+                provider: "epay".into(),
+                ..Default::default()
+            },
+            None,
+            "https://shop.example.com",
+            b"audit-p1-p2-secret",
+        )
+        .unwrap();
+
+        assert_eq!(pay.seed_default_products().await.unwrap(), 5);
+        // P1-15: seed_default_products skips when non-deleted products already exist.
+        assert_eq!(pay.seed_default_products().await.unwrap(), 0);
+
+        pay.economy_service()
+            .ensure_user_account("u-audit-1", "audit_user")
+            .await
+            .unwrap();
+
+        // P2-1: Order ID uses compact 20-char HG... format (<= 32 chars).
+        let created = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_month".into(),
+                emby_user_id: "u-audit-1".into(),
+                emby_user_name: "audit_user".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(created.order_id.starts_with("HG"));
+        assert!(
+            created.order_id.len() <= 24,
+            "order_id must be compact: {}",
+            created.order_id
+        );
+
+        // P1-4: Duplicate notify on already-paid order with grant_status = 'failed' must NOT re-grant.
+        sqlx::query(
+            "UPDATE payment_orders SET pay_status = 'paid', grant_status = 'failed', grant_attempts = 2, provider_order_id = 'EP_EXIST' WHERE order_id = ?",
+        )
+        .bind(&created.order_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let mut params = BTreeMap::new();
+        params.insert("pid".into(), "1001".into());
+        params.insert("out_trade_no".into(), created.order_id.clone());
+        params.insert("trade_no".into(), "EP_EXIST".into());
+        params.insert("trade_status".into(), "TRADE_SUCCESS".into());
+        params.insert("money".into(), format!("{:.2}", created.payable_cents as f64 / 100.0));
+        let sig = sign_epay_params(&params, "epay_secret_key");
+        params.insert("sign".into(), sig);
+        let notify = pay
+            .handle_epay_notify(&params, "epay_secret_key")
+            .await
+            .unwrap();
+        assert!(notify.already_paid);
+        assert!(!notify.granted, "failed grant must require manual retry, not auto-regrant on duplicate notify");
+        let (attempts_after,): (i64,) = sqlx::query_as(
+            "SELECT grant_attempts FROM payment_orders WHERE order_id = ?",
+        )
+        .bind(&created.order_id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(attempts_after, 2);
+
+        // P1-6: Unknown product_type & duration_days <= 0 fail grant_order instead of silently succeeding.
+        let now = Utc::now().to_rfc3339();
+        let exp = (Utc::now() + ChronoDuration::hours(1)).to_rfc3339();
+        for (oid, ptype, snap) in [
+            ("HG_UNKNOWN_TYPE", "mystery_plan", r#"{"duration_days":30}"#),
+            ("HG_ZERO_DAYS", "plan_renew", r#"{"duration_days":0}"#),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO payment_orders
+                   (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                    original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                    pay_status, grant_status, entitlement_snapshot_json, expires_at, created_at, updated_at)
+                   VALUES (?, 'prod_zero_missing', '测试', ?, 'u-audit-1', 'audit_user',
+                           1000, 1000, 'epay', 'alipay', ?, 'paid', 'none', ?, ?, ?, ?)"#,
+            )
+            .bind(oid)
+            .bind(ptype)
+            .bind(format!("tok_{oid}"))
+            .bind(snap)
+            .bind(&exp)
+            .bind(&now)
+            .bind(&now)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            assert!(
+                pay.grant_order(oid).await.is_err(),
+                "{oid} must fail grant_order"
+            );
+        }
+
+        // P2-4: per_user_limit = 1 ignores expired unpaid orders.
+        pay.save_product(&PaymentProductRow {
+            id: "prod_lim1".into(),
+            name: "限购测试".into(),
+            description: String::new(),
+            product_type: "plan_renew".into(),
+            price_cents: 500,
+            currency: "CNY".into(),
+            duration_days: 7,
+            group_id: String::new(),
+            library_scope: "all".into(),
+            badge: String::new(),
+            features_json: "[]".into(),
+            enabled: true,
+            sort_order: 99,
+            stock: 10,
+            reserved: 0,
+            sold: 0,
+            per_user_limit: 1,
+        })
+        .await
+        .unwrap();
+        let expired_ts = (Utc::now() - ChronoDuration::hours(2)).to_rfc3339();
+        sqlx::query(
+            r#"INSERT INTO payment_orders
+               (order_id, product_id, product_name, product_type, emby_user_id, emby_user_name,
+                original_amount_cents, amount_cents, provider, pay_type, query_token_hash,
+                pay_status, grant_status, entitlement_snapshot_json, expires_at, created_at, updated_at)
+               VALUES ('HG_EXP_UNPAID', 'prod_lim1', '限购测试', 'plan_renew', 'u-audit-1', 'audit_user',
+                       500, 500, 'epay', 'alipay', 'tok_exp_unpaid', 'unpaid', 'none',
+                       '{"duration_days":7}', ?, ?, ?)"#,
+        )
+        .bind(&expired_ts)
+        .bind(&now)
+        .bind(&now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let lim_ord = pay
+            .create_order(&CreateOrderRequest {
+                product_id: "prod_lim1".into(),
+                emby_user_id: "u-audit-1".into(),
+                emby_user_name: "audit_user".into(),
+                provider: "epay".into(),
+                pay_type: "alipay".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("expired unpaid order must not block per_user_limit");
+        assert!(lim_ord.order_id.starts_with("HG"));
+
+        // P2-2: stats() includes partial_refunded orders in paid_orders & total_revenue_cents.
+        sqlx::query(
+            "UPDATE payment_orders SET pay_status = 'partial_refunded', refunded_cents = 300 WHERE order_id = ?",
+        )
+        .bind(&created.order_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let st = pay.stats().await.unwrap();
+        assert!(
+            st.total_revenue_cents >= created.payable_cents,
+            "partial_refunded gross revenue must remain counted: {st:?}"
+        );
     }
 }

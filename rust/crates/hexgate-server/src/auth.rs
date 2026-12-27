@@ -465,9 +465,14 @@ impl PublicRateLimiter {
         }
     }
 
-    /// Convenience guard for admin & portal login endpoints (20 attempts / 60s per IP).
+    /// Convenience guard for admin login endpoint (20 attempts / 60s per IP).
     pub fn check_login(&self, client_ip: &str) -> Result<(), (StatusCode, Json<Value>)> {
         self.check_or_reject("login", client_ip, 20, Duration::from_secs(60))
+    }
+
+    /// Dedicated guard for public user portal login (10 attempts / 5min per IP, isolated from admin).
+    pub fn check_my_login(&self, client_ip: &str) -> Result<(), (StatusCode, Json<Value>)> {
+        self.check_or_reject("my_login", client_ip, 10, Duration::from_secs(300))
     }
 
     /// Convenience guard for `/api/public/*` endpoints.

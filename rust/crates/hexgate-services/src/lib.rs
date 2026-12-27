@@ -104,7 +104,7 @@ pub use payment::{
     PaymentAnomalyAlert, PaymentAnomalyHook, PaymentOrderRow, PaymentProductRow, PaymentReconciler,
     PaymentService, PaymentStats, ProvisioningPayload, QueryPayResponse, ReconcileAnomalies,
     ReconcileReport, ReconcileSummary, ReconcileTotals, ReconcilerStatus, ReconciliationReport,
-    RefundGatewayResponse, RefundOrderOutput, RefundOrderRequest, RevokeResult,
+    RefundAnomalyItem, RefundGatewayResponse, RefundOrderOutput, RefundOrderRequest, RevokeResult,
     SlidingWindowLimiter, StockDriftItem, XorPayClient, DEFAULT_RESERVED_USERNAMES,
     EVENT_ENTITLEMENT_REVOKED,
 };
@@ -133,14 +133,17 @@ impl ServicesHub {
         let monitor = EmbyMonitorService::new(store.clone()).with_iplocation(iplocation.clone());
         let notifications = NotificationService::new().with_store(store.clone());
         let filemanager = FileManagerService::new(drivers, store.clone()).with_pool115(pool115.clone());
-        let payment = PaymentService::new(store.clone()).with_notifier(notifications.clone());
+        let economy = EconomyService::new(store.clone());
+        let payment = PaymentService::new(store.clone())
+            .with_notifier(notifications.clone())
+            .with_economy(economy.clone());
         Self {
             hexpool: HexPoolService::new(store.clone(), pool115),
             segments: MediaSegmentsService::new(store.clone()),
             monitor,
             notifications,
             iplocation,
-            economy: EconomyService::new(store),
+            economy,
             payment,
             filemanager,
             playbackstate: PlaybackStateService::new(),
