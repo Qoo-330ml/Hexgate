@@ -59,8 +59,12 @@ func redir302AdminEndpoints(cfg *gcfg.Config) []string {
 		return override
 	}
 
-	seen := map[int]bool{2083: true}
-	endpoints := []string{"http://127.0.0.1:2083"}
+	mainPort := gcfg.DefaultPlaybackPort
+	if cfg != nil {
+		mainPort = cfg.EffectivePlaybackPort()
+	}
+	seen := map[int]bool{mainPort: true}
+	endpoints := []string{fmt.Sprintf("http://127.0.0.1:%d", mainPort)}
 	if cfg != nil {
 		for _, srv := range cfg.Emby.AdditionalServers {
 			if !srv.Enabled || srv.Port <= 0 || seen[srv.Port] {

@@ -418,7 +418,7 @@ export default function DirectCachePanel() {
           <EmptyState
             icon={<Server className="h-5 w-5" />}
             title="302 播放网关暂不可达"
-            description="请确认 Caddy redir302 服务已启动（默认监听 127.0.0.1:2083）。"
+            description="请确认 302 播放网关服务已启动（监听系统设置的主 302 播放端口，默认 2083）。"
             className="border-0"
           />
         ) : filteredItems.length === 0 ? (

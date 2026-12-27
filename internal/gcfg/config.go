@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -481,9 +482,12 @@ type Open115Entry struct {
 	TokenObtainedAt int64  `yaml:"token_obtained_at" json:"token_obtained_at"`
 }
 
+const DefaultPlaybackPort = 2083
+
 type SystemConfig struct {
 	Host           string   `yaml:"host" json:"host"`
 	PublicHost     string   `yaml:"public_host" json:"public_host"`
+	PlaybackPort   int      `yaml:"playback_port,omitempty" json:"playback_port,omitempty"`
 	Proxy          string   `yaml:"proxy" json:"proxy"`
 	TrustedProxies []string `yaml:"trusted_proxies,omitempty" json:"trusted_proxies,omitempty"`
 	WebhookAPIKey  string   `yaml:"webhook_api_key" json:"webhook_api_key"`
@@ -1503,13 +1507,69 @@ func activeCookieDisplayName(entry CookieEntry, index int) string {
 	return fmt.Sprintf("admin#%d", index+1)
 }
 
+// ParsePortFromAddr extracts a valid TCP port (1..65535) from strings like
+// "2083", ":2083", "0.0.0.0:2083", "[::]:2083", or "http://127.0.0.1:2083".
+func ParsePortFromAddr(addr string) int {
+	raw := strings.TrimSpace(addr)
+	if raw == "" {
+		return 0
+	}
+	if strings.Contains(raw, "://") {
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			raw = u.Host
+		}
+	}
+	raw = strings.TrimRight(raw, "/")
+	if p, err := strconv.Atoi(raw); err == nil {
+		if p >= 1 && p <= 65535 {
+			return p
+		}
+		return 0
+	}
+	if _, portStr, err := net.SplitHostPort(raw); err == nil {
+		if p, err := strconv.Atoi(portStr); err == nil && p >= 1 && p <= 65535 {
+			return p
+		}
+		return 0
+	}
+	if strings.HasPrefix(raw, ":") {
+		if p, err := strconv.Atoi(strings.TrimPrefix(raw, ":")); err == nil && p >= 1 && p <= 65535 {
+			return p
+		}
+	}
+	return 0
+}
+
+// EffectivePlaybackPort returns the active main 302 / STRM playback port:
+// 1. system.playback_port (if 1..65535)
+// 2. HEXGATE_PLAYBACK_ADDR env var (if set to a valid address/port)
+// 3. DefaultPlaybackPort (2083)
+func (c *Config) EffectivePlaybackPort() int {
+	if c != nil && c.System.PlaybackPort >= 1 && c.System.PlaybackPort <= 65535 {
+		return c.System.PlaybackPort
+	}
+	if p := ParsePortFromAddr(os.Getenv("HEXGATE_PLAYBACK_ADDR")); p > 0 {
+		return p
+	}
+	return DefaultPlaybackPort
+}
+
+// EffectiveStrmTaskRedirectPort returns the port used when generating STRM URLs for task:
+// task.RedirectPort if explicitly set (1..65535), otherwise c.EffectivePlaybackPort().
+func (c *Config) EffectiveStrmTaskRedirectPort(task StrmTask) int {
+	if task.RedirectPort >= 1 && task.RedirectPort <= 65535 {
+		return task.RedirectPort
+	}
+	return c.EffectivePlaybackPort()
+}
+
 func (c *Config) RedirectHost() string {
-	return c.RedirectHostForPort(2083)
+	return c.RedirectHostForPort(c.EffectivePlaybackPort())
 }
 
 func (c *Config) RedirectHostForPort(port int) string {
-	if port <= 0 {
-		port = 2083
+	if port <= 0 || port > 65535 {
+		port = c.EffectivePlaybackPort()
 	}
 	return "http://" + StandardSTRMHostForPort(c.System.Host, port)
 }
@@ -1519,8 +1579,8 @@ func StandardSTRMHostForPort(host string, port int) string {
 	if host == "" {
 		return ""
 	}
-	if port <= 0 {
-		port = 2083
+	if port <= 0 || port > 65535 {
+		port = DefaultPlaybackPort
 	}
 	if u, err := url.Parse(host); err == nil && u.Host != "" {
 		host = u.Host
@@ -1695,6 +1755,9 @@ func (c *Config) applyDefaults() {
 			".ass", ".srt", ".ssa", ".sub", ".idx", ".vtt", ".nfo", ".jpg", ".jpeg", ".png",
 		}
 	}
+	if c.System.PlaybackPort < 0 || c.System.PlaybackPort > 65535 {
+		c.System.PlaybackPort = 0
+	}
 	for i := range c.Strm.Tasks {
 		if c.Strm.Tasks[i].OutputDir == "" {
 			name := c.Strm.Tasks[i].Name
@@ -1724,8 +1787,8 @@ func (c *Config) applyDefaults() {
 		default:
 			c.Strm.Tasks[i].MediaType = "auto"
 		}
-		if c.Strm.Tasks[i].RedirectPort <= 0 {
-			c.Strm.Tasks[i].RedirectPort = 2083
+		if c.Strm.Tasks[i].RedirectPort < 0 || c.Strm.Tasks[i].RedirectPort > 65535 {
+			c.Strm.Tasks[i].RedirectPort = 0
 		}
 	}
 	for i := range c.Upload.Tasks {

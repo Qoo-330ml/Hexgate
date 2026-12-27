@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use futures_util::stream::{self, StreamExt};
@@ -311,6 +311,7 @@ pub struct StrmGenerator {
     write_concurrency: usize,
     skip_existing_override: Option<bool>,
     default_system_host: Arc<RwLock<String>>,
+    default_redirect_port: Arc<AtomicU16>,
 }
 
 impl StrmGenerator {
@@ -334,6 +335,7 @@ impl StrmGenerator {
             write_concurrency: 16,
             skip_existing_override: None,
             default_system_host: Arc::new(RwLock::new(String::new())),
+            default_redirect_port: Arc::new(AtomicU16::new(hexgate_core::DEFAULT_PLAYBACK_PORT)),
         }
     }
 
@@ -364,6 +366,43 @@ impl StrmGenerator {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Configure a default fallback redirect port (e.g. from `config.effective_playback_port_with_env()`)
+    /// used whenever both `StrmRunOptions::redirect_port` and `task.redirect_port` are `0`.
+    pub fn with_redirect_port(self, port: u16) -> Self {
+        self.set_redirect_port(port);
+        self
+    }
+
+    /// Update the generator's fallback redirect port at runtime (e.g. on config hot-reload).
+    pub fn set_redirect_port(&self, port: u16) {
+        let eff = if port > 0 {
+            port
+        } else {
+            hexgate_core::DEFAULT_PLAYBACK_PORT
+        };
+        self.default_redirect_port.store(eff, Ordering::Relaxed);
+    }
+
+    /// Read the generator's current fallback redirect port (defaults to `2083`).
+    pub fn redirect_port(&self) -> u16 {
+        let port = self.default_redirect_port.load(Ordering::Relaxed);
+        if port > 0 {
+            port
+        } else {
+            hexgate_core::DEFAULT_PLAYBACK_PORT
+        }
+    }
+
+    fn resolve_redirect_port(&self, task: &StrmTaskConfig, override_port: u16) -> u16 {
+        if override_port > 0 {
+            override_port
+        } else if task.redirect_port > 0 {
+            task.redirect_port
+        } else {
+            self.redirect_port()
+        }
     }
 
     /// Configure the generator's `system_proxy` for sidecar metadata downloads.
@@ -668,12 +707,13 @@ impl StrmGenerator {
                 match resolve_strm_output_path(&output_root, &f.path, &root_path, task.strip_prefix)
                 {
                     Ok(Some((_rel, out_path))) => {
+                        let eff_port = self.resolve_redirect_port(task, opts.redirect_port);
                         let content = render_strm_content_with_system_host(
                             &f,
                             global_cfg,
                             task,
                             &effective_sys_host,
-                            opts.redirect_port,
+                            eff_port,
                         );
                         expected_strm_paths.insert(out_path.clone());
                         report.observed_files.push(ObservedFile {
@@ -1085,12 +1125,13 @@ impl StrmGenerator {
             return Ok(None);
         };
         let eff_sys_host = self.resolve_system_host(system_host);
+        let eff_port = self.resolve_redirect_port(task, redirect_port_override);
         let content = render_strm_content_with_system_host(
             &normalized_file,
             global_cfg,
             task,
             &eff_sys_host,
-            redirect_port_override,
+            eff_port,
         );
         let skip_existing = self.effective_skip_existing(task);
         let refresh_pickcode = should_refresh_pickcode_in_skip_mode(task, &normalized_file);

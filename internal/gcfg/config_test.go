@@ -138,14 +138,32 @@ func TestStrmTaskRedirectPortDefaultsAndHost(t *testing.T) {
 
 	cfg.applyDefaults()
 
-	if got := cfg.Strm.Tasks[0].RedirectPort; got != 2083 {
-		t.Fatalf("default RedirectPort = %d, want 2083", got)
+	if got := cfg.Strm.Tasks[0].RedirectPort; got != 0 {
+		t.Fatalf("default RedirectPort = %d, want 0 (follow playback_port)", got)
+	}
+	if got := cfg.EffectiveStrmTaskRedirectPort(cfg.Strm.Tasks[0]); got != 2083 {
+		t.Fatalf("EffectiveStrmTaskRedirectPort = %d, want 2083", got)
 	}
 	if got := cfg.Strm.Tasks[1].RedirectPort; got != 2077 {
 		t.Fatalf("custom RedirectPort = %d, want 2077", got)
 	}
 	if got := cfg.RedirectHostForPort(cfg.Strm.Tasks[1].RedirectPort); got != "http://192.168.1.10:2077" {
 		t.Fatalf("RedirectHostForPort = %q", got)
+	}
+
+	// Custom system.playback_port is followed automatically when task.RedirectPort == 0
+	cfg.System.PlaybackPort = 9083
+	if got := cfg.EffectivePlaybackPort(); got != 9083 {
+		t.Fatalf("EffectivePlaybackPort = %d, want 9083", got)
+	}
+	if got := cfg.EffectiveStrmTaskRedirectPort(cfg.Strm.Tasks[0]); got != 9083 {
+		t.Fatalf("EffectiveStrmTaskRedirectPort with custom playback_port = %d, want 9083", got)
+	}
+	if got := cfg.RedirectHostForPort(cfg.Strm.Tasks[0].RedirectPort); got != "http://192.168.1.10:9083" {
+		t.Fatalf("RedirectHostForPort(0) = %q, want http://192.168.1.10:9083", got)
+	}
+	if got := cfg.RedirectHostForPort(cfg.Strm.Tasks[1].RedirectPort); got != "http://192.168.1.10:2077" {
+		t.Fatalf("RedirectHostForPort(2077) = %q, want http://192.168.1.10:2077", got)
 	}
 }
 

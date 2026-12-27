@@ -42,6 +42,8 @@ open_platform:
 system:
   host: ""
   public_host: ""
+  # 主 302 播放与 STRM 默认监听端口（留空或 0 默认使用 2083，可改为任意 1-65535 端口）
+  playback_port: 0
   proxy: ""
   # 前置可信反代列表（如 Lucky / Nginx / Caddy），支持单 IP、CIDR 或 private_ranges（显式信任私网）
   # 仅当直连来源命中此列表时才从右向左剥离 X-Forwarded-For；留空则忽略请求自带的 XFF，直接使用 remote_ip
@@ -56,7 +58,7 @@ system:
 emby:
   url: ""
   api_key: ""
-  # 附加 Emby 仅用于 Caddy 播放反代。启用后默认按顺序使用 2077-2082 端口；也可手动指定 port。
+  # 附加 Emby 独立 302 反代端口。留空(0)按顺序自动分配 2077-2082，也可手动指定任意 1-65535 端口。
   additional_servers:
     # - name: "副 Emby"
     #   enabled: false
@@ -157,7 +159,7 @@ strm:
     - ".jpeg"
     - ".png"
   tasks: []
-  # 每个 STRM 任务可设置 redirect_port；主 Emby 默认 2083，附加 Emby 填对应 302 端口（如 2077）
+  # 每个 STRM 任务可设置 redirect_port；留空或 0 默认跟随主 302 播放端口（system.playback_port，默认 2083），也可填任意端口（如附加 Emby 端口）
   api_delay_ms: 2000
   cache_file: "/data/.strm_cache.json"
 

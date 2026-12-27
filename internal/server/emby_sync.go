@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -1011,7 +1012,7 @@ func episodeAfter(current, candidate embyPreheatAPIItem) bool {
 }
 
 func extractEmbyPreheatSource(cfg *gcfg.Config, item embyPreheatAPIItem) string {
-	standardHost := standardSTRMHostForServer(cfg.System.Host)
+	standardHost := standardSTRMHostForConfig(cfg)
 	for _, source := range item.MediaSources {
 		if value := extractServer115SourceFromString(source.Path, standardHost); value != "" {
 			return value
@@ -1071,11 +1072,15 @@ func embyServerStorageFromCacheValue(value string) (storageName, storagePath str
 }
 
 func buildCaddyPreheatURL(cfg *gcfg.Config, source, userID string) (url.URL, string, bool, error) {
-	host := standardSTRMHostForServer(cfg.System.Host)
+	host := standardSTRMHostForConfig(cfg)
 	if host == "" {
 		return url.URL{}, "", false, fmt.Errorf("system.host is empty")
 	}
-	u := url.URL{Scheme: "http", Host: "127.0.0.1:2083", Path: "/strm/api/302"}
+	port := gcfg.DefaultPlaybackPort
+	if cfg != nil {
+		port = cfg.EffectivePlaybackPort()
+	}
+	u := url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port), Path: "/strm/api/302"}
 	q := u.Query()
 	isStorage := false
 	if storageName, storagePath, ok := embyServerStorageFromCacheValue(source); ok {
@@ -1132,16 +1137,30 @@ func requestCaddyPreheat(ctx context.Context, cfg *gcfg.Config, source, userID s
 }
 
 func standardSTRMHostForServer(host string) string {
+	return standardSTRMHostForServerPort(host, gcfg.DefaultPlaybackPort)
+}
+
+func standardSTRMHostForConfig(cfg *gcfg.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	return standardSTRMHostForServerPort(cfg.System.Host, cfg.EffectivePlaybackPort())
+}
+
+func standardSTRMHostForServerPort(host string, port int) string {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return ""
+	}
+	if port <= 0 || port > 65535 {
+		port = gcfg.DefaultPlaybackPort
 	}
 	if u, err := url.Parse(host); err == nil && u.Host != "" {
 		host = u.Host
 	}
 	host = strings.TrimRight(host, "/")
 	if !strings.Contains(host, ":") {
-		host += ":2083"
+		host = net.JoinHostPort(host, fmt.Sprint(port))
 	}
 	return host
 }

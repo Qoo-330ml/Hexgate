@@ -26,8 +26,12 @@ else
 fi
 
 SERVER_PORT="${SERVER_PORT:-2084}"
-# 使用 ${VAR-default} 保留用户显式设置 HEXGATE_PLAYBACK_ADDR="" 以关闭 2083 副端口的能力
-HEXGATE_PLAYBACK_ADDR="${HEXGATE_PLAYBACK_ADDR-0.0.0.0:2083}"
+# 仅在用户显式传入 HEXGATE_PLAYBACK_ADDR 时透传环境变量覆盖 config.yaml 的 system.playback_port；
+# 未设置时由 hexgate-rs 按 config.yaml (system.playback_port / server.playback_listen_addr) 或默认 :2083 监听
+HEXGATE_PLAYBACK_ADDR_SET=0
+if [ "${HEXGATE_PLAYBACK_ADDR+x}" = "x" ]; then
+    HEXGATE_PLAYBACK_ADDR_SET=1
+fi
 HEXGATE_WEB_DIST="${HEXGATE_WEB_DIST:-/app/frontend/dist}"
 HEXGATE_LOG_DIR="${HEXGATE_LOG_DIR:-${CADDY_LOG_DIR:-/data/log}}"
 HEXGATE_LOG_FILE="${HEXGATE_LOG_FILE:-${HEXGATE_LOG_DIR}/server.log}"
@@ -49,13 +53,15 @@ export CONFIG_PATH \
     HEXGATE_CONFIG="${CONFIG_PATH}" \
     HEXGATE_DATA_DIR \
     HEXGATE_DB \
-    HEXGATE_PLAYBACK_ADDR \
     HEXGATE_WEB_DIST \
     HEXGATE_AVATARS_DIR \
     HEXGATE_LOG_DIR \
     HEXGATE_LOG_FILE \
     HEXGATE_PLUGIN_STATE_DIR \
     RUST_LOG
+if [ "${HEXGATE_PLAYBACK_ADDR_SET}" -eq 1 ]; then
+    export HEXGATE_PLAYBACK_ADDR
+fi
 
 HEXGATE_LOG_FILE_LOWER="$(printf '%s' "${HEXGATE_LOG_FILE}" | tr '[:upper:]' '[:lower:]')"
 HEXGATE_LOG_FILE_IS_SPECIAL=0
@@ -176,11 +182,16 @@ case "${SERVER_PORT}" in
     *:*) SERVER_LISTEN_DISPLAY="${SERVER_PORT}" ;;
     *)   SERVER_LISTEN_DISPLAY=":${SERVER_PORT}" ;;
 esac
+if [ "${HEXGATE_PLAYBACK_ADDR_SET}" -eq 1 ]; then
+    PLAYBACK_LISTEN_DISPLAY="${HEXGATE_PLAYBACK_ADDR:-disabled}"
+else
+    PLAYBACK_LISTEN_DISPLAY="config system.playback_port (default 0.0.0.0:2083)"
+fi
 echo "========================================================================"
 echo "◈ Hexgate Rust (hexgate-rs)"
 echo "  Architecture : Native Axum 302/Emby Proxy, Zero Caddy, Zero FFmpeg"
 echo "  Admin/Portal : ${SERVER_LISTEN_DISPLAY} (默认账号 admin / admin123)"
-echo "  Playback 302 : ${HEXGATE_PLAYBACK_ADDR:-disabled}"
+echo "  Playback 302 : ${PLAYBACK_LISTEN_DISPLAY}"
 echo "  Config File  : ${CONFIG_PATH}"
 echo "  SQLite DB    : ${HEXGATE_DB}"
 echo "  Web SPA Dist : ${HEXGATE_WEB_DIST}"

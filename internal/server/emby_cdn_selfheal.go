@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -94,7 +95,7 @@ func cdnsourceFromSTRMFile(path string, cfg *gcfg.Config) string {
 		// 只接受单行 STRM，多行内容不是标准 Hexgate 输出。
 		return ""
 	}
-	source := extractServer115SourceFromString(content, standardSTRMHostForServer(cfg.System.Host))
+	source := extractServer115SourceFromString(content, standardSTRMHostForConfig(cfg))
 	if _, _, isStorage := embyServerStorageFromCacheValue(source); isStorage {
 		// WebDAV / OpenList 不走 115 CDN 直链缓存，跳过缓存失效请求。
 		return ""
@@ -122,7 +123,7 @@ func claimCDNSelfHeal(source string) bool {
 	return true
 }
 
-// requestCDNCacheInvalidate 调用 Caddy 侧 redir302 插件的缓存失效接口（与预热使用同一 127.0.0.1:2083）。
+// requestCDNCacheInvalidate 调用 Caddy 侧 redir302 插件的缓存失效接口（与预热使用同一主播放端口）。
 // 失败只记日志：自愈是尽力而为，不影响播放主链路。
 func requestCDNCacheInvalidate(source string) {
 	body := map[string]string{}
@@ -137,7 +138,8 @@ func requestCDNCacheInvalidate(source string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cdnSelfHealTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:2083/admin/cache/invalidate", bytes.NewReader(data))
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/admin/cache/invalidate", localPlaybackPort())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
 		return
 	}

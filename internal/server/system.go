@@ -109,6 +109,20 @@ var caddyStatusCache = struct {
 	expiresAt time.Time
 }{}
 
+func localPlaybackPort() int {
+	if cfg, err := gcfg.Load(configPath); err == nil && cfg != nil {
+		return cfg.EffectivePlaybackPort()
+	}
+	return (&gcfg.Config{}).EffectivePlaybackPort()
+}
+
+func invalidateCaddyStatusCache() {
+	caddyStatusCache.mu.Lock()
+	caddyStatusCache.status = ""
+	caddyStatusCache.expiresAt = time.Time{}
+	caddyStatusCache.mu.Unlock()
+}
+
 func detectCaddyStatus() string {
 	now := time.Now()
 	caddyStatusCache.mu.Lock()
@@ -120,7 +134,7 @@ func detectCaddyStatus() string {
 	caddyStatusCache.mu.Unlock()
 
 	status := "running"
-	conn, err := net.DialTimeout("tcp", "127.0.0.1:2083", 800*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", localPlaybackPort()), 800*time.Millisecond)
 	if err != nil {
 		status = "stopped"
 	} else {
@@ -145,6 +159,7 @@ func getSystemHost(c *gin.Context) {
 		"host":          host,
 		"request_host":  requestHost,
 		"detected_host": detectedHost,
+		"playback_port": localPlaybackPort(),
 	})
 }
 

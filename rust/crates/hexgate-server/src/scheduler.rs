@@ -1824,12 +1824,17 @@ pub(crate) async fn execute_scheduled_strm_task(
     let scope = binding_scope_for_strm_task(idx);
     let scoped_gen = state.store.get_binding_generation(&scope).await.unwrap_or(0);
     let effective_gen = state.strm.resolve_binding_generation(scoped_gen).await;
-    let eff_system_host = if !system_host.trim().is_empty() {
-        system_host.trim().to_owned()
-    } else {
-        state.config.read().system.host.clone()
+    let (eff_system_host, eff_playback_port) = {
+        let cfg = state.config.read();
+        let host = if !system_host.trim().is_empty() {
+            system_host.trim().to_owned()
+        } else {
+            cfg.system.host.clone()
+        };
+        (host, cfg.effective_playback_port_with_env())
     };
     state.strm.set_system_host(eff_system_host.clone());
+    state.strm.set_redirect_port(eff_playback_port);
 
     let account_key = {
         let full_cfg = state.config.read();

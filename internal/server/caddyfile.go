@@ -41,6 +41,10 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 
 	cfg, _ := gcfg.Load(configAbs)
 	serversBlock := caddyfileServersBlock(cfg)
+	mainPort := gcfg.DefaultPlaybackPort
+	if cfg != nil {
+		mainPort = cfg.EffectivePlaybackPort()
+	}
 
 	caddyfileContent := fmt.Sprintf(`# 此文件由 hexgate-server 自动创建，一般无需手动修改
 # redir302 会通过 config_file 读取 config.yaml，并按 emby.url 反代到 Emby
@@ -60,7 +64,7 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 	}
 }
 
-:2083 {
+:%d {
 	log {
 		output file %s {
 			roll_size 20mb
@@ -83,8 +87,8 @@ func EnsureCaddyfile(opts CaddyfileOptions) error {
 		}
 	}
 }
-`, serversBlock, strconv.Quote(filepath.Join(logDir, "caddy.log")), strconv.Quote(filepath.Join(logDir, "access.log")), strconv.Quote(configAbs))
-	caddyfileContent += additionalEmbyCaddyfileBlocks(cfg, configAbs, logDir)
+`, serversBlock, strconv.Quote(filepath.Join(logDir, "caddy.log")), mainPort, strconv.Quote(filepath.Join(logDir, "access.log")), strconv.Quote(configAbs))
+	caddyfileContent += additionalEmbyCaddyfileBlocks(cfg, configAbs, logDir, mainPort)
 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
 		return fmt.Errorf("create caddyfile directory: %w", err)
@@ -113,13 +117,41 @@ func caddyfileServersBlock(cfg *gcfg.Config) string {
 const (
 	additionalEmbyPortStart = 2077
 	additionalEmbyPortEnd   = 2082
+	caddyAdminPort          = 2019
 )
 
-func additionalEmbyCaddyfileBlocks(cfg *gcfg.Config, configPath, logDir string) string {
+func effectiveManagementPort() int {
+	if p := gcfg.ParsePortFromAddr(os.Getenv("SERVER_PORT")); p > 0 {
+		return p
+	}
+	if serverPort > 0 && serverPort <= 65535 {
+		return serverPort
+	}
+	return 2084
+}
+
+func additionalEmbyCaddyfileBlocks(cfg *gcfg.Config, configPath, logDir string, mainPort int) string {
 	if cfg == nil {
 		return ""
 	}
 	var b strings.Builder
+	mgmtPort := effectiveManagementPort()
+	reservedPorts := map[int]bool{
+		mainPort:       true,
+		mgmtPort:       true,
+		caddyAdminPort: true,
+	}
+	// Pre-reserve valid explicit ports so auto-assigned ports (2077..2082) never collide with them.
+	explicitReserved := map[int]bool{}
+	for _, srv := range cfg.Emby.AdditionalServers {
+		if !srv.Enabled || strings.TrimSpace(srv.URL) == "" || strings.TrimSpace(srv.APIKey) == "" {
+			continue
+		}
+		if srv.Port >= 1 && srv.Port <= 65535 && !reservedPorts[srv.Port] {
+			explicitReserved[srv.Port] = true
+		}
+	}
+
 	nextPort := additionalEmbyPortStart
 	usedPorts := map[int]bool{}
 	for i, server := range cfg.Emby.AdditionalServers {
@@ -128,13 +160,16 @@ func additionalEmbyCaddyfileBlocks(cfg *gcfg.Config, configPath, logDir string) 
 		}
 		port := server.Port
 		if port == 0 {
-			for usedPorts[nextPort] {
+			for nextPort <= additionalEmbyPortEnd && (reservedPorts[nextPort] || usedPorts[nextPort] || explicitReserved[nextPort]) {
 				nextPort++
+			}
+			if nextPort > additionalEmbyPortEnd {
+				continue
 			}
 			port = nextPort
 			nextPort++
 		}
-		if port < additionalEmbyPortStart || port > additionalEmbyPortEnd || usedPorts[port] {
+		if port < 1 || port > 65535 || reservedPorts[port] || usedPorts[port] {
 			continue
 		}
 		usedPorts[port] = true

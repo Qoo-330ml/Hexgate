@@ -2915,6 +2915,7 @@ impl AppState {
         // System proxy defaults to TMDB-only; STRM metadata downloads stay direct.
         let strm = StrmGenerator::new(store.clone(), events.clone()).with_system_proxy(None);
         strm.set_system_host(cfg.system.host.clone());
+        strm.set_redirect_port(cfg.effective_playback_port_with_env());
         let incremental = IncrementalSyncer::new(store.clone(), Arc::new(strm.clone()));
         let notifier = MediaServerNotifier::new();
         let upload = UploadQueue::new(store.clone(), events.clone(), cfg.upload.concurrency.max(1))
@@ -5139,6 +5140,8 @@ impl AppState {
 
         if !already_synced_by_persist {
             self.strm.set_system_host(new_cfg.system.host.clone());
+            self.strm
+                .set_redirect_port(new_cfg.effective_playback_port_with_env());
             self.strm.set_system_proxy(None);
             if new_cfg.emby.url.trim().is_empty() {
                 self.services.segments.clear_emby_config();
@@ -5392,8 +5395,10 @@ impl AppState {
             self.budgets.set_daily_budget(&quota_key, eff_budget);
         }
 
-        // Keep STRM generator system host, plugin installer opt-in proxy, playback guards & metadata clients synchronized
+        // Keep STRM generator system host, redirect port, plugin installer opt-in proxy, playback guards & metadata clients synchronized
         self.strm.set_system_host(cfg.system.host.clone());
+        self.strm
+            .set_redirect_port(cfg.effective_playback_port_with_env());
         self.strm.set_system_proxy(None);
         self.plugin_installer.set_default_proxy_url(proxy.clone());
         self.read_slot_guard.set_max_slots(cfg.cookies.max_read_slots);

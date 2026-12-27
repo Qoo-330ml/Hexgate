@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -99,6 +100,10 @@ func putConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "前置可信代理格式无效: " + err.Error()})
 		return
 	}
+	if err := validatePlaybackPorts(&req.Data); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	normalizeGuestCookieBindings(&req.Data)
 	// Preserve existing payment config when full /api/config saves omit secret or payment block.
 	if existingCfg, loadErr := gcfg.Load(configPath); loadErr == nil && existingCfg != nil {
@@ -191,10 +196,56 @@ func afterConfigSaved(cfg gcfg.Config) {
 	reloadCronScheduler()
 	reloadStrmLifeEventPoller()
 	reloadCaddyConfig()
+	invalidateCaddyStatusCache()
 	if logger != nil {
 		logger.Debugf("系统配置已保存并热生效")
 	}
 	syncWeChatWorkMenus(cfg)
+}
+
+func validatePlaybackPorts(cfg *gcfg.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.System.PlaybackPort < 0 || cfg.System.PlaybackPort > 65535 {
+		return fmt.Errorf("302 播放端口无效（需为 1–65535，留空或 0 使用默认 2083）")
+	}
+	mainPort := cfg.EffectivePlaybackPort()
+	mgmtPort := effectiveManagementPort()
+	if mainPort == mgmtPort {
+		return fmt.Errorf("302 播放端口 %d 不能与管理面板端口 %d 相同", mainPort, mgmtPort)
+	}
+	if mainPort == caddyAdminPort {
+		return fmt.Errorf("302 播放端口不能使用 Caddy 管理端口 %d", caddyAdminPort)
+	}
+	seenAdditional := map[int]bool{}
+	for _, srv := range cfg.Emby.AdditionalServers {
+		if srv.Port < 0 || srv.Port > 65535 {
+			return fmt.Errorf("附加 Emby 端口无效（需为 1–65535，留空自动分配）")
+		}
+		if !srv.Enabled || srv.Port == 0 {
+			continue
+		}
+		if srv.Port == mainPort {
+			return fmt.Errorf("附加 Emby 端口 %d 不能与主 302 播放端口相同", srv.Port)
+		}
+		if srv.Port == mgmtPort {
+			return fmt.Errorf("附加 Emby 端口 %d 不能与管理面板端口相同", srv.Port)
+		}
+		if srv.Port == caddyAdminPort {
+			return fmt.Errorf("附加 Emby 端口不能使用 Caddy 管理端口 %d", caddyAdminPort)
+		}
+		if seenAdditional[srv.Port] {
+			return fmt.Errorf("附加 Emby 存在重复端口 %d", srv.Port)
+		}
+		seenAdditional[srv.Port] = true
+	}
+	for _, task := range cfg.Strm.Tasks {
+		if task.RedirectPort < 0 || task.RedirectPort > 65535 {
+			return fmt.Errorf("STRM 任务「%s」的 302 跳转端口无效（需为 0 或 1–65535）", task.Name)
+		}
+	}
+	return nil
 }
 
 func testConfigProxy(c *gin.Context) {

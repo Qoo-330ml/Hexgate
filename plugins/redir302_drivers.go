@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	neturl "net/url"
 	"strings"
 	"time"
 
@@ -151,18 +150,11 @@ func (r *Redir302) applyForwardedClientHeaders(dst http.Header, req *http.Reques
 }
 
 func standardSTRMHost(host string) string {
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return ""
-	}
-	if u, err := neturl.Parse(host); err == nil && u.Host != "" {
-		host = u.Host
-	}
-	host = strings.TrimRight(host, "/")
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	return net.JoinHostPort(host, "2083")
+	return standardSTRMHostForPort(host, gcfg.DefaultPlaybackPort)
+}
+
+func standardSTRMHostForPort(host string, port int) string {
+	return gcfg.StandardSTRMHostForPort(host, port)
 }
 
 func (r *Redir302) isStandardSTRMRequest(req *http.Request) bool {

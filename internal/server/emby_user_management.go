@@ -182,7 +182,8 @@ func setEmbyUserGroupDisabled(c *gin.Context) {
 func notifyRedir302PoolReload() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:2083/admin/pool/reload", nil)
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/admin/pool/reload", localPlaybackPort())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
 		return
 	}

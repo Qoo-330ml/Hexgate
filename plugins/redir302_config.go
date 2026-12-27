@@ -144,7 +144,7 @@ func (r *Redir302) applyConfigValues(cfg *gcfg.Config) {
 	r.mediaSegmentsCfg = &segCfgCopy
 	r.systemProxy = strings.TrimSpace(cfg.System.Proxy)
 	if !r.LockStandardSTRMHost {
-		r.StandardSTRMHost = standardSTRMHost(cfg.System.Host)
+		r.StandardSTRMHost = standardSTRMHostForPort(cfg.System.Host, cfg.EffectivePlaybackPort())
 	}
 	if !r.LockTrustedProxies {
 		r.setTrustedProxiesLocked(cfg.System.TrustedProxies)
