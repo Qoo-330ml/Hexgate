@@ -170,6 +170,10 @@ pub struct HexPoolSyncTelemetry {
     pub pool_total_resources: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_online_resources: Option<i64>,
+    #[serde(skip)]
+    pub pool_counts_attempted_at: Option<Instant>,
+    #[serde(skip)]
+    pub pool_counts_refreshing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync_at: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -7015,6 +7019,47 @@ impl AppState {
         let mut t = self.hexpool_sync_telemetry.write();
         t.pool_total_resources = total_resources;
         t.pool_online_resources = online_resources;
+        if total_resources.is_none() && online_resources.is_none() {
+            t.pool_counts_attempted_at = None;
+            t.pool_counts_refreshing = false;
+        } else {
+            t.pool_counts_attempted_at = Some(Instant::now());
+        }
+    }
+
+    /// Atomically claim a HexPool remote pool-count refresh slot if not already running and
+    /// either `force` is true or `min_interval` has elapsed since the previous attempt.
+    pub fn try_begin_hexpool_pool_counts_refresh(&self, min_interval: Duration, force: bool) -> bool {
+        let mut t = self.hexpool_sync_telemetry.write();
+        if t.pool_counts_refreshing {
+            return false;
+        }
+        if !force
+            && t.pool_counts_attempted_at
+                .is_some_and(|at| at.elapsed() < min_interval)
+        {
+            return false;
+        }
+        t.pool_counts_refreshing = true;
+        t.pool_counts_attempted_at = Some(Instant::now());
+        true
+    }
+
+    /// Finish a HexPool remote pool-count refresh attempt, preserving prior counts on transient failure.
+    pub fn finish_hexpool_pool_counts_refresh(
+        &self,
+        fetched_total: Option<i64>,
+        fetched_online: Option<i64>,
+    ) {
+        let mut t = self.hexpool_sync_telemetry.write();
+        t.pool_counts_refreshing = false;
+        t.pool_counts_attempted_at = Some(Instant::now());
+        if fetched_total.is_some() {
+            t.pool_total_resources = fetched_total;
+        }
+        if fetched_online.is_some() {
+            t.pool_online_resources = fetched_online;
+        }
     }
 
     /// Record a HexPool WebSocket connection state transition and optional error.
