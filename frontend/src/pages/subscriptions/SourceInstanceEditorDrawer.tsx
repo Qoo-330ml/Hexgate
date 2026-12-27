@@ -50,6 +50,7 @@ export default function SourceInstanceEditorDrawer({
 
   const [name, setName] = useState("")
   const [enabled, setEnabled] = useState(true)
+  const [useProxy, setUseProxy] = useState(false)
   const [minInterval, setMinInterval] = useState("1.5")
   const [jitterRatio, setJitterRatio] = useState("0.2")
   const [fieldValues, setFieldValues] = useState<Record<string, string | number | boolean>>({})
@@ -75,6 +76,7 @@ export default function SourceInstanceEditorDrawer({
     if (!draft) return
     setName(draft.name)
     setEnabled(draft.enabled)
+    setUseProxy(Boolean(draft.useProxy))
     setMinInterval(draft.minInterval)
     setJitterRatio(draft.jitterRatio)
     setFieldValues(draft.fieldValues)
@@ -159,6 +161,7 @@ export default function SourceInstanceEditorDrawer({
         category: "source",
         type: selectedPlugin.id,
         enabled,
+        use_proxy: useProxy,
         host_policy: {
           min_interval_sec: Number(minInterval) || 1.5,
           jitter_ratio: Number(jitterRatio) || 0.2,
@@ -235,7 +238,7 @@ export default function SourceInstanceEditorDrawer({
       const res = useSavedInstance
         ? await apiFetch(
             `/api/plugins/pt/instances/${encodeURIComponent(editingId)}/actions/discover_rss`,
-            { method: "POST", body: JSON.stringify({ params: { force: true } }) },
+            { method: "POST", body: JSON.stringify({ params: { force: true, use_proxy: useProxy } }) },
           )
         : await apiFetch("/api/plugins/pt/actions/discover_rss", {
             method: "POST",
@@ -253,6 +256,7 @@ export default function SourceInstanceEditorDrawer({
                 auto_confirm_announcement: fieldValues.auto_confirm_announcement !== false,
                 user_agent: String(fieldValues.user_agent ?? "").trim(),
                 site_config_yaml: String(fieldValues.site_config_yaml ?? ""),
+                use_proxy: useProxy,
               },
             }),
           })
@@ -314,10 +318,10 @@ export default function SourceInstanceEditorDrawer({
         return
       }
       endpoint = `/api/plugins/${encodeURIComponent(selectedPlugin.id)}/actions/list_channels`
-      params = { api_id: apiId, api_hash: apiHash, token: formToken, proxy_url: proxyUrl }
+      params = { api_id: apiId, api_hash: apiHash, token: formToken, proxy_url: proxyUrl, use_proxy: useProxy }
     } else if (editingId && hasToken) {
       endpoint = `/api/plugins/${encodeURIComponent(selectedPlugin.id)}/instances/${encodeURIComponent(editingId)}/actions/list_channels`
-      params = {}
+      params = { use_proxy: useProxy }
     } else {
       toast({ variant: "error", text: "请先完成 Telegram 扫码登录（或填入 Session）后再读取已加入频道" })
       return
@@ -468,6 +472,14 @@ export default function SourceInstanceEditorDrawer({
               </label>
             </div>
           </div>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
+            <div>
+              <div className="font-medium text-foreground">使用系统代理</div>
+              <div className="text-[11px] text-muted-foreground">默认直连；开启后该资源源走「系统设置 → 出站 HTTP 代理」（若填写了独立代理地址则优先使用独立代理）</div>
+            </div>
+            <Switch checked={useProxy} onCheckedChange={setUseProxy} />
+          </label>
 
           {/* Generic Plugin OAuth Login Card (Manifest-driven) */}
           {oauthFlow && (
@@ -726,6 +738,7 @@ export default function SourceInstanceEditorDrawer({
             const params: Record<string, unknown> = {
               instance_id: editingId || "",
               callback_origin: window.location.origin,
+              use_proxy: useProxy,
             }
             for (const [k, v] of Object.entries(fieldValues)) {
               params[k] = typeof v === "string" ? v.trim() : v
@@ -733,9 +746,11 @@ export default function SourceInstanceEditorDrawer({
             return params
           }
           return {
+            instance_id: editingId || "",
             api_id: Number(fieldValues.api_id) || 0,
             api_hash: String(fieldValues.api_hash ?? "").trim(),
             proxy_url: String(fieldValues.proxy_url ?? "").trim(),
+            use_proxy: useProxy,
           }
         })()}
         onClose={() => setAuthModalFlow(null)}

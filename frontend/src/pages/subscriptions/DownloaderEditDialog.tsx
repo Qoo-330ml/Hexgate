@@ -153,6 +153,13 @@ export function DownloaderEditDialog({
               <Label className="text-xs">启用此下载器实例</Label>
               <Switch checked={form.enabled} onCheckedChange={v => onFormChange(prev => (prev ? { ...prev, enabled: v } : prev))} />
             </div>
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
+              <div>
+                <div className="text-xs font-medium text-foreground">使用系统代理</div>
+                <div className="text-[11px] text-muted-foreground">默认直连；开启后连接该下载器时走「系统设置 → 出站 HTTP 代理」</div>
+              </div>
+              <Switch checked={form.use_proxy} onCheckedChange={v => onFormChange(prev => (prev ? { ...prev, use_proxy: v } : prev))} />
+            </label>
             <div className="space-y-1">
               <Label className="text-xs">实例名称 *</Label>
               <Input value={form.name} onChange={e => onFormChange(prev => (prev ? { ...prev, name: e.target.value } : prev))} />
@@ -168,6 +175,7 @@ export function DownloaderEditDialog({
                   username: form.username,
                   password: form.password,
                   insecure_tls: form.insecure_tls,
+                  use_proxy: form.use_proxy,
                 }}
                 savedSecretKeys={!editingIsNew && form.password ? ["password"] : []}
                 onChange={nextVals => {
@@ -178,11 +186,13 @@ export function DownloaderEditDialog({
                     let nextUsername = prev.username
                     let nextPassword = prev.password
                     let nextInsecure = prev.insecure_tls
+                    let nextUseProxy = prev.use_proxy
                     for (const [k, v] of Object.entries(nextVals)) {
                       if (k === "base_url") nextBaseURL = String(v ?? "")
                       else if (k === "username") nextUsername = String(v ?? "")
                       else if (k === "password") nextPassword = String(v ?? "")
                       else if (k === "insecure_tls") nextInsecure = Boolean(v)
+                      else if (k === "use_proxy") nextUseProxy = Boolean(v)
                       else nextExtra[k] = v
                     }
                     return {
@@ -191,6 +201,7 @@ export function DownloaderEditDialog({
                       username: nextUsername,
                       password: nextPassword,
                       insecure_tls: nextInsecure,
+                      use_proxy: nextUseProxy,
                       extra: nextExtra,
                     }
                   })

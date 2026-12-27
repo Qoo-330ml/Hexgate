@@ -54,6 +54,7 @@ interface SegmentConfigView {
   todb_base_url: string
   todb_api_key_set?: boolean
   merge_chapters: boolean
+  use_proxy?: boolean
 }
 
 interface MediaSegmentRow {
@@ -202,7 +203,7 @@ export default function MediaSegmentsPanel() {
   )
 
   const updateConfigMutation = useApiMutation(
-    (payload: Partial<Pick<SegmentConfigView, "enabled" | "merge_chapters" | "introdb_enabled" | "todb_enabled">>) =>
+    (payload: Partial<Pick<SegmentConfigView, "enabled" | "merge_chapters" | "introdb_enabled" | "todb_enabled" | "use_proxy">>) =>
       apiQuery<{ config?: SegmentConfigView }>("/api/emby/segments/config", {
         method: "PUT",
         body: JSON.stringify(payload),
@@ -248,12 +249,13 @@ export default function MediaSegmentsPanel() {
     todb_enabled: false,
     todb_base_url: "https://api.theintrodb.org",
     merge_chapters: true,
+    use_proxy: false,
   }
   const items = itemsQuery.data?.items || []
   const marks = marksQuery.data?.items || []
 
   const handleToggleConfig = async (
-    patch: Partial<Pick<SegmentConfigView, "enabled" | "merge_chapters" | "introdb_enabled" | "todb_enabled">>,
+    patch: Partial<Pick<SegmentConfigView, "enabled" | "merge_chapters" | "introdb_enabled" | "todb_enabled" | "use_proxy">>,
     successText: string
   ) => {
     try {
@@ -485,6 +487,14 @@ export default function MediaSegmentsPanel() {
             onCheckedChange={v => void handleToggleConfig({ todb_enabled: v }, v ? "已开启 TheIntroDB v4" : "已关闭 TheIntroDB v4")}
           />
           <span className="text-foreground">TheIntroDB v4</span>
+        </label>
+        <label className="flex cursor-pointer items-center gap-2">
+          <Switch
+            checked={Boolean(segConfig.use_proxy)}
+            disabled={updateConfigMutation.isPending || !segConfig.enabled}
+            onCheckedChange={v => void handleToggleConfig({ use_proxy: v }, v ? "片头片尾查询已启用系统代理" : "片头片尾查询已切回直连")}
+          />
+          <span className="text-foreground">使用系统代理</span>
         </label>
       </div>
 

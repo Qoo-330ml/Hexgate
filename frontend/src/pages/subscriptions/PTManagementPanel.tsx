@@ -141,6 +141,7 @@ export function PTPolicyDrawer({
   const [ccPassword, setCcPassword] = useState("")
   const [ccInterval, setCcInterval] = useState("60")
   const [ccAutoCreate, setCcAutoCreate] = useState(true)
+  const [ccUseProxy, setCcUseProxy] = useState(false)
   const [ccUserAgent, setCcUserAgent] = useState("")
   const [extAutoCreate, setExtAutoCreate] = useState(true)
   const [ptSearchMode, setPtSearchMode] = useState<"initial_then_rss" | "rss_only" | "always_active">("initial_then_rss")
@@ -162,6 +163,7 @@ export function PTPolicyDrawer({
     setCcPassword("")
     setCcInterval(String(syncConfig.cookiecloud_interval_min || 60))
     setCcAutoCreate(Boolean(syncConfig.cookiecloud_auto_create))
+    setCcUseProxy(Boolean(syncConfig.cookiecloud_use_proxy))
     setCcUserAgent(syncConfig.cookiecloud_user_agent || "")
     setExtAutoCreate(Boolean(syncConfig.extension_auto_create))
     const mode = syncConfig.pt_search_mode
@@ -187,6 +189,7 @@ export function PTPolicyDrawer({
           cookiecloud_password: ccPassword.trim(),
           cookiecloud_interval_min: Number(ccInterval) || 60,
           cookiecloud_auto_create: ccAutoCreate,
+          cookiecloud_use_proxy: ccUseProxy,
           cookiecloud_user_agent: ccUserAgent.trim(),
           extension_auto_create: extAutoCreate,
           pt_search_mode: ptSearchMode,
@@ -218,6 +221,7 @@ export function PTPolicyDrawer({
           cookiecloud_url: ccURL.trim(),
           cookiecloud_uuid: ccUUID.trim(),
           cookiecloud_password: ccPassword.trim(),
+          cookiecloud_use_proxy: ccUseProxy,
           cookiecloud_user_agent: ccUserAgent.trim(),
         }),
       })
@@ -376,6 +380,8 @@ export function PTPolicyDrawer({
             onCcEnabledChange={setCcEnabled}
             ccAutoCreate={ccAutoCreate}
             onCcAutoCreateChange={setCcAutoCreate}
+            ccUseProxy={ccUseProxy}
+            onCcUseProxyChange={setCcUseProxy}
             ccURL={ccURL}
             onCcURLChange={setCcURL}
             ccUUID={ccUUID}

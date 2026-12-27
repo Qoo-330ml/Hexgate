@@ -3521,24 +3521,9 @@ fn build_pt_source_from_instance(
 }
 
 fn effective_proxy_for_pt_source(inst: &PluginInstanceConfig, global_proxy: &str) -> String {
-    let p = pt_extra_str(inst, "proxy_url");
-    if !p.is_empty() {
-        return p;
-    }
-    let p2 = pt_extra_str(inst, "proxy");
-    if !p2.is_empty() {
-        return p2;
-    }
-    let api_url = pt_extra_str(inst, "api_url");
-    let target = if !inst.base_url.trim().is_empty() {
-        inst.base_url.trim()
-    } else {
-        api_url.as_str()
-    };
-    if hexgate_core::is_private_or_local_url(target) {
-        return "direct".to_owned();
-    }
-    global_proxy.trim().to_owned()
+    let gp = global_proxy.trim();
+    crate::state::resolve_plugin_effective_proxy(inst, (!gp.is_empty()).then_some(gp))
+        .unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -5018,6 +5003,10 @@ pub(crate) fn effective_proxy_for_pt_rss(
     if !p2.is_empty() {
         return Some(p2);
     }
+    if inst.wants_system_proxy() {
+        let gp = global_proxy.trim();
+        return (!gp.is_empty()).then(|| gp.to_owned());
+    }
     let effective_target = if !target_url.trim().is_empty() {
         target_url.trim()
     } else {
@@ -5026,8 +5015,7 @@ pub(crate) fn effective_proxy_for_pt_rss(
     if crate::state::is_private_or_local_base_url(effective_target) {
         return Some("direct".to_owned());
     }
-    let gp = global_proxy.trim();
-    (!gp.is_empty()).then(|| gp.to_owned())
+    None
 }
 
 pub(crate) fn build_pt_rss_http_client(
@@ -7320,8 +7308,7 @@ fn build_pt_adapter_preview_http_client(
             if hexgate_core::is_private_or_local_url(target_url) {
                 Some("direct".to_owned())
             } else {
-                let gp = global_proxy.trim();
-                (!gp.is_empty()).then(|| gp.to_owned())
+                None
             }
         }
     };
@@ -7479,6 +7466,7 @@ fn build_pt_cookie_sync_config_view(cfg: &hexgate_core::HexgateConfig) -> Value 
         "cookiecloud_interval_min": sc.effective_cookiecloud_interval_min(),
         "cookiecloud_auto_create": sc.cookiecloud_auto_create,
         "cookiecloud_user_agent": sc.cookiecloud_user_agent,
+        "cookiecloud_use_proxy": sc.cookiecloud_use_proxy,
         "extension_sync_token": masked.extension_sync_token,
         "extension_has_token": !sc.extension_sync_token.trim().is_empty(),
         "extension_token_preview": mask_secret_preview(&sc.extension_sync_token),
@@ -7517,6 +7505,8 @@ struct PutPtCookieSyncConfigReq {
     cookiecloud_auto_create: Option<bool>,
     #[serde(default)]
     cookiecloud_user_agent: Option<String>,
+    #[serde(default, alias = "use_proxy")]
+    cookiecloud_use_proxy: Option<bool>,
     #[serde(default)]
     extension_auto_create: Option<bool>,
     #[serde(default)]
@@ -7577,6 +7567,9 @@ async fn put_pt_cookie_sync_config(
         if let Some(v) = req.cookiecloud_user_agent {
             sc.cookiecloud_user_agent = v.trim().to_owned();
         }
+        if let Some(v) = req.cookiecloud_use_proxy {
+            sc.cookiecloud_use_proxy = v;
+        }
         if let Some(v) = req.extension_auto_create {
             sc.extension_auto_create = v;
         }
@@ -7635,14 +7628,23 @@ struct RunPtCookieSyncReq {
     cookiecloud_password: String,
     #[serde(default, alias = "user_agent")]
     cookiecloud_user_agent: String,
+    #[serde(default, alias = "use_proxy")]
+    cookiecloud_use_proxy: Option<bool>,
 }
 
-fn effective_proxy_for_cookiecloud<'a>(cc_url: &str, global_proxy: &'a str) -> Option<&'a str> {
+fn effective_proxy_for_cookiecloud<'a>(
+    cc_url: &str,
+    use_proxy: bool,
+    global_proxy: &'a str,
+) -> Option<&'a str> {
+    if use_proxy {
+        let gp = global_proxy.trim();
+        return (!gp.is_empty()).then_some(gp);
+    }
     if crate::state::is_private_or_local_base_url(cc_url) {
         return Some("direct");
     }
-    let gp = global_proxy.trim();
-    (!gp.is_empty()).then_some(gp)
+    None
 }
 
 async fn run_pt_cookie_sync(
@@ -7681,8 +7683,11 @@ async fn run_pt_cookie_sync(
         None
     };
     let auto_create = req.auto_create.unwrap_or(sync_cfg.cookiecloud_auto_create);
+    let use_proxy = req
+        .cookiecloud_use_proxy
+        .unwrap_or(sync_cfg.cookiecloud_use_proxy);
 
-    let effective_proxy = effective_proxy_for_cookiecloud(&cc_url, &proxy);
+    let effective_proxy = effective_proxy_for_cookiecloud(&cc_url, use_proxy, &proxy);
     let payload = match fetch_cookiecloud(&cc_url, &cc_uuid, &cc_password, effective_proxy).await {
         Ok(p) => p,
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
@@ -8848,6 +8853,8 @@ struct DetectPathReq {
     #[serde(default)]
     insecure_tls: bool,
     #[serde(default)]
+    use_proxy: Option<bool>,
+    #[serde(default)]
     extra: BTreeMap<String, Value>,
     #[serde(default)]
     remote_save_path: String,
@@ -8889,19 +8896,19 @@ fn build_ephemeral_downloader_client(
     default_save_path: String,
     default_category: String,
     insecure_tls: bool,
+    proxy_url: Option<&str>,
 ) -> Result<Arc<dyn DownloaderClient>, String> {
     let kind = plugin_type.trim().to_ascii_lowercase();
     match kind.as_str() {
         "qbittorrent" | "qb" => Ok(Arc::new(
-            QBittorrentClient::new(id, base_url, username, password).with_defaults(
-                default_save_path,
-                default_category,
-                insecure_tls,
-            ),
+            QBittorrentClient::new(id, base_url, username, password)
+                .with_defaults(default_save_path, default_category, insecure_tls)
+                .with_proxy(proxy_url),
         )),
         "transmission" | "tr" => Ok(Arc::new(
             TransmissionClient::new(id, base_url, username, password)
-                .with_defaults(default_save_path, insecure_tls),
+                .with_defaults(default_save_path, insecure_tls)
+                .with_proxy(proxy_url),
         )),
         "" => Err("下载器类型不能为空".to_owned()),
         other => Err(format!("不支持的下载器类型: {other}")),
@@ -9101,6 +9108,24 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
         } else {
             "draft-downloader"
         };
+        let global_proxy_opt =
+            (!cfg.system.proxy.trim().is_empty()).then_some(cfg.system.proxy.trim());
+        let mut draft_inst = PluginInstanceConfig {
+            id: ephemeral_id.to_owned(),
+            plugin_type: plugin_type.clone(),
+            base_url: req.base_url.trim().to_owned(),
+            insecure_tls: req.insecure_tls,
+            use_proxy: req
+                .use_proxy
+                .unwrap_or_else(|| saved_inst.as_ref().is_some_and(|i| i.wants_system_proxy())),
+            ..Default::default()
+        };
+        for (k, v) in &req.extra {
+            if let Ok(yv) = serde_yaml_ng::to_value(v) {
+                draft_inst.extra.insert(k.clone(), yv);
+            }
+        }
+        let eff_proxy = crate::state::resolve_plugin_effective_proxy(&draft_inst, global_proxy_opt);
         match build_ephemeral_downloader_client(
             ephemeral_id,
             &plugin_type,
@@ -9110,6 +9135,7 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
             remote_save_path.clone(),
             default_cat,
             req.insecure_tls,
+            eff_proxy.as_deref(),
         ) {
             Ok(client) => client,
             Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
@@ -9123,6 +9149,9 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
         if inst.base_url.trim().is_empty() {
             return api_err(StatusCode::BAD_REQUEST, "下载器连接地址未配置");
         }
+        let global_proxy_opt =
+            (!cfg.system.proxy.trim().is_empty()).then_some(cfg.system.proxy.trim());
+        let eff_proxy = crate::state::resolve_plugin_effective_proxy(inst, global_proxy_opt);
         match build_ephemeral_downloader_client(
             &inst.id,
             &inst.plugin_type,
@@ -9132,6 +9161,7 @@ async fn run_detect_path(state: AppState, mut target_id: String, req: DetectPath
             remote_save_path.clone(),
             pt_extra_str(inst, "default_category"),
             inst.insecure_tls,
+            eff_proxy.as_deref(),
         ) {
             Ok(client) => client,
             Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
@@ -9431,14 +9461,12 @@ fn build_anime_source_for_downloader_submit(
             "mikan".to_owned()
         }
     };
-    let proxy_url = {
-        let p = plugin_extra_str(inst, "proxy_url");
-        if !p.is_empty() {
-            p
-        } else {
-            global_proxy.to_owned()
-        }
-    };
+    let gp = global_proxy.trim();
+    let proxy_url = crate::state::resolve_plugin_effective_proxy(
+        inst,
+        (!gp.is_empty()).then_some(gp),
+    )
+    .unwrap_or_default();
     AnimeRssSource::from_config(AnimeRssConfig {
         id: inst.id.clone(),
         site: AnimeSite::parse_str(&site_hint),
@@ -9575,13 +9603,12 @@ pub(crate) fn convert_source_payload_to_downloader_payload(
 
 fn effective_proxy_for_generic_torrent_fetch<'a>(
     target_url: &str,
-    global_proxy: &'a str,
+    _global_proxy: &'a str,
 ) -> Option<&'a str> {
     if crate::state::is_private_or_local_base_url(target_url) {
         return Some("direct");
     }
-    let gp = global_proxy.trim();
-    (!gp.is_empty()).then_some(gp)
+    None
 }
 
 async fn fetch_downloader_torrent_payload(
@@ -19601,7 +19628,7 @@ function download(ctx) {
         let sys_proxy = "http://127.0.0.1:7890";
 
         // 1. D4-P2-1: `build_remote_source_instance_json` delegates to unified builder:
-        //    empty `proxy_url: ""` inherits system.proxy on public URL, skips private/local URLs.
+        //    empty `proxy_url: ""` stays direct when use_proxy=false, inherits system.proxy when use_proxy=true.
         let mut extra_pub = BTreeMap::new();
         extra_pub.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
         let inst_pub = PluginInstanceConfig {
@@ -19614,8 +19641,21 @@ function download(ctx) {
             extra: extra_pub,
             ..Default::default()
         };
-        let cfg_pub =
+        let cfg_pub_default =
             build_remote_source_instance_json(&inst_pub, "ext-src-pub", "ext_pt", sys_proxy);
+        assert_eq!(cfg_pub_default["extra"]["proxy_url"], "");
+        assert!(cfg_pub_default["extra"].get("_proxy_source").is_none());
+
+        let inst_pub_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..inst_pub
+        };
+        let cfg_pub = build_remote_source_instance_json(
+            &inst_pub_proxied,
+            "ext-src-pub",
+            "ext_pt",
+            sys_proxy,
+        );
         assert_eq!(cfg_pub["extra"]["proxy_url"], sys_proxy);
         assert_eq!(cfg_pub["extra"]["_proxy_source"], "system");
 
@@ -20426,10 +20466,22 @@ function download(ctx) {
             .as_deref(),
             Some("direct")
         );
-        // Public RSS URL inherits global proxy
+        // Public RSS URL defaults to direct (None) when use_proxy=false, inherits global proxy when use_proxy=true
         assert_eq!(
             effective_proxy_for_pt_rss(
                 &inst,
+                "https://tracker.example.com/rss.php",
+                "http://198.51.100.10:7890"
+            ),
+            None
+        );
+        let inst_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..inst.clone()
+        };
+        assert_eq!(
+            effective_proxy_for_pt_rss(
+                &inst_proxied,
                 "https://tracker.example.com/rss.php",
                 "http://198.51.100.10:7890"
             )
@@ -20451,7 +20503,7 @@ function download(ctx) {
             Some("http://10.0.0.2:7890")
         );
 
-        // 2. Generic torrent fetch: private/local URLs force "direct", public respects global proxy & "direct"
+        // 2. Generic torrent fetch: private/local URLs force "direct"; public defaults to direct (None)
         assert_eq!(
             effective_proxy_for_generic_torrent_fetch(
                 "http://127.0.0.1:8080/download.torrent",
@@ -20464,14 +20516,14 @@ function download(ctx) {
                 "https://tracker.example.com/download.torrent",
                 "direct"
             ),
-            Some("direct")
+            None
         );
         assert_eq!(
             effective_proxy_for_generic_torrent_fetch(
                 "https://tracker.example.com/download.torrent",
                 "http://198.51.100.10:7890"
             ),
-            Some("http://198.51.100.10:7890")
+            None
         );
 
         // 3. End-to-end check: fetching from localhost succeeds even with unreachable global proxy configured
@@ -20617,28 +20669,50 @@ function download(ctx) {
         assert_eq!(req_explicit_cookie.credentials.cookie, "uid=300; pass=explicit");
         assert!(req_explicit_cookie.credentials.api_key.is_empty());
 
-        // 2. Private/local CookieCloud URL resolves to `Some("direct")` while public URL preserves `system.proxy`.
+        // 2. CookieCloud proxy resolution: private/local defaults to `Some("direct")`, public defaults to None (direct),
+        //    and opting in with `use_proxy=true` routes through `system.proxy`.
         assert_eq!(
-            effective_proxy_for_cookiecloud("http://127.0.0.1:8088", "http://198.51.100.10:7890"),
+            effective_proxy_for_cookiecloud(
+                "http://127.0.0.1:8088",
+                false,
+                "http://198.51.100.10:7890"
+            ),
             Some("direct")
         );
         assert_eq!(
-            effective_proxy_for_cookiecloud("http://192.168.1.50:8088", "http://198.51.100.10:7890"),
+            effective_proxy_for_cookiecloud(
+                "http://192.168.1.50:8088",
+                false,
+                "http://198.51.100.10:7890"
+            ),
             Some("direct")
         );
         assert_eq!(
-            effective_proxy_for_cookiecloud("http://localhost:8088", "http://198.51.100.10:7890"),
+            effective_proxy_for_cookiecloud(
+                "http://localhost:8088",
+                false,
+                "http://198.51.100.10:7890"
+            ),
             Some("direct")
         );
         assert_eq!(
             effective_proxy_for_cookiecloud(
                 "https://cookiecloud.example.com",
+                false,
+                "http://198.51.100.10:7890"
+            ),
+            None
+        );
+        assert_eq!(
+            effective_proxy_for_cookiecloud(
+                "https://cookiecloud.example.com",
+                true,
                 "http://198.51.100.10:7890"
             ),
             Some("http://198.51.100.10:7890")
         );
         assert_eq!(
-            effective_proxy_for_cookiecloud("https://cookiecloud.example.com", "   "),
+            effective_proxy_for_cookiecloud("https://cookiecloud.example.com", true, "   "),
             None
         );
     }
@@ -20701,8 +20775,7 @@ function download(ctx) {
         assert!(!tz_policy.checkin_supported);
         assert!(!pt_instance_has_cookie(&torznab_inst_policy, &tz_policy));
 
-        // 2. Local direct proxy resolution: explicit instance proxy wins; private/local falls back
-        //    to "direct"; public falls back to global proxy.
+        // 2. Proxy resolution: explicit instance proxy > use_proxy=true (global proxy) > private/local ("direct") > default direct ("").
         assert_eq!(
             effective_proxy_for_pt_source(&torznab_inst_policy, "http://198.51.100.10:7890"),
             "direct"
@@ -20715,8 +20788,14 @@ function download(ctx) {
         };
         assert_eq!(
             effective_proxy_for_pt_source(&public_inst, "http://198.51.100.10:7890"),
+            ""
+        );
+        public_inst.use_proxy = true;
+        assert_eq!(
+            effective_proxy_for_pt_source(&public_inst, "http://198.51.100.10:7890"),
             "http://198.51.100.10:7890"
         );
+        public_inst.use_proxy = false;
         public_inst.base_url = "http://192.168.1.50:8080".into();
         assert_eq!(
             effective_proxy_for_pt_source(&public_inst, "http://198.51.100.10:7890"),

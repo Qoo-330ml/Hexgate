@@ -140,6 +140,8 @@ export function PTCookieCloudTab({
   onCcEnabledChange,
   ccAutoCreate,
   onCcAutoCreateChange,
+  ccUseProxy,
+  onCcUseProxyChange,
   ccURL,
   onCcURLChange,
   ccUUID,
@@ -160,6 +162,8 @@ export function PTCookieCloudTab({
   onCcEnabledChange: (checked: boolean) => void
   ccAutoCreate: boolean
   onCcAutoCreateChange: (checked: boolean) => void
+  ccUseProxy: boolean
+  onCcUseProxyChange: (checked: boolean) => void
   ccURL: string
   onCcURLChange: (value: string) => void
   ccUUID: string
@@ -191,6 +195,13 @@ export function PTCookieCloudTab({
             <p className="text-[11px] text-muted-foreground">首次同步发现已登录的新站点时自动加入「我的 PT 站点」</p>
           </div>
           <Switch checked={ccAutoCreate} onCheckedChange={onCcAutoCreateChange} />
+        </label>
+        <label className="flex items-center justify-between gap-3 p-3.5 cursor-pointer">
+          <div>
+            <div className="font-medium text-foreground">使用系统代理</div>
+            <p className="text-[11px] text-muted-foreground">默认直连；开启后拉取 CookieCloud 时走「系统设置 → 出站 HTTP 代理」</p>
+          </div>
+          <Switch checked={ccUseProxy} onCheckedChange={onCcUseProxyChange} />
         </label>
       </div>
 

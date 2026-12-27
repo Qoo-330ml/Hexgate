@@ -614,6 +614,15 @@ pub trait SchedulerBridge: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
 }
 
+/// Ephemeral server-side payload token target for lazy-unlock / redacted source items
+/// (PT passkey downloads, dian115 locked shares, external UDS plugins such as `hdhive`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourcePayloadTokenRef {
+    pub source_instance_id: String,
+    pub external_id: String,
+    pub download_url: String,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config_path: PathBuf,
@@ -645,6 +654,7 @@ pub struct AppState {
     pub payment_reconciler: Arc<PaymentReconciler>,
     pub organizer_cancels: Arc<DashMap<usize, Arc<AtomicBool>>>,
     pub pt_payload_tokens: Arc<DashMap<String, (String, Instant)>>,
+    pub source_payload_tokens: Arc<DashMap<String, (SourcePayloadTokenRef, Instant)>>,
     pub scheduler_bridge: Arc<RwLock<Option<Arc<dyn SchedulerBridge>>>>,
     // Wave 13 Stage 2 shared infrastructure
     pub tg_history: Option<Arc<TgIndexStore>>,
@@ -1964,7 +1974,7 @@ impl PostUploadHook for ServerPostUploadHook {
                             .douban_client
                             .read()
                             .clone()
-                            .unwrap_or_else(|| Arc::new(DoubanClient::with_proxy(proxy)));
+                            .unwrap_or_else(|| Arc::new(DoubanClient::with_proxy(None)));
                         let engine = OrganizerEngine::new(
                             self.store.clone(),
                             self.events.clone(),
@@ -2598,18 +2608,10 @@ fn is_direct_proxy_override(raw: &str) -> bool {
     )
 }
 
-fn is_known_source_plugin_type(plugin_id: &str) -> bool {
-    matches!(
-        plugin_id.trim().to_ascii_lowercase().as_str(),
-        "tg" | "pansou" | "anime" | "pt" | "torznab" | "dian115" | "rss" | "mikan" | "nyaa"
-            | "dmhy"
-    )
-}
-
 /// Mirror Go `isPrivateOrLocalBaseURL`: delegates to [`hexgate_core::is_private_or_local_url`]
 /// (localhost, `.local`/`.lan`/`.internal`, single-label Docker service names, CGNAT, and
-/// loopback/private/link-local/unspecified IP literals including IPv6 zones) so global
-/// `system.proxy` is never injected for LAN/local plugin targets.
+/// loopback/private/link-local/unspecified IP literals including IPv6 zones) so local targets
+/// bypass ambient OS proxy env vars by default.
 pub(crate) fn is_private_or_local_base_url(raw: &str) -> bool {
     hexgate_core::is_private_or_local_url(raw)
 }
@@ -2622,24 +2624,15 @@ fn json_map_trimmed_str(map: &serde_json::Map<String, Value>, key: &str) -> Stri
     }
 }
 
-fn is_source_plugin_for_proxy_inheritance(
-    inst: &PluginInstanceConfig,
-    plugin_id: &str,
-    plugin_category_hint: Option<&str>,
-) -> bool {
-    if inst.normalized_category() == "source" {
-        return true;
-    }
-    if let Some(cat) = plugin_category_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return cat.eq_ignore_ascii_case("source");
-    }
-    is_known_source_plugin_type(plugin_id)
-}
-
-pub(crate) fn resolve_local_aware_storage_proxy(
+/// Unified effective proxy resolution for ALL plugin instances (storage, source, downloader):
+/// 1. Explicit instance `extra["proxy_url"]` / `extra["proxy"]` takes highest precedence
+///    (`direct`/`none`/`off` normalized to `Some("direct")`).
+/// 2. Otherwise, ONLY when `inst.wants_system_proxy()` (`use_proxy: true`) is enabled, route
+///    through `global_proxy` (`system.proxy`) if configured.
+/// 3. Otherwise (default `use_proxy: false`), do NOT inherit `system.proxy`; return
+///    `Some("direct")` for loopback/LAN/private target URLs so ambient OS proxy env vars are
+///    bypassed, and `None` (direct) for public URLs.
+pub(crate) fn resolve_plugin_effective_proxy(
     inst: &PluginInstanceConfig,
     global_proxy: Option<&str>,
 ) -> Option<String> {
@@ -2657,143 +2650,85 @@ pub(crate) fn resolve_local_aware_storage_proxy(
         }
         return Some(explicit);
     }
+    if inst.wants_system_proxy() {
+        return global_proxy
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
     let target_base_url = {
         let b = inst.base_url.trim();
         if !b.is_empty() {
             b.to_owned()
         } else {
-            let eb = yaml_extra_str(inst, "base_url");
-            if !eb.is_empty() {
-                eb
-            } else {
-                yaml_extra_str(inst, "url")
-            }
+            ["base_url", "url", "api_url", "endpoint", "custom_rss_url"]
+                .into_iter()
+                .map(|k| yaml_extra_str(inst, k))
+                .find(|v| !v.is_empty())
+                .unwrap_or_default()
         }
     };
     if is_private_or_local_base_url(&target_base_url) {
         return Some("direct".to_owned());
     }
-    global_proxy
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    None
 }
 
-/// Resolve the effective `proxy_url` for built-in `pt` / `torznab` / `pansou` / `anime` sources:
-/// - Instance explicit `extra["proxy_url"]` / `extra["proxy"]` takes highest precedence
-///   (`direct`/`none`/`off` normalized to `"direct"`).
-/// - Otherwise, if the target URL (`inst.base_url`, or fallback `extra["base_url"]`/`url`/`api_url`/`custom_rss_url`)
-///   is local/private/Docker/CGNAT (`hexgate_core::is_private_or_local_url`), returns `"direct"`
-///   so global `system.proxy` is never injected into LAN/Docker services.
-/// - Otherwise falls back to global `system.proxy` (or `""` if unconfigured).
+#[cfg(test)]
+pub(crate) fn resolve_local_aware_storage_proxy(
+    inst: &PluginInstanceConfig,
+    global_proxy: Option<&str>,
+) -> Option<String> {
+    resolve_plugin_effective_proxy(inst, global_proxy)
+}
+
+/// Resolve the effective `proxy_url` for built-in `pt` / `torznab` / `pansou` / `anime` sources.
+/// Delegates to [`resolve_plugin_effective_proxy`] (opt-in `use_proxy: true` required to use
+/// `system.proxy`; defaults to direct when `use_proxy` is false).
 pub(crate) fn resolve_local_aware_source_proxy(
     inst: &PluginInstanceConfig,
     global_proxy: Option<&str>,
 ) -> String {
-    let explicit = {
-        let p = yaml_extra_str(inst, "proxy_url");
-        if !p.is_empty() {
-            p
-        } else {
-            yaml_extra_str(inst, "proxy")
-        }
-    };
-    if !explicit.is_empty() {
-        if is_direct_proxy_override(&explicit) {
-            return "direct".to_owned();
-        }
-        return explicit;
-    }
-    let target_base_url = {
-        let b = inst.base_url.trim();
-        if !b.is_empty() {
-            b.to_owned()
-        } else {
-            let eb = yaml_extra_str(inst, "base_url");
-            if !eb.is_empty() {
-                eb
-            } else {
-                let eu = yaml_extra_str(inst, "url");
-                if !eu.is_empty() {
-                    eu
-                } else {
-                    let ea = yaml_extra_str(inst, "api_url");
-                    if !ea.is_empty() {
-                        ea
-                    } else {
-                        yaml_extra_str(inst, "custom_rss_url")
-                    }
-                }
-            }
-        }
-    };
-    if hexgate_core::is_private_or_local_url(&target_base_url) {
-        return "direct".to_owned();
-    }
-    global_proxy
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("")
-        .to_owned()
+    resolve_plugin_effective_proxy(inst, global_proxy).unwrap_or_default()
 }
 
-fn resolve_instance_target_base_url(
-    inst: &PluginInstanceConfig,
-    extra_map: &serde_json::Map<String, Value>,
-) -> String {
-    if !inst.base_url.trim().is_empty() {
-        return inst.base_url.trim().to_owned();
-    }
-    for key in ["base_url", "url", "api_url", "endpoint"] {
-        let val = json_map_trimmed_str(extra_map, key);
-        if !val.is_empty() {
-            return val;
-        }
-    }
-    String::new()
-}
-
-/// Unified external UDS plugin instance RPC config builder (aligned with Go
-/// `internal/server/plugin_api.go::toPluginRPCConfigWithSystem`):
+/// Unified external UDS plugin instance RPC config builder:
+/// - Applies uniformly to all plugin categories (storage, source, downloader).
 /// - Treats blank/whitespace `extra["proxy_url"]` / `extra["proxy"]` as unconfigured.
-/// - Only inherits `global_proxy` for `source` plugins when no explicit proxy is set and the
-///   target `base_url` (from `inst.base_url` or `extra["base_url"]`/`extra["url"]`/etc.) is NOT
-///   loopback/LAN/private.
-/// - Marks `extra["_proxy_source"]` as `"direct"` / `"instance"` / `"system"` aligned with Go.
+/// - Only injects `global_proxy` (`system.proxy`) when `inst.wants_system_proxy()` (`use_proxy: true`)
+///   is enabled and no explicit instance proxy is set.
+/// - Marks `extra["_proxy_source"]` as `"direct"` / `"instance"` / `"system"`.
 pub(crate) fn build_remote_plugin_instance_json(
     inst: &PluginInstanceConfig,
     id: &str,
     plugin_id: &str,
     global_proxy: &str,
-    plugin_category_hint: Option<&str>,
+    _plugin_category_hint: Option<&str>,
 ) -> Value {
     let mut extra_map = match serde_json::to_value(&inst.extra) {
         Ok(Value::Object(m)) => m,
         _ => serde_json::Map::new(),
     };
-    if is_source_plugin_for_proxy_inheritance(inst, plugin_id, plugin_category_hint) {
-        let raw_proxy = {
-            let p1 = json_map_trimmed_str(&extra_map, "proxy_url");
-            if !p1.is_empty() {
-                p1
-            } else {
-                json_map_trimmed_str(&extra_map, "proxy")
-            }
-        };
-        if is_direct_proxy_override(&raw_proxy) {
-            extra_map.insert("_proxy_source".to_owned(), Value::String("direct".to_owned()));
-        } else if !raw_proxy.is_empty() {
-            extra_map.insert(
-                "_proxy_source".to_owned(),
-                Value::String("instance".to_owned()),
-            );
+    let raw_proxy = {
+        let p1 = json_map_trimmed_str(&extra_map, "proxy_url");
+        if !p1.is_empty() {
+            p1
         } else {
-            let sp = global_proxy.trim();
-            let target_base_url = resolve_instance_target_base_url(inst, &extra_map);
-            if !sp.is_empty() && !is_private_or_local_base_url(&target_base_url) {
-                extra_map.insert("proxy_url".to_owned(), Value::String(sp.to_owned()));
-                extra_map.insert("_proxy_source".to_owned(), Value::String("system".to_owned()));
-            }
+            json_map_trimmed_str(&extra_map, "proxy")
+        }
+    };
+    if is_direct_proxy_override(&raw_proxy) {
+        extra_map.insert("_proxy_source".to_owned(), Value::String("direct".to_owned()));
+    } else if !raw_proxy.is_empty() {
+        extra_map.insert(
+            "_proxy_source".to_owned(),
+            Value::String("instance".to_owned()),
+        );
+    } else if inst.wants_system_proxy() {
+        let sp = global_proxy.trim();
+        if !sp.is_empty() {
+            extra_map.insert("proxy_url".to_owned(), Value::String(sp.to_owned()));
+            extra_map.insert("_proxy_source".to_owned(), Value::String("system".to_owned()));
         }
     }
     json!({
@@ -2808,6 +2743,7 @@ pub(crate) fn build_remote_plugin_instance_json(
         "root_path": inst.root_path,
         "stream_mode": inst.stream_mode,
         "insecure_tls": inst.insecure_tls,
+        "use_proxy": inst.use_proxy,
         "extra": Value::Object(extra_map),
     })
 }
@@ -2896,10 +2832,8 @@ impl AppState {
         let mut services = ServicesHub::new(store.clone(), pool115.clone(), drivers.clone());
         // Wave 13: Wire FileManagerService SQLite store for persistent remote_dir_cache / transfer_logs
         services.filemanager.set_store(store.clone());
-        // Wave 26 D2-P2-2: Wire initial system proxy onto FileManagerService
-        services
-            .filemanager
-            .set_system_proxy(Some(cfg.system.proxy.as_str()));
+        // System proxy defaults to TMDB-only; FileManager connects directly unless plugin opts in.
+        services.filemanager.set_system_proxy(None);
         if !cfg.emby.url.trim().is_empty() {
             services.segments = services.segments.with_emby_config(cfg.emby.clone());
         }
@@ -2912,12 +2846,8 @@ impl AppState {
         let runtime_tasks = TaskRuntimeRegistry::new();
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
-        let initial_proxy_str = cfg.system.proxy.trim().to_owned();
-        let initial_proxy_owned =
-            (!initial_proxy_str.is_empty()).then(|| initial_proxy_str.clone());
-
-        let strm = StrmGenerator::new(store.clone(), events.clone())
-            .with_system_proxy(initial_proxy_owned);
+        // System proxy defaults to TMDB-only; STRM metadata downloads stay direct.
+        let strm = StrmGenerator::new(store.clone(), events.clone()).with_system_proxy(None);
         strm.set_system_host(cfg.system.host.clone());
         let incremental = IncrementalSyncer::new(store.clone(), Arc::new(strm.clone()));
         let notifier = MediaServerNotifier::new();
@@ -3211,6 +3141,7 @@ impl AppState {
             payment_reconciler,
             organizer_cancels: Arc::new(DashMap::new()),
             pt_payload_tokens: Arc::new(DashMap::new()),
+            source_payload_tokens: Arc::new(DashMap::new()),
             scheduler_bridge: Arc::new(RwLock::new(None)),
             tg_history,
             non115_url_cache: Arc::new(DashMap::new()),
@@ -3547,13 +3478,15 @@ impl AppState {
         global_proxy: Option<&str>,
     ) -> String {
         let extra_val = serde_json::to_value(&inst.extra).unwrap_or(Value::Null);
+        let effective_proxy = resolve_plugin_effective_proxy(inst, global_proxy).unwrap_or_default();
         let payload = json!({
             "id": inst.id.trim(),
             "enabled": inst.enabled,
             "base_url": inst.base_url.trim(),
             "token": inst.token.trim(),
             "insecure_tls": inst.insecure_tls,
-            "global_proxy": global_proxy.map(str::trim).unwrap_or(""),
+            "use_proxy": inst.use_proxy,
+            "effective_proxy": effective_proxy,
             "extra": extra_val,
         });
         let mut canonical = String::new();
@@ -3578,19 +3511,7 @@ impl AppState {
             "tg".to_owned()
         };
 
-        let proxy_url = {
-            let p1 = yaml_extra_str(inst, "proxy_url");
-            if !p1.is_empty() {
-                p1
-            } else {
-                let p2 = yaml_extra_str(inst, "proxy");
-                if !p2.is_empty() {
-                    p2
-                } else {
-                    global_proxy.map(str::trim).unwrap_or("").to_owned()
-                }
-            }
-        };
+        let proxy_url = resolve_plugin_effective_proxy(inst, global_proxy).unwrap_or_default();
 
         let base_url = if !inst.base_url.trim().is_empty() {
             inst.base_url.clone()
@@ -3725,6 +3646,7 @@ impl AppState {
         global_proxy: Option<&str>,
     ) -> String {
         let extra_val = serde_json::to_value(&inst.extra).unwrap_or(Value::Null);
+        let effective_proxy = resolve_plugin_effective_proxy(inst, global_proxy).unwrap_or_default();
         let payload = json!({
             "id": inst.id.trim(),
             "enabled": inst.enabled,
@@ -3733,7 +3655,8 @@ impl AppState {
             "password": inst.password.trim(),
             "token": inst.token.trim(),
             "insecure_tls": inst.insecure_tls,
-            "global_proxy": global_proxy.map(str::trim).unwrap_or(""),
+            "use_proxy": inst.use_proxy,
+            "effective_proxy": effective_proxy,
             "extra": extra_val,
         });
         let mut canonical = String::new();
@@ -4415,6 +4338,84 @@ impl AppState {
         None
     }
 
+    /// Mint an ephemeral server-side source payload token carrying `(source_instance_id, external_id, download_url)`
+    /// for lazy-unlock sources (e.g. `hdhive`, `dian115`) as well as redacted PT links.
+    pub fn issue_source_payload_token(
+        &self,
+        source_instance_id: String,
+        external_id: String,
+        download_url: String,
+    ) -> String {
+        let src_id = source_instance_id.trim().to_owned();
+        let ext_id = external_id.trim().to_owned();
+        let dl_url = download_url.trim().to_owned();
+        if src_id.is_empty() && ext_id.is_empty() && dl_url.is_empty() {
+            return String::new();
+        }
+        let now = Instant::now();
+        if self.source_payload_tokens.len() >= PT_PAYLOAD_TOKEN_MAX_ENTRIES {
+            self.source_payload_tokens.retain(|_, (_, exp)| now < *exp);
+            if self.source_payload_tokens.len() >= PT_PAYLOAD_TOKEN_MAX_ENTRIES {
+                let to_drop: Vec<String> = self
+                    .source_payload_tokens
+                    .iter()
+                    .take((PT_PAYLOAD_TOKEN_MAX_ENTRIES / 2).max(1))
+                    .map(|e| e.key().clone())
+                    .collect();
+                for k in to_drop {
+                    self.source_payload_tokens.remove(&k);
+                }
+            }
+        }
+        let mut buf = [0u8; 16];
+        OsRng.fill_bytes(&mut buf);
+        let token = format!("{PT_PAYLOAD_TOKEN_PREFIX}{}", hex::encode(buf));
+        self.source_payload_tokens.insert(
+            token.clone(),
+            (
+                SourcePayloadTokenRef {
+                    source_instance_id: src_id,
+                    external_id: ext_id,
+                    download_url: dl_url,
+                },
+                now + PT_PAYLOAD_TOKEN_TTL,
+            ),
+        );
+        token
+    }
+
+    /// Resolve a source payload token into `(source_instance_id, external_id, download_url)`,
+    /// falling back to legacy `pt_payload_tokens` entries when present.
+    pub fn resolve_source_payload_token(&self, token: &str) -> Option<SourcePayloadTokenRef> {
+        let key = token.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let lookup_key = if key.starts_with(PT_PAYLOAD_TOKEN_PREFIX)
+            || self.source_payload_tokens.contains_key(key)
+            || self.pt_payload_tokens.contains_key(key)
+        {
+            key.to_owned()
+        } else {
+            format!("{PT_PAYLOAD_TOKEN_PREFIX}{key}")
+        };
+        let now = Instant::now();
+        if let Some(entry) = self.source_payload_tokens.get(&lookup_key)
+            && now < entry.value().1
+        {
+            return Some(entry.value().0.clone());
+        }
+        self.source_payload_tokens.remove(&lookup_key);
+        if let Some(url) = self.resolve_payload_token(&lookup_key) {
+            return Some(SourcePayloadTokenRef {
+                source_instance_id: String::new(),
+                external_id: String::new(),
+                download_url: url,
+            });
+        }
+        None
+    }
+
     /// Return a shared cached `Arc<TmdbClient>` when `organizer.tmdb_api_key` is configured,
     /// reusing the existing client whenever `TmdbClient::matches_config` holds and rebuilding on change.
     pub fn shared_tmdb_client(&self) -> Option<Arc<TmdbClient>> {
@@ -4455,22 +4456,18 @@ impl AppState {
         *self.tmdb_client.write() = Some(client);
     }
 
-    /// Return a shared cached `Arc<DoubanClient>`, reusing the existing client whenever
-    /// `DoubanClient::matches_config` holds and rebuilding only when `system.proxy` changes.
+    /// Return a shared cached `Arc<DoubanClient>`. Douban is a domestic service and does not
+    /// inherit global `system.proxy` (which defaults to TMDB only).
     pub fn shared_douban_client(&self) -> Arc<DoubanClient> {
-        let proxy = {
-            let cfg = self.config.read();
-            (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone())
-        };
         {
             let guard = self.douban_client.read();
             if let Some(ref cached) = *guard
-                && cached.matches_config(proxy.as_deref())
+                && cached.matches_config(None)
             {
                 return cached.clone();
             }
         }
-        let built = Arc::new(DoubanClient::with_proxy(proxy.as_deref()));
+        let built = Arc::new(DoubanClient::with_proxy(None));
         *self.douban_client.write() = Some(built.clone());
         built
     }
@@ -4493,11 +4490,9 @@ impl AppState {
         )
     }
 
-    /// Build a configured `DoubanClient` honoring `system.proxy`.
+    /// Build a configured `DoubanClient` (direct, does not inherit `system.proxy`).
     pub fn douban_client(&self) -> DoubanClient {
-        let cfg = self.config.read();
-        let proxy = (!cfg.system.proxy.trim().is_empty()).then_some(cfg.system.proxy.as_str());
-        DoubanClient::with_proxy(proxy)
+        DoubanClient::with_proxy(None)
     }
 
     /// Reconcile binding generations across `"115:global"`, every configured 115 main/guest/open/plugin
@@ -5043,9 +5038,7 @@ impl AppState {
 
         if !already_synced_by_persist {
             self.strm.set_system_host(new_cfg.system.host.clone());
-            let new_proxy =
-                (!new_cfg.system.proxy.trim().is_empty()).then(|| new_cfg.system.proxy.trim().to_owned());
-            self.strm.set_system_proxy(new_proxy);
+            self.strm.set_system_proxy(None);
             if new_cfg.emby.url.trim().is_empty() {
                 self.services.segments.clear_emby_config();
             } else {
@@ -5145,9 +5138,9 @@ impl AppState {
             self.budgets.set_daily_budget(&quota_key, eff_budget);
         }
 
-        // Keep STRM generator system host & proxy, plugin installer live proxy, playback guards & metadata clients synchronized
+        // Keep STRM generator system host, plugin installer opt-in proxy, playback guards & metadata clients synchronized
         self.strm.set_system_host(cfg.system.host.clone());
-        self.strm.set_system_proxy(proxy.clone());
+        self.strm.set_system_proxy(None);
         self.plugin_installer.set_default_proxy_url(proxy.clone());
         self.read_slot_guard.set_max_slots(cfg.cookies.max_read_slots);
         self.services.playbackstate.configure_detail_preheat(
@@ -5277,8 +5270,13 @@ impl AppState {
         // Wave 20 D6-P2-2: Hot-reload upload concurrency limit immediately
         self.upload.set_concurrency(cfg.upload.concurrency.max(1));
 
-        // Wave 13 + Wave 17: Sync Go notification config, Rust channels & live proxy on NotificationService
-        self.services.notifications.set_proxy(&cfg.system.proxy);
+        // Sync Go notification config, Rust channels & opt-in system proxy on NotificationService
+        let notify_proxy = if cfg.notification.use_proxy || cfg.notifications.use_proxy {
+            cfg.system.proxy.as_str()
+        } else {
+            ""
+        };
+        self.services.notifications.set_proxy(notify_proxy);
         self.services
             .notifications
             .set_go_config(cfg.notification.clone());
@@ -5323,8 +5321,7 @@ impl AppState {
             .monitor
             .update_emby_config(Some(cfg.emby.clone()));
 
-        // IP Location (Wave 20 D6-P2-2: honor per-service proxy_url/proxy override, fallback to
-        // system.proxy, and explicitly clear proxy when both are empty so stale proxy never lingers)
+        // IP Location: honor explicit extra proxy_url/proxy override, or opt-in `use_proxy`
         let ip_proxy = ["proxy_url", "proxy"]
             .into_iter()
             .find_map(|k| {
@@ -5335,25 +5332,24 @@ impl AppState {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
-            .or(proxy);
+            .or_else(|| cfg.ip_location.use_proxy.then_some(proxy).flatten());
         self.services
             .iplocation
             .update_config_with_proxy(cfg.ip_location.clone(), ip_proxy);
 
-        // Media Segments (clear Emby config if URL removed, else hot-reload)
+        // Media Segments (clear Emby config if URL removed, else hot-reload; opt-in `use_proxy`)
         if cfg.emby.url.trim().is_empty() {
             self.services.segments.clear_emby_config();
         } else {
             self.services.segments.update_emby_config(cfg.emby.clone());
         }
+        let seg_proxy = cfg.emby.media_segments.use_proxy.then_some(proxy).flatten();
         self.services
             .segments
-            .update_config(cfg.emby.media_segments.clone(), proxy);
+            .update_config(cfg.emby.media_segments.clone(), seg_proxy);
 
-        // File Manager system proxy & local roots (Wave 26 D2-P2-2)
-        self.services
-            .filemanager
-            .set_system_proxy(Some(cfg.system.proxy.as_str()));
+        // File Manager stays direct (system proxy defaults to TMDB-only)
+        self.services.filemanager.set_system_proxy(None);
         if let Err(e) = self
             .services
             .filemanager
@@ -5400,19 +5396,8 @@ impl AppState {
         let extra_u64 = |key: &str, default: u64| -> u64 { yaml_extra_u64(inst, key, default) };
         let extra_vec_str = |key: &str| -> Vec<String> { yaml_extra_list_delimited(inst, key) };
 
-        let effective_proxy = {
-            let p = extra_str("proxy_url");
-            if !p.is_empty() {
-                p
-            } else {
-                let p2 = extra_str("proxy");
-                if !p2.is_empty() {
-                    p2
-                } else {
-                    global_proxy.unwrap_or("").to_owned()
-                }
-            }
-        };
+        let plugin_proxy = resolve_plugin_effective_proxy(inst, global_proxy);
+        let plugin_proxy_opt = plugin_proxy.as_deref();
 
         let effective_insecure_tls = inst.insecure_tls || extra_bool("insecure_tls", false);
         let mode = inst.stream_mode.trim().to_ascii_lowercase();
@@ -5485,21 +5470,14 @@ impl AppState {
             }
         }
 
-        // 1. Storage drivers (all 6 cloud drivers built via Stage 2B `::from_plugin_instance(...)`
-        //    so `extra.access_token`, `root_path`, `insecure_tls`, and `system.proxy` fallback are
-        //    consistently honored). For `webdav` and `openlist`/`alist`, skip `system.proxy`
-        //    fallback on loopback/LAN/private base URLs (and on explicit `direct`/`none`/`off`)
-        //    so a global proxy never breaks local NAS connections.
-        let effective_proxy_opt =
-            (!effective_proxy.is_empty()).then_some(effective_proxy.as_str());
-        let local_aware_proxy = resolve_local_aware_storage_proxy(inst, global_proxy);
-        let local_aware_proxy_opt = local_aware_proxy.as_deref();
-
+        // 1. Storage drivers (all 6 cloud drivers built via Stage 2B `::from_plugin_instance(...)`,
+        //    defaulting to direct and routing through `system.proxy` only when `inst.use_proxy`
+        //    is enabled or an explicit instance `proxy_url` is set).
         match kind.as_str() {
             "webdav" if !inst.base_url.trim().is_empty() => {
                 let drv = Arc::new(WebDavDriver::new_with_config(
                     WebDavConfig::from_plugin_instance(inst)
-                        .with_proxy_fallback(local_aware_proxy_opt),
+                        .with_proxy_fallback(plugin_proxy_opt),
                 ));
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
@@ -5520,7 +5498,7 @@ impl AppState {
             "openlist" | "alist" if !inst.base_url.trim().is_empty() => {
                 let drv = Arc::new(OpenListDriver::new_with_config(
                     OpenListConfig::from_plugin_instance(inst)
-                        .with_proxy_fallback(local_aware_proxy_opt),
+                        .with_proxy_fallback(plugin_proxy_opt),
                 ));
                 if !mode.is_empty() {
                     self.plugin_stream_modes.insert(id.to_owned(), mode.clone());
@@ -5544,19 +5522,19 @@ impl AppState {
         let maybe_driver: Option<Arc<dyn StorageDriver>> = match kind.as_str() {
             "alipan" | "aliyun" => Some(Arc::new(AlipanDriver::new_with_config(
                 AlipanConfig::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
-                    .with_proxy_fallback(effective_proxy_opt),
+                    .with_proxy_fallback(plugin_proxy_opt),
             ))),
             "123pan" | "pan123" => Some(Arc::new(Pan123Driver::new_with_config(
                 Pan123Config::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
-                    .with_proxy_fallback(effective_proxy_opt),
+                    .with_proxy_fallback(plugin_proxy_opt),
             ))),
             "cloud189" | "189" => Some(Arc::new(Cloud189Driver::new_with_config(
                 Cloud189Config::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
-                    .with_proxy_fallback(effective_proxy_opt),
+                    .with_proxy_fallback(plugin_proxy_opt),
             ))),
             "guangya" | "guangyapan" => Some(Arc::new(GuangyaDriver::new_with_config(
                 GuangyaConfig::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
-                    .with_proxy_fallback(effective_proxy_opt),
+                    .with_proxy_fallback(plugin_proxy_opt),
             ))),
             "local" | "localfs" => {
                 let root = if !inst.base_url.trim().is_empty() {
@@ -5849,7 +5827,7 @@ impl AppState {
             return;
         }
 
-        // 3. Downloaders (qBittorrent / Transmission with defaults & insecure_tls)
+        // 3. Downloaders (qBittorrent / Transmission with defaults, insecure_tls & opt-in proxy)
         let maybe_dl: Option<Arc<dyn DownloaderClient>> = match kind.as_str() {
             "qbittorrent" | "qb" if !inst.base_url.trim().is_empty() => {
                 Some(Arc::new(
@@ -5858,13 +5836,15 @@ impl AppState {
                             extra_str("default_save_path"),
                             extra_str("default_category"),
                             inst.insecure_tls,
-                        ),
+                        )
+                        .with_proxy(plugin_proxy_opt),
                 ))
             }
             "transmission" | "tr" if !inst.base_url.trim().is_empty() => {
                 Some(Arc::new(
                     TransmissionClient::new(id, &inst.base_url, &inst.username, &inst.password)
-                        .with_defaults(extra_str("default_save_path"), inst.insecure_tls),
+                        .with_defaults(extra_str("default_save_path"), inst.insecure_tls)
+                        .with_proxy(plugin_proxy_opt),
                 ))
             }
             _ => None,
@@ -6893,9 +6873,19 @@ mod tests {
         let fp2 = AppState::tg_instance_fingerprint(&inst_a_clone, None);
         assert_eq!(fp1.len(), 64);
         assert_eq!(fp1, fp2);
-        assert_ne!(
+        // With use_proxy=false, global system.proxy changes do NOT alter TG fingerprint
+        assert_eq!(
             fp1,
             AppState::tg_instance_fingerprint(&inst_a, Some("http://127.0.0.1:7890"))
+        );
+        // With use_proxy=true, global system.proxy changes DO alter TG fingerprint
+        let inst_a_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..inst_a.clone()
+        };
+        assert_ne!(
+            AppState::tg_instance_fingerprint(&inst_a_proxied, None),
+            AppState::tg_instance_fingerprint(&inst_a_proxied, Some("http://127.0.0.1:7890"))
         );
 
         // 2. build_tg_channel_source extracts Chinese-comma channels + explicit 0 sync interval vs default 180
@@ -7994,6 +7984,7 @@ mod tests {
         let old_cfg = state.config_snapshot();
         let mut next_cfg = old_cfg.clone();
         next_cfg.system.proxy = "http://127.0.0.1:7890".into();
+        next_cfg.notification.use_proxy = true;
 
         // Calling persist_config followed immediately by after_config_saved for the same config
         // MUST execute sync_runtime_from_config and the reload hook strictly ONCE (not twice!).
@@ -8008,11 +7999,11 @@ mod tests {
             "http://127.0.0.1:7890"
         );
 
-        // Standalone after_config_saved (without preceding persist_config) still syncs once
-        let mut cleared_cfg = next_cfg.clone();
-        cleared_cfg.system.proxy.clear();
-        state.save_config_locked(cleared_cfg.clone()).unwrap();
-        state.after_config_saved(&next_cfg, &cleared_cfg).await;
+        // Disabling notification.use_proxy clears notifications.proxy_url even while system.proxy stays set
+        let mut opt_out_cfg = next_cfg.clone();
+        opt_out_cfg.notification.use_proxy = false;
+        state.save_config_locked(opt_out_cfg.clone()).unwrap();
+        state.after_config_saved(&next_cfg, &opt_out_cfg).await;
 
         assert_eq!(state.runtime_sync_count(), before_sync + 2);
         assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
@@ -8250,6 +8241,7 @@ mod tests {
                     plugin_type: "webdav".into(),
                     name: "DAV Sys Proxy".into(),
                     enabled: true,
+                    use_proxy: true,
                     base_url: "http://webdav-sys-proxy.invalid/dav".into(),
                     ..Default::default()
                 },
@@ -8546,11 +8538,12 @@ mod tests {
 
         let mock_url = format!("http://{addr}/router/rest");
 
-        // 1. Hot-reload upload concurrency to 6 and configure an unreachable system proxy
+        // 1. Hot-reload upload concurrency to 6 and configure an unreachable system proxy with ip_location.use_proxy=true
         {
             let mut cfg = state.config.write();
             cfg.upload.concurrency = 6;
             cfg.system.proxy = "http://127.0.0.1:1".into();
+            cfg.ip_location.use_proxy = true;
             cfg.ip_location.timeout_seconds = 2;
             cfg.ip_location.iphiofd_url = mock_url.clone();
         }
@@ -8874,7 +8867,8 @@ mod tests {
     fn wave21_b2_d4_p2_1_remote_plugin_instance_proxy_inheritance_and_private_url_exclusion() {
         let sys_proxy = "http://127.0.0.1:7890";
 
-        // 1. Source plugin with empty-string `proxy_url: ""` inherits system.proxy & sets _proxy_source=system
+        // 1. Source plugin with empty-string `proxy_url: ""` stays direct when use_proxy=false,
+        //    and inherits system.proxy & sets _proxy_source=system when use_proxy=true
         let mut extra_blank = BTreeMap::new();
         extra_blank.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
         let inst_blank = PluginInstanceConfig {
@@ -8887,8 +8881,22 @@ mod tests {
             extra: extra_blank,
             ..Default::default()
         };
-        let cfg_blank =
+        let cfg_blank_default =
             build_remote_plugin_instance_json(&inst_blank, "pt-1", "pt", sys_proxy, Some("source"));
+        assert_eq!(cfg_blank_default["extra"]["proxy_url"], "");
+        assert!(cfg_blank_default["extra"].get("_proxy_source").is_none());
+
+        let inst_blank_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..inst_blank
+        };
+        let cfg_blank = build_remote_plugin_instance_json(
+            &inst_blank_proxied,
+            "pt-1",
+            "pt",
+            sys_proxy,
+            Some("source"),
+        );
         assert_eq!(cfg_blank["extra"]["proxy_url"], sys_proxy);
         assert_eq!(cfg_blank["extra"]["_proxy_source"], "system");
 
@@ -9190,7 +9198,8 @@ UnixServer(sock, Handler).serve_forever()
             );
         }
 
-        // Public URL falls back to system.proxy; explicit direct/none/off stays direct
+        // Public URL defaults to direct (None) when use_proxy is false;
+        // when use_proxy is true it falls back to system.proxy; explicit direct/none/off stays direct even with use_proxy=true
         let pub_inst = PluginInstanceConfig {
             id: "pub-openlist".into(),
             plugin_type: "openlist".into(),
@@ -9200,9 +9209,18 @@ UnixServer(sock, Handler).serve_forever()
             ..Default::default()
         };
         assert_eq!(
-            resolve_local_aware_storage_proxy(&pub_inst, Some(sys_proxy)).as_deref(),
+            resolve_local_aware_storage_proxy(&pub_inst, Some(sys_proxy)),
+            None,
+            "public openlist must default to direct when use_proxy=false"
+        );
+        let pub_inst_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..pub_inst.clone()
+        };
+        assert_eq!(
+            resolve_local_aware_storage_proxy(&pub_inst_proxied, Some(sys_proxy)).as_deref(),
             Some(sys_proxy),
-            "public openlist must fall back to system.proxy"
+            "public openlist with use_proxy=true must route through system.proxy"
         );
         for direct_val in ["direct", "none", "OFF"] {
             let mut extra = BTreeMap::new();
@@ -9215,6 +9233,7 @@ UnixServer(sock, Handler).serve_forever()
                 plugin_type: "openlist".into(),
                 category: "storage".into(),
                 enabled: true,
+                use_proxy: true,
                 base_url: "https://openlist.example.com".into(),
                 extra,
                 ..Default::default()
@@ -9308,6 +9327,7 @@ UnixServer(sock, Handler).serve_forever()
                     plugin_type: "openlist".into(),
                     category: "storage".into(),
                     enabled: true,
+                    use_proxy: true,
                     base_url: "https://openlist.example.com".into(),
                     token: "static-token".into(),
                     ..Default::default()
@@ -9931,7 +9951,8 @@ UnixServer(sock, Handler).serve_forever()
             Some("http://127.0.0.1:9999")
         );
 
-        // Public URL without global proxy returns None
+        // Public URL without use_proxy returns None even when global proxy is configured;
+        // opting in via use_proxy=true resolves to global proxy.
         let pub_inst = PluginInstanceConfig {
             id: "pub-dav".into(),
             plugin_type: "webdav".into(),
@@ -9941,6 +9962,19 @@ UnixServer(sock, Handler).serve_forever()
             ..Default::default()
         };
         assert_eq!(resolve_local_aware_storage_proxy(&pub_inst, None), None);
+        assert_eq!(
+            resolve_local_aware_storage_proxy(&pub_inst, Some("http://127.0.0.1:7890")),
+            None
+        );
+        let pub_inst_opt_in = PluginInstanceConfig {
+            use_proxy: true,
+            ..pub_inst
+        };
+        assert_eq!(
+            resolve_local_aware_storage_proxy(&pub_inst_opt_in, Some("http://127.0.0.1:7890"))
+                .as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
     }
 
     #[tokio::test]
@@ -10205,24 +10239,18 @@ UnixServer(sock, Handler).serve_forever()
         let db = Database::open_in_memory().await.unwrap();
         let state = AppState::initialize(cfg_path, db).await.unwrap();
 
-        // 1. Initial proxy loaded on AppState::initialize via `.with_system_proxy(...)`
-        assert_eq!(
-            state.strm.system_proxy().as_deref(),
-            Some("http://127.0.0.1:7890")
-        );
+        // 1. system.proxy is TMDB-only by default: STRM generator stays direct (None)
+        assert_eq!(state.strm.system_proxy(), None);
 
-        // 2. Hot-update to a new proxy via sync_runtime_from_config
+        // 2. Hot-updating system.proxy keeps STRM direct (None)
         {
             let mut cfg = state.config.write();
             cfg.system.proxy = "  http://127.0.0.1:10809  ".into();
         }
         state.sync_runtime_from_config().unwrap();
-        assert_eq!(
-            state.strm.system_proxy().as_deref(),
-            Some("http://127.0.0.1:10809")
-        );
+        assert_eq!(state.strm.system_proxy(), None);
 
-        // 3. Clearing system.proxy (whitespace/empty) resets state.strm.system_proxy() to None
+        // 3. Clearing system.proxy still keeps state.strm.system_proxy() as None
         {
             let mut cfg = state.config.write();
             cfg.system.proxy = "   ".into();
@@ -10300,7 +10328,8 @@ UnixServer(sock, Handler).serve_forever()
                 let mut cfg = state.config.write();
                 cfg.system.proxy = "http://127.0.0.1:7890".into();
             }
-            let inst = PluginInstanceConfig {
+            // Default use_proxy=false: stopped external source plugin stays direct (no proxy_url injected)
+            let inst_default = PluginInstanceConfig {
                 id: "inst-customext-1".into(),
                 name: "CustomExt".into(),
                 plugin_type: "customext".into(),
@@ -10309,13 +10338,32 @@ UnixServer(sock, Handler).serve_forever()
                 base_url: "https://indexer.example.org".into(),
                 ..Default::default()
             };
-            let payload =
-                state.build_remote_plugin_instance_config_json(&inst, &inst.id, "customext");
+            let payload_default = state.build_remote_plugin_instance_config_json(
+                &inst_default,
+                &inst_default.id,
+                "customext",
+            );
+            assert!(
+                payload_default["extra"].get("proxy_url").is_none(),
+                "external plugin with use_proxy=false must default to direct, got: {payload_default}"
+            );
+
+            // Opt-in use_proxy=true: stopped/crashed external source plugin receives system.proxy
+            let inst_proxied = PluginInstanceConfig {
+                use_proxy: true,
+                ..inst_default
+            };
+            let payload = state.build_remote_plugin_instance_config_json(
+                &inst_proxied,
+                &inst_proxied.id,
+                "customext",
+            );
             assert_eq!(
                 payload["extra"]["proxy_url"].as_str(),
                 Some("http://127.0.0.1:7890"),
-                "stopped/crashed external source plugin must still inherit system.proxy via resolve_external_category, got: {payload}"
+                "stopped/crashed external source plugin with use_proxy=true must inherit system.proxy, got: {payload}"
             );
+            assert_eq!(payload["use_proxy"], serde_json::json!(true));
         }
     }
 
@@ -10517,7 +10565,8 @@ UnixServer(sock, Handler).serve_forever()
             "http://127.0.0.1:9999"
         );
 
-        // 3. Public source without explicit proxy inherits global `system.proxy`; explicit direct overrides it.
+        // 3. Public source defaults to direct ("") when use_proxy=false;
+        //    with use_proxy=true it inherits global `system.proxy`; explicit direct overrides even use_proxy=true.
         let public_pt = PluginInstanceConfig {
             id: "pt-public".into(),
             plugin_type: "pt".into(),
@@ -10528,9 +10577,18 @@ UnixServer(sock, Handler).serve_forever()
         };
         assert_eq!(
             resolve_local_aware_source_proxy(&public_pt, global_proxy),
-            "http://127.0.0.1:7890"
+            ""
         );
         assert_eq!(resolve_local_aware_source_proxy(&public_pt, None), "");
+
+        let public_pt_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..public_pt.clone()
+        };
+        assert_eq!(
+            resolve_local_aware_source_proxy(&public_pt_proxied, global_proxy),
+            "http://127.0.0.1:7890"
+        );
 
         let mut direct_extra = BTreeMap::new();
         direct_extra.insert(
@@ -10538,6 +10596,7 @@ UnixServer(sock, Handler).serve_forever()
             serde_yaml_ng::Value::String("off".into()),
         );
         let public_direct = PluginInstanceConfig {
+            use_proxy: true,
             extra: direct_extra,
             ..public_pt
         };
@@ -10547,8 +10606,9 @@ UnixServer(sock, Handler).serve_forever()
         );
 
         // 4. End-to-end `sync_runtime_from_config` with a malformed global proxy sentinel:
-        //    local pansou/torznab/pt/anime receive `"direct"` and register cleanly, while a public
-        //    pansou inherits the malformed global proxy and fails initialization.
+        //    local sources and default public sources (use_proxy=false) bypass malformed system.proxy
+        //    and register cleanly, while a public pansou with use_proxy=true inherits the malformed
+        //    global proxy and fails initialization.
         let base_tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
         std::fs::create_dir_all(&base_tmp).unwrap();
         let base_tmp = std::fs::canonicalize(&base_tmp).unwrap();
@@ -10571,11 +10631,20 @@ UnixServer(sock, Handler).serve_forever()
             extra: pt_extra,
             ..local_pt
         };
-        let public_pansou = PluginInstanceConfig {
+        let public_pansou_default = PluginInstanceConfig {
+            id: "pansou-public-direct".into(),
+            plugin_type: "pansou".into(),
+            category: "source".into(),
+            enabled: true,
+            base_url: "https://pansou.example.com".into(),
+            ..Default::default()
+        };
+        let public_pansou_proxied = PluginInstanceConfig {
             id: "pansou-public-fail".into(),
             plugin_type: "pansou".into(),
             category: "source".into(),
             enabled: true,
+            use_proxy: true,
             base_url: "https://pansou.example.com".into(),
             ..Default::default()
         };
@@ -10595,7 +10664,8 @@ UnixServer(sock, Handler).serve_forever()
                     ..Default::default()
                 },
                 local_anime,
-                public_pansou,
+                public_pansou_default,
+                public_pansou_proxied,
             ];
         }
         state.sync_runtime_from_config().unwrap();
@@ -10617,8 +10687,12 @@ UnixServer(sock, Handler).serve_forever()
             "Docker anime instance must bypass malformed system.proxy via direct"
         );
         assert!(
+            state.sources.contains_key("pansou-public-direct"),
+            "public pansou instance with use_proxy=false must default to direct and register cleanly"
+        );
+        assert!(
             !state.sources.contains_key("pansou-public-fail"),
-            "public pansou instance must inherit system.proxy (failing on sentinel)"
+            "public pansou instance with use_proxy=true must inherit system.proxy (failing on sentinel)"
         );
     }
 
@@ -10717,5 +10791,71 @@ UnixServer(sock, Handler).serve_forever()
             .expect("115 pooled driver must reach endpoint directly bypassing dead system.proxy");
         assert_eq!(user.user_name, "DirectUser");
         srv.abort();
+    }
+
+    #[test]
+    fn system_proxy_defaults_to_tmdb_only_and_opt_in_switches_work() {
+        // 1. Default config has use_proxy=false for all optional modules
+        let cfg = HexgateConfig::default();
+        assert!(!cfg.notification.use_proxy);
+        assert!(!cfg.notifications.use_proxy);
+        assert!(!cfg.emby.media_segments.use_proxy);
+        assert!(!cfg.ip_location.use_proxy);
+        assert!(!cfg.pt_cookie_sync.cookiecloud_use_proxy);
+
+        // 2. PluginInstanceConfig::wants_system_proxy honors top-level use_proxy and extra["use_proxy"]
+        let mut inst = PluginInstanceConfig {
+            id: "dl-qb".into(),
+            plugin_type: "qbittorrent".into(),
+            category: "downloader".into(),
+            base_url: "https://qb.example.com".into(),
+            ..Default::default()
+        };
+        assert!(!inst.wants_system_proxy());
+        assert_eq!(
+            resolve_plugin_effective_proxy(&inst, Some("http://127.0.0.1:7890")),
+            None
+        );
+
+        inst.use_proxy = true;
+        assert!(inst.wants_system_proxy());
+        assert_eq!(
+            resolve_plugin_effective_proxy(&inst, Some("http://127.0.0.1:7890")).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        inst.use_proxy = false;
+        inst.extra
+            .insert("use_proxy".into(), serde_yaml_ng::Value::Bool(true));
+        assert!(inst.wants_system_proxy());
+        assert_eq!(
+            resolve_plugin_effective_proxy(&inst, Some("http://127.0.0.1:7890")).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // Explicit proxy_url overrides use_proxy=true
+        inst.extra.insert(
+            "proxy_url".into(),
+            serde_yaml_ng::Value::String("http://10.0.0.5:8080".into()),
+        );
+        assert_eq!(
+            resolve_plugin_effective_proxy(&inst, Some("http://127.0.0.1:7890")).as_deref(),
+            Some("http://10.0.0.5:8080")
+        );
+
+        // 3. Downloaders support `.with_proxy(...)` cleanly (direct vs opt-in proxy)
+        use hexgate_sources::DownloaderClient as _;
+        let qb =
+            hexgate_sources::QBittorrentClient::new("qb-test", "https://qb.example.com", "u", "p")
+                .with_proxy(Some("http://127.0.0.1:7890"));
+        assert_eq!(qb.id(), "qb-test");
+        let tr = hexgate_sources::TransmissionClient::new(
+            "tr-test",
+            "https://tr.example.com",
+            "u",
+            "p",
+        )
+        .with_proxy(Some("http://127.0.0.1:7890"));
+        assert_eq!(tr.id(), "tr-test");
     }
 }

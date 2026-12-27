@@ -17,6 +17,7 @@ export type SourceEditorDraft = {
   editingId: string
   name: string
   enabled: boolean
+  useProxy: boolean
   minInterval: string
   jitterRatio: string
   fieldValues: Record<string, string | number | boolean>
@@ -34,6 +35,7 @@ export const TOP_LEVEL_FIELDS = new Set([
   "root_path",
   "stream_mode",
   "insecure_tls",
+  "use_proxy",
 ])
 
 // Fields shown on the first screen of the SlidePanel drawer for built-in source plugin types
@@ -235,6 +237,7 @@ export function buildCreateDraft(plugin: PluginDescriptor): SourceEditorDraft {
     editingId: "",
     name: `${plugin.manifest.display_name}`,
     enabled: true,
+    useProxy: false,
     minInterval: String(plugin.manifest.default_policy?.min_interval_sec ?? 1.5),
     jitterRatio: String(plugin.manifest.default_policy?.jitter_ratio ?? 0.2),
     fieldValues: buildDefaultFieldValues(plugin),
@@ -255,6 +258,7 @@ export function buildEditDraft(inst: PluginInstance, plugins: PluginDescriptor[]
     else if (f.key === "root_path") vals[f.key] = inst.root_path || ""
     else if (f.key === "stream_mode") vals[f.key] = inst.stream_mode || ""
     else if (f.key === "insecure_tls") vals[f.key] = Boolean(inst.insecure_tls)
+    else if (f.key === "use_proxy") vals[f.key] = Boolean(inst.use_proxy)
     else {
       const raw = inst.extra?.[f.key]
       vals[f.key] = raw !== undefined ? (raw as string | number | boolean) : (f.default ?? "")
@@ -265,6 +269,7 @@ export function buildEditDraft(inst: PluginInstance, plugins: PluginDescriptor[]
     editingId: inst.id,
     name: inst.name,
     enabled: inst.enabled,
+    useProxy: Boolean(inst.use_proxy),
     minInterval: String(inst.host_policy?.min_interval_sec ?? plug?.manifest.default_policy?.min_interval_sec ?? 1.5),
     jitterRatio: String(inst.host_policy?.jitter_ratio ?? plug?.manifest.default_policy?.jitter_ratio ?? 0.2),
     fieldValues: vals,
@@ -286,6 +291,7 @@ export function buildPTSitePresetDraft(site: PTSiteCatalogItem, ptPlugin: Plugin
     editingId: "",
     name: site.name || site.id,
     enabled: true,
+    useProxy: false,
     minInterval: String(site.min_interval_sec ?? ptPlugin.manifest.default_policy?.min_interval_sec ?? 3),
     jitterRatio: String(ptPlugin.manifest.default_policy?.jitter_ratio ?? 0.25),
     fieldValues: defaults,
@@ -306,6 +312,7 @@ export function buildCustomAdapterDraft(adapter: CustomPTAdapterView, ptPlugin: 
     editingId: "",
     name: adapter.name || adapter.id,
     enabled: true,
+    useProxy: false,
     minInterval: String(ptPlugin.manifest.default_policy?.min_interval_sec ?? 3),
     jitterRatio: String(ptPlugin.manifest.default_policy?.jitter_ratio ?? 0.25),
     fieldValues: defaults,

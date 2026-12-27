@@ -64,6 +64,7 @@ export interface PluginInstance {
   token?: string
   stream_mode?: string
   insecure_tls?: boolean
+  use_proxy?: boolean
   extra?: Record<string, unknown>
   host_policy?: PluginHostPolicy
 }
@@ -339,6 +340,7 @@ export interface IPLocationConfig {
   use_geocache: boolean
   timeout: number
   cache_ttl: number
+  use_proxy?: boolean
 }
 
 export interface EmbyMediaSegmentsConfig {
@@ -349,6 +351,7 @@ export interface EmbyMediaSegmentsConfig {
   todb_base_url: string
   todb_api_key: string
   merge_chapters: boolean
+  use_proxy?: boolean
 }
 
 export interface ConfigData {
@@ -441,6 +444,7 @@ export interface ConfigData {
   profile: ProfileData
   notification: {
     enabled: boolean
+    use_proxy?: boolean
     type: string
     events: string[]
     barks: BarkNotification[]
@@ -645,6 +649,7 @@ export const defaultConfig: ConfigData = {
       todb_base_url: "https://api.theintrodb.org",
       todb_api_key: "",
       merge_chapters: true,
+      use_proxy: false,
     },
   },
   emby_monitor: {
@@ -671,6 +676,7 @@ export const defaultConfig: ConfigData = {
     use_geocache: false,
     timeout: 10,
     cache_ttl: 86400,
+    use_proxy: false,
   },
   strm: {
     tasks: [],
@@ -719,6 +725,7 @@ export const defaultConfig: ConfigData = {
   },
   notification: {
     enabled: false,
+    use_proxy: false,
     type: "all",
     events: ["playback", "strm", "organizer", "upload", "account", "emby", "system"],
     barks: [],
@@ -792,6 +799,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
           token: inst.token ?? "",
           stream_mode: inst.stream_mode ?? "auto",
           insecure_tls: Boolean(inst.insecure_tls),
+          use_proxy: Boolean(inst.use_proxy),
           extra: inst.extra ?? {},
           host_policy: {
             ...defaultPluginHostPolicy,
@@ -835,6 +843,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
         todb_base_url: data?.emby?.media_segments?.todb_base_url ?? defaultConfig.emby.media_segments.todb_base_url,
         todb_api_key: data?.emby?.media_segments?.todb_api_key ?? defaultConfig.emby.media_segments.todb_api_key,
         merge_chapters: data?.emby?.media_segments?.merge_chapters ?? defaultConfig.emby.media_segments.merge_chapters,
+        use_proxy: Boolean(data?.emby?.media_segments?.use_proxy),
       },
     },
     emby_monitor: {
@@ -863,6 +872,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
       use_geocache: data?.ip_location?.use_geocache ?? defaultConfig.ip_location.use_geocache,
       timeout: data?.ip_location?.timeout ?? defaultConfig.ip_location.timeout,
       cache_ttl: data?.ip_location?.cache_ttl ?? defaultConfig.ip_location.cache_ttl,
+      use_proxy: Boolean(data?.ip_location?.use_proxy),
     },
     strm: {
       ...((data?.strm ?? {}) as Record<string, unknown>),
@@ -941,6 +951,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
     },
     notification: {
       enabled: data?.notification?.enabled ?? defaultConfig.notification.enabled,
+      use_proxy: Boolean(data?.notification?.use_proxy),
       type: data?.notification?.type ?? defaultConfig.notification.type,
       events: data?.notification?.events ?? defaultConfig.notification.events,
       barks: mergeBarkNotifications(data?.notification),

@@ -7618,6 +7618,7 @@ fn segment_config_view(cfg: &hexgate_core::MediaSegmentsConfig) -> Value {
         "todb_base_url": cfg.effective_theintrodb_base_url(),
         "todb_api_key_set": !cfg.todb_api_key.trim().is_empty(),
         "merge_chapters": cfg.enabled && cfg.merge_chapters,
+        "use_proxy": cfg.use_proxy,
     })
 }
 
@@ -7659,6 +7660,7 @@ struct SegmentConfigPatchReq {
     todb_base_url: Option<String>,
     todb_api_key: Option<String>,
     merge_chapters: Option<bool>,
+    use_proxy: Option<bool>,
 }
 
 async fn emby_segments_config_put(
@@ -7690,6 +7692,9 @@ async fn emby_segments_config_put(
     }
     if let Some(v) = req.merge_chapters {
         next.emby.media_segments.merge_chapters = v;
+    }
+    if let Some(v) = req.use_proxy {
+        next.emby.media_segments.use_proxy = v;
     }
     let view = segment_config_view(&next.emby.media_segments);
     match state.persist_config(None, next) {

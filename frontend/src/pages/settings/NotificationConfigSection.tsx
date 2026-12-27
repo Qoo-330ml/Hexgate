@@ -284,6 +284,17 @@ export function NotificationConfigSection({
           onChange={events => updateConfig(["notification", "events"], events)}
         />
 
+        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-border/75 bg-secondary/30 p-3.5 sm:p-4">
+          <div className="min-w-0 flex-1">
+            <h4 className="text-sm font-medium">通知请求使用系统代理</h4>
+            <p className="mt-0.5 text-xs text-muted-foreground">默认直连；开启后 Bark、Webhook、Server 酱与企业微信请求走「系统设置 → 出站 HTTP 代理」</p>
+          </div>
+          <Switch
+            checked={Boolean(config.notification.use_proxy)}
+            onCheckedChange={v => updateConfig(["notification", "use_proxy"], v)}
+          />
+        </label>
+
         <div className="rounded-xl border border-border/75 bg-secondary/30 p-3.5 sm:p-4">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">

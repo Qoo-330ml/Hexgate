@@ -140,6 +140,13 @@ const RealtimePanel = memo(function RealtimePanel({ config, monitorRunning, sort
               <span>使用自建 IP 归属地库（hiofd 本地库）</span>
               <Switch checked={config.ip_location.use_geocache} onCheckedChange={v => updateConfig(["ip_location", "use_geocache"], v)} />
             </label>
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-border/60 bg-background/35 px-3 py-2.5 text-sm">
+              <div>
+                <div>IP 归属地在线查询使用系统代理</div>
+                <div className="text-xs text-muted-foreground">默认直连；开启后外部 IP 查询接口走「系统设置 → 出站 HTTP 代理」</div>
+              </div>
+              <Switch checked={Boolean(config.ip_location.use_proxy)} onCheckedChange={v => updateConfig(["ip_location", "use_proxy"], v)} />
+            </label>
             <div className="space-y-3 rounded-lg border border-border/60 bg-background/35 p-3">
               <label className="flex items-center justify-between gap-2 text-sm font-medium">
                 <span>同播会话数限制</span>

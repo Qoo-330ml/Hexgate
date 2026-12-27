@@ -360,6 +360,7 @@ export default function SourcePluginsPanel({
         username: inst.username || "",
         stream_mode: inst.stream_mode || "",
         insecure_tls: Boolean(inst.insecure_tls),
+        use_proxy: Boolean(inst.use_proxy),
         host_policy: inst.host_policy || {},
         extra: cleanExtra,
       }

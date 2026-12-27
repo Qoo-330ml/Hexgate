@@ -256,6 +256,11 @@ export default function StorageInstanceCard({
               默认不限流
             </button>
           )}
+          {inst.use_proxy && (
+            <span className="inline-flex h-[19px] items-center rounded-md bg-primary/10 px-1.5 text-[10.5px] text-primary">
+              系统代理
+            </span>
+          )}
           {inst.insecure_tls && (
             <span className="inline-flex h-[19px] items-center rounded-md bg-warning/10 px-1.5 text-[10.5px] text-warning">
               忽略 TLS

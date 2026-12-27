@@ -63,6 +63,7 @@ export const STANDARD_INSTANCE_KEYS = new Set([
   "token",
   "stream_mode",
   "insecure_tls",
+  "use_proxy",
 ])
 
 export const STREAM_MODE_LABELS: Record<string, string> = {
@@ -172,10 +173,12 @@ export function isInstanceUnconfigured(inst: PluginInstance, pType: string): boo
 export function buildAuthStartParams(inst?: PluginInstance | null): Record<string, unknown> {
   if (!inst) return {}
   const params: Record<string, unknown> = {}
+  if (inst.id?.trim()) params.instance_id = inst.id.trim()
   if (inst.base_url?.trim()) params.base_url = inst.base_url.trim()
   if (inst.insecure_tls) params.insecure_tls = true
+  params.use_proxy = Boolean(inst.use_proxy)
   const extra = inst.extra ?? {}
-  for (const key of ["device_id", "client_id", "client_secret", "api_url_address", "alipan_type"]) {
+  for (const key of ["device_id", "client_id", "client_secret", "api_url_address", "alipan_type", "proxy_url"]) {
     const val = extra[key]
     if (typeof val === "string" && val.trim()) {
       params[key] = val.trim()

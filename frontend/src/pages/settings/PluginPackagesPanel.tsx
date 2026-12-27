@@ -198,7 +198,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
   const [remoteURL, setRemoteURL] = useState("")
   const [remoteSHA, setRemoteSHA] = useState("")
   const [remoteAuth, setRemoteAuth] = useState("")
-  const [remoteUseProxy, setRemoteUseProxy] = useState(true)
+  const [remoteUseProxy, setRemoteUseProxy] = useState(false)
   const [inspecting, setInspecting] = useState(false)
   const [inspectResult, setInspectResult] = useState<InspectURLPayload | null>(null)
   const [installingURL, setInstallingURL] = useState(false)
@@ -938,7 +938,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
 
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
               <Switch checked={remoteUseProxy} onCheckedChange={setRemoteUseProxy} />
-              <span>下载时继承系统代理设置</span>
+              <span>下载时使用系统代理（默认直连）</span>
             </label>
 
             {inspectResult && inspectResult.kind === "manifest" && inspectResult.manifest && (

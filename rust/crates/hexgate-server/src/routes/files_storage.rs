@@ -309,6 +309,7 @@ async fn list_storages(_auth: AdminAuth, State(state): State<AppState>) -> Respo
             "is_default": is_default,
             "stream_mode": inst.stream_mode,
             "insecure_tls": inst.insecure_tls,
+            "use_proxy": inst.use_proxy,
         }));
     }
 
@@ -416,6 +417,8 @@ struct TestStorageReq {
     #[serde(default)]
     insecure_tls: bool,
     #[serde(default)]
+    use_proxy: bool,
+    #[serde(default)]
     extra: BTreeMap<String, Value>,
 }
 
@@ -467,6 +470,7 @@ fn build_plugin_instance_from_test_req(req: &TestStorageReq, canonical_type: &st
         token: req.token.trim().to_owned(),
         stream_mode: req.stream_mode.trim().to_owned(),
         insecure_tls: req.insecure_tls,
+        use_proxy: req.use_proxy,
         extra: yaml_extra,
         ..Default::default()
     }
@@ -474,17 +478,22 @@ fn build_plugin_instance_from_test_req(req: &TestStorageReq, canonical_type: &st
 
 fn effective_proxy_for_storage_test<'a>(
     base_url: &str,
+    use_proxy: bool,
     global_proxy: Option<&'a str>,
 ) -> Option<&'a str> {
+    if use_proxy {
+        return global_proxy.map(str::trim).filter(|s| !s.is_empty());
+    }
     if crate::state::is_private_or_local_base_url(base_url) {
         Some("direct")
     } else {
-        global_proxy.map(str::trim).filter(|s| !s.is_empty())
+        None
     }
 }
 
 fn effective_proxy_for_115_cookie_test(
     extra: &BTreeMap<String, Value>,
+    use_proxy: bool,
     global_proxy: Option<&str>,
 ) -> Option<String> {
     let instance_proxy = {
@@ -498,10 +507,13 @@ fn effective_proxy_for_115_cookie_test(
     if !instance_proxy.is_empty() {
         return Some(instance_proxy);
     }
-    global_proxy
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    if use_proxy {
+        return global_proxy
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    None
 }
 
 async fn test_ephemeral_driver(
@@ -561,20 +573,13 @@ async fn test_storage(
             .resolve_external_category(canonical_type)
             .is_some_and(|cat| cat.eq_ignore_ascii_case("storage"))
         {
-            let cfg_json = json!({
-                "id": inst.id,
-                "name": inst.name,
-                "type": canonical_type,
-                "enabled": true,
-                "base_url": inst.base_url,
-                "root_path": inst.root_path,
-                "username": inst.username,
-                "password": inst.password,
-                "token": inst.token,
-                "stream_mode": inst.stream_mode,
-                "insecure_tls": inst.insecure_tls,
-                "extra": req.extra,
-            });
+            let mut probe_inst = inst.clone();
+            probe_inst.enabled = true;
+            let cfg_json = state.build_remote_plugin_instance_config_json(
+                &probe_inst,
+                &probe_inst.id,
+                canonical_type,
+            );
             let drv: Arc<dyn StorageDriver> = Arc::new(RemoteVfsDriver::new(
                 state.plugin_host.clone(),
                 canonical_type,
@@ -588,6 +593,9 @@ async fn test_storage(
         let cfg = state.config_snapshot();
         let global_proxy = (!cfg.system.proxy.trim().is_empty())
             .then_some(cfg.system.proxy.trim());
+        let plugin_proxy =
+            crate::state::resolve_plugin_effective_proxy(&inst, global_proxy);
+        let plugin_proxy_opt = plugin_proxy.as_deref();
 
         match canonical_type {
             "webdav" => {
@@ -596,9 +604,11 @@ async fn test_storage(
                     return api_err(StatusCode::BAD_GATEWAY, "连接失败: base_url 不能为空");
                 }
                 let mut wd_cfg = hexgate_drivers::WebDavConfig::from_plugin_instance(&inst);
-                if let Some(proxy) =
-                    effective_proxy_for_storage_test(effective_base_url, global_proxy)
-                {
+                if let Some(proxy) = effective_proxy_for_storage_test(
+                    effective_base_url,
+                    inst.wants_system_proxy(),
+                    global_proxy,
+                ) {
                     wd_cfg = wd_cfg.with_proxy_fallback(Some(proxy));
                 }
                 let drv: Arc<dyn StorageDriver> =
@@ -611,9 +621,11 @@ async fn test_storage(
                     return api_err(StatusCode::BAD_GATEWAY, "连接失败: base_url 不能为空");
                 }
                 let mut ol_cfg = hexgate_drivers::OpenListConfig::from_plugin_instance(&inst);
-                if let Some(proxy) =
-                    effective_proxy_for_storage_test(effective_base_url, global_proxy)
-                {
+                if let Some(proxy) = effective_proxy_for_storage_test(
+                    effective_base_url,
+                    inst.wants_system_proxy(),
+                    global_proxy,
+                ) {
                     ol_cfg = ol_cfg.with_proxy_fallback(Some(proxy));
                 }
                 let drv: Arc<dyn StorageDriver> =
@@ -624,7 +636,7 @@ async fn test_storage(
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::Pan123Driver::new_with_config(
                         hexgate_drivers::Pan123Config::from_plugin_instance(&inst, state_dir)
-                            .with_proxy_fallback(global_proxy),
+                            .with_proxy_fallback(plugin_proxy_opt),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -633,7 +645,7 @@ async fn test_storage(
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::AlipanDriver::new_with_config(
                         hexgate_drivers::AlipanConfig::from_plugin_instance(&inst, state_dir)
-                            .with_proxy_fallback(global_proxy),
+                            .with_proxy_fallback(plugin_proxy_opt),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -642,7 +654,7 @@ async fn test_storage(
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::Cloud189Driver::new_with_config(
                         hexgate_drivers::Cloud189Config::from_plugin_instance(&inst, state_dir)
-                            .with_proxy_fallback(global_proxy),
+                            .with_proxy_fallback(plugin_proxy_opt),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -651,7 +663,7 @@ async fn test_storage(
                 let drv: Arc<dyn StorageDriver> = Arc::new(
                     hexgate_drivers::GuangyaDriver::new_with_config(
                         hexgate_drivers::GuangyaConfig::from_plugin_instance(&inst, state_dir)
-                            .with_proxy_fallback(global_proxy),
+                            .with_proxy_fallback(plugin_proxy_opt),
                     ),
                 );
                 return test_ephemeral_driver(drv, &display_name, canonical_type).await;
@@ -695,7 +707,11 @@ async fn test_storage(
                     }
                 };
                 if !cookie.is_empty() {
-                    let proxy = effective_proxy_for_115_cookie_test(&req.extra, global_proxy);
+                    let proxy = effective_proxy_for_115_cookie_test(
+                        &req.extra,
+                        inst.wants_system_proxy(),
+                        global_proxy,
+                    );
                     let qps = cfg.cookies.qps.max(0.5);
                     let drv = match Driver115::new_with_pacer_registry(
                         display_name.clone(),
@@ -8960,7 +8976,7 @@ mod tests {
             state.persist_config(None, cfg).unwrap();
         }
 
-        // 1. OpenList test with unresolvable host and NO per-instance proxy must route via `system.proxy`
+        // 1. OpenList test with unresolvable host and use_proxy=true routes via `system.proxy`
         let (st_ol, body_ol) = post_json(
             &app,
             "/api/storages/test",
@@ -8969,14 +8985,15 @@ mod tests {
                 "name": "ol-proxy",
                 "type": "openlist",
                 "base_url": "http://openlist.proxy-test.invalid:5244",
-                "token": "tok-ol"
+                "token": "tok-ol",
+                "use_proxy": true
             }),
         )
         .await;
         assert_eq!(st_ol, StatusCode::OK, "openlist proxy fallback failed: {body_ol}");
         assert_eq!(body_ol["ok"], true);
 
-        // 2. WebDAV test with unresolvable host and NO per-instance proxy must route via `system.proxy`
+        // 2. WebDAV test with unresolvable host and use_proxy=true routes via `system.proxy`
         let (st_wd, body_wd) = post_json(
             &app,
             "/api/storages/test",
@@ -8984,7 +9001,8 @@ mod tests {
             json!({
                 "name": "wd-proxy",
                 "type": "webdav",
-                "base_url": "http://webdav.proxy-test.invalid:8080"
+                "base_url": "http://webdav.proxy-test.invalid:8080",
+                "use_proxy": true
             }),
         )
         .await;
@@ -9677,10 +9695,11 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        // 1. Unit check for private/local vs public proxy selection
+        // 1. Unit check for private/local vs public proxy selection with use_proxy toggle
         assert_eq!(
             effective_proxy_for_storage_test(
                 "http://127.0.0.1:5244",
+                false,
                 Some("http://127.0.0.1:7890")
             ),
             Some("direct")
@@ -9688,6 +9707,7 @@ mod tests {
         assert_eq!(
             effective_proxy_for_storage_test(
                 "http://192.168.1.2:5244",
+                false,
                 Some("http://127.0.0.1:7890")
             ),
             Some("direct")
@@ -9695,6 +9715,7 @@ mod tests {
         assert_eq!(
             effective_proxy_for_storage_test(
                 "http://192.168.1.2:8080/dav",
+                false,
                 Some("http://127.0.0.1:7890")
             ),
             Some("direct")
@@ -9702,6 +9723,15 @@ mod tests {
         assert_eq!(
             effective_proxy_for_storage_test(
                 "http://openlist.proxy-test.invalid:5244",
+                false,
+                Some("http://127.0.0.1:7890")
+            ),
+            None
+        );
+        assert_eq!(
+            effective_proxy_for_storage_test(
+                "http://openlist.proxy-test.invalid:5244",
+                true,
                 Some("http://127.0.0.1:7890")
             ),
             Some("http://127.0.0.1:7890")
@@ -9709,6 +9739,7 @@ mod tests {
         assert_eq!(
             effective_proxy_for_storage_test(
                 "http://webdav.proxy-test.invalid:8080",
+                true,
                 Some("http://127.0.0.1:7890")
             ),
             Some("http://127.0.0.1:7890")
@@ -9899,7 +9930,7 @@ mod tests {
             *proxy_hits.lock().unwrap()
         );
 
-        // Public OpenList & WebDAV MUST still fall back to global proxy
+        // Public OpenList & WebDAV with use_proxy=true route through global system.proxy
         let (st_ol_pub, body_ol_pub) = post_json(
             &app,
             "/api/storages/test",
@@ -9908,7 +9939,8 @@ mod tests {
                 "name": "ol-pub",
                 "type": "openlist",
                 "base_url": "http://openlist.proxy-test.invalid:5244",
-                "token": "tok-pub"
+                "token": "tok-pub",
+                "use_proxy": true
             }),
         )
         .await;
@@ -9922,7 +9954,8 @@ mod tests {
             json!({
                 "name": "wd-pub",
                 "type": "webdav",
-                "base_url": "http://webdav.proxy-test.invalid:8080"
+                "base_url": "http://webdav.proxy-test.invalid:8080",
+                "use_proxy": true
             }),
         )
         .await;
@@ -10685,12 +10718,12 @@ mod tests {
             "http://[::1]:5244",
         ] {
             assert_eq!(
-                effective_proxy_for_storage_test(priv_url, Some("http://127.0.0.1:7890")),
+                effective_proxy_for_storage_test(priv_url, false, Some("http://127.0.0.1:7890")),
                 Some("direct"),
-                "private URL {priv_url} with global proxy must force explicit direct override"
+                "private URL {priv_url} with use_proxy=false must force explicit direct override"
             );
             assert_eq!(
-                effective_proxy_for_storage_test(priv_url, None),
+                effective_proxy_for_storage_test(priv_url, false, None),
                 Some("direct"),
                 "private URL {priv_url} without global proxy must still force direct to block env HTTP_PROXY"
             );
@@ -10699,16 +10732,25 @@ mod tests {
         assert_eq!(
             effective_proxy_for_storage_test(
                 "https://openlist.example.com",
+                false,
+                Some("http://127.0.0.1:7890")
+            ),
+            None
+        );
+        assert_eq!(
+            effective_proxy_for_storage_test(
+                "https://openlist.example.com",
+                true,
                 Some("http://127.0.0.1:7890")
             ),
             Some("http://127.0.0.1:7890")
         );
         assert_eq!(
-            effective_proxy_for_storage_test("https://openlist.example.com", Some("   ")),
+            effective_proxy_for_storage_test("https://openlist.example.com", true, Some("   ")),
             None
         );
         assert_eq!(
-            effective_proxy_for_storage_test("https://openlist.example.com", None),
+            effective_proxy_for_storage_test("https://openlist.example.com", true, None),
             None
         );
 
@@ -10720,9 +10762,11 @@ mod tests {
             ..Default::default()
         };
         let mut wd_default = hexgate_drivers::WebDavConfig::from_plugin_instance(&inst_default);
-        if let Some(p) =
-            effective_proxy_for_storage_test(&inst_default.base_url, Some("http://127.0.0.1:7890"))
-        {
+        if let Some(p) = effective_proxy_for_storage_test(
+            &inst_default.base_url,
+            false,
+            Some("http://127.0.0.1:7890"),
+        ) {
             wd_default = wd_default.with_proxy_fallback(Some(p));
         }
         assert_eq!(wd_default.proxy_url, "direct");
@@ -10742,6 +10786,7 @@ mod tests {
         let mut wd_explicit = hexgate_drivers::WebDavConfig::from_plugin_instance(&inst_explicit);
         if let Some(p) = effective_proxy_for_storage_test(
             &inst_explicit.base_url,
+            false,
             Some("http://127.0.0.1:7890"),
         ) {
             wd_explicit = wd_explicit.with_proxy_fallback(Some(p));
@@ -10873,12 +10918,12 @@ mod tests {
 
     #[tokio::test]
     async fn wave24_b3_test_storage_115_cookie_honors_instance_proxy_override() {
-        // 1. Direct helper coverage: proxy_url > proxy > global_proxy, plus direct/none/off overrides
+        // 1. Direct helper coverage: proxy_url > proxy > (use_proxy ? global_proxy : None), plus direct/none/off overrides
         let mut extra_url = BTreeMap::new();
         extra_url.insert("proxy_url".into(), json!("http://127.0.0.1:8888"));
         extra_url.insert("proxy".into(), json!("http://127.0.0.1:9999"));
         assert_eq!(
-            effective_proxy_for_115_cookie_test(&extra_url, Some("http://127.0.0.1:7890"))
+            effective_proxy_for_115_cookie_test(&extra_url, false, Some("http://127.0.0.1:7890"))
                 .as_deref(),
             Some("http://127.0.0.1:8888")
         );
@@ -10887,7 +10932,7 @@ mod tests {
         extra_alias.insert("proxy_url".into(), json!("   "));
         extra_alias.insert("proxy".into(), json!("http://127.0.0.1:9999"));
         assert_eq!(
-            effective_proxy_for_115_cookie_test(&extra_alias, Some("http://127.0.0.1:7890"))
+            effective_proxy_for_115_cookie_test(&extra_alias, false, Some("http://127.0.0.1:7890"))
                 .as_deref(),
             Some("http://127.0.0.1:9999")
         );
@@ -10895,8 +10940,11 @@ mod tests {
         for direct_val in ["direct", "DIRECT", "none", "off"] {
             let mut extra_direct = BTreeMap::new();
             extra_direct.insert("proxy_url".into(), json!(direct_val));
-            let resolved =
-                effective_proxy_for_115_cookie_test(&extra_direct, Some("://bad-global-proxy"));
+            let resolved = effective_proxy_for_115_cookie_test(
+                &extra_direct,
+                true,
+                Some("://bad-global-proxy"),
+            );
             assert_eq!(resolved.as_deref(), Some(direct_val));
             // Driver115 must accept the direct override without inheriting the malformed global proxy
             let drv_res = Driver115::new_with_pacer_registry(
@@ -10918,12 +10966,22 @@ mod tests {
 
         let empty_extra = BTreeMap::new();
         assert_eq!(
-            effective_proxy_for_115_cookie_test(&empty_extra, Some("http://127.0.0.1:7890"))
+            effective_proxy_for_115_cookie_test(&empty_extra, false, Some("http://127.0.0.1:7890")),
+            None
+        );
+        assert_eq!(
+            effective_proxy_for_115_cookie_test(&empty_extra, true, Some("http://127.0.0.1:7890"))
                 .as_deref(),
             Some("http://127.0.0.1:7890")
         );
-        assert_eq!(effective_proxy_for_115_cookie_test(&empty_extra, Some("  ")), None);
-        assert_eq!(effective_proxy_for_115_cookie_test(&empty_extra, None), None);
+        assert_eq!(
+            effective_proxy_for_115_cookie_test(&empty_extra, true, Some("  ")),
+            None
+        );
+        assert_eq!(
+            effective_proxy_for_115_cookie_test(&empty_extra, true, None),
+            None
+        );
 
         // 2. End-to-end `/api/storages/test` route verification (zero external network IO via invalid proxy sentinels)
         let (_dir, state, app, tok) = test_app_and_token().await;
@@ -10978,7 +11036,7 @@ mod tests {
             "expected instance extra.proxy to take precedence, got: {err2}"
         );
 
-        // Empty instance proxy falls back to global cfg.system.proxy
+        // Empty instance proxy with use_proxy=true falls back to global cfg.system.proxy
         let (st3, j3) = post_json(
             &app,
             "/api/storages/test",
@@ -10987,6 +11045,7 @@ mod tests {
                 "type": "115",
                 "storage": "main115",
                 "cookie": "UID=123456_A1_1; CID=testcid; SEID=testseid",
+                "use_proxy": true,
                 "extra": {}
             }),
         )
@@ -10995,7 +11054,7 @@ mod tests {
         let err3 = j3["error"].as_str().unwrap_or_default();
         assert!(
             err3.contains("://bad-global-proxy"),
-            "expected fallback to cfg.system.proxy, got: {err3}"
+            "expected fallback to cfg.system.proxy when use_proxy=true, got: {err3}"
         );
     }
 

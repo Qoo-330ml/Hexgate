@@ -520,6 +520,7 @@ export type PluginInstance = {
   token?: string
   stream_mode?: string
   insecure_tls?: boolean
+  use_proxy?: boolean
   extra?: Record<string, unknown>
   host_policy?: {
     qps?: number
@@ -845,6 +846,7 @@ export type PTCookieSyncConfigView = {
   cookiecloud_has_password: boolean
   cookiecloud_interval_min: number
   cookiecloud_auto_create: boolean
+  cookiecloud_use_proxy?: boolean
   cookiecloud_user_agent: string
   extension_has_token: boolean
   extension_token_preview: string

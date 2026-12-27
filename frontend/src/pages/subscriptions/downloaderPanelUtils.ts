@@ -9,6 +9,7 @@ export type DownloaderFormState = {
   username: string
   password: string
   insecure_tls: boolean
+  use_proxy: boolean
   extra: Record<string, unknown>
 }
 
@@ -19,6 +20,7 @@ export const DOWNLOADER_TOP_LEVEL_KEYS = new Set([
   "token",
   "root_path",
   "insecure_tls",
+  "use_proxy",
 ])
 
 export function formatDownloaderBytes(n?: number): string {
@@ -49,6 +51,7 @@ export function defaultFormForPlugin(desc: PluginDescriptor): DownloaderFormStat
     username: "",
     password: "",
     insecure_tls: false,
+    use_proxy: false,
     extra,
   }
 }
@@ -64,6 +67,7 @@ export function buildDownloaderPayload(f: DownloaderFormState) {
     username: f.username.trim(),
     password: f.password,
     insecure_tls: f.insecure_tls,
+    use_proxy: f.use_proxy,
     extra: f.extra,
   }
 }

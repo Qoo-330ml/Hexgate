@@ -2588,10 +2588,12 @@ async fn run_cookiecloud_sync_once(state: &AppState) -> bool {
         let Some(sc) = effective_cookiecloud_config(&cfg) else {
             return false;
         };
-        let p = if crate::state::is_private_or_local_base_url(&sc.cookiecloud_url) {
+        let p = if sc.cookiecloud_use_proxy {
+            (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone())
+        } else if crate::state::is_private_or_local_base_url(&sc.cookiecloud_url) {
             Some("direct".to_owned())
         } else {
-            (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone())
+            None
         };
         (sc, p)
     };
@@ -2760,18 +2762,7 @@ fn plugin_extra_i64(inst: &PluginInstanceConfig, key: &str, default: i64) -> i64
 }
 
 fn resolve_pt_instance_proxy(inst: &PluginInstanceConfig, global_proxy: Option<&str>) -> String {
-    let p = plugin_extra_string(inst, "proxy_url");
-    if !p.is_empty() {
-        return p;
-    }
-    let p2 = plugin_extra_string(inst, "proxy");
-    if !p2.is_empty() {
-        return p2;
-    }
-    if hexgate_core::is_private_or_local_url(&inst.base_url) {
-        return "direct".to_owned();
-    }
-    global_proxy.unwrap_or("").trim().to_owned()
+    crate::state::resolve_plugin_effective_proxy(inst, global_proxy).unwrap_or_default()
 }
 
 fn build_pt_source_from_instance(
@@ -13611,7 +13602,8 @@ pub(crate) async fn run_segment_backfill_pass(
 ) -> Result<Vec<BackfillRunOutcome>> {
     let (emby_cfg, seg_cfg, proxy) = {
         let cfg = state.config.read();
-        let p = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
+        let p = (cfg.emby.media_segments.use_proxy && !cfg.system.proxy.trim().is_empty())
+            .then(|| cfg.system.proxy.clone());
         (cfg.emby.clone(), cfg.emby.media_segments.clone(), p)
     };
     if !seg_cfg.enabled {
@@ -13633,6 +13625,7 @@ pub(crate) async fn run_segment_backfill_pass(
         || cur_seg.theintrodb_base_url != seg_cfg.theintrodb_base_url
         || cur_seg.todb_enabled != seg_cfg.todb_enabled
         || cur_seg.todb_api_key != seg_cfg.todb_api_key
+        || cur_seg.use_proxy != seg_cfg.use_proxy
     {
         state
             .services
@@ -24462,8 +24455,17 @@ mod tests {
         };
         assert_eq!(
             resolve_pt_instance_proxy(&public_inst, Some("http://127.0.0.1:7890")),
+            "",
+            "public PT base_url without use_proxy must default to direct"
+        );
+        let public_inst_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..public_inst.clone()
+        };
+        assert_eq!(
+            resolve_pt_instance_proxy(&public_inst_proxied, Some("http://127.0.0.1:7890")),
             "http://127.0.0.1:7890",
-            "public PT base_url without instance proxy must inherit global proxy"
+            "public PT base_url with use_proxy=true must inherit global proxy"
         );
 
         // 2. build_pt_source_from_instance forwards auth_type and forces manual_only on API-key sites

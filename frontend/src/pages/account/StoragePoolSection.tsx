@@ -189,6 +189,7 @@ export default function StoragePoolSection({
       token: "",
       stream_mode: "auto",
       insecure_tls: false,
+      use_proxy: false,
       extra,
       host_policy: {
         ...defaultPluginHostPolicy,

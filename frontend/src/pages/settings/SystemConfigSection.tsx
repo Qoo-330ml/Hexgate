@@ -183,6 +183,9 @@ export function SystemConfigSection({ config, updateConfig, showMsg }: SystemCon
                 测速
               </Button>
             </div>
+            <p className="text-xs text-muted-foreground">
+              默认仅用于 TMDB 刮削；其他插件、通知、CookieCloud 与片头片尾默认直连，可在各自配置中按需开启「使用系统代理」。
+            </p>
             {proxyTestResult && (
               <div className={`break-all rounded-xl border px-3 py-2 text-xs ${proxyTestResult.error ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-success/30 bg-success/10 text-success"}`}>
                 {proxyTestResult.error ? `检测失败：${proxyTestResult.error}` : `代理可用，延迟 ${proxyTestResult.latency} ms`}

@@ -572,6 +572,8 @@ pub struct MediaSegmentsConfig {
     pub todb_api_key: String,
     #[serde(default = "default_true")]
     pub merge_chapters: bool,
+    #[serde(default)]
+    pub use_proxy: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -586,6 +588,7 @@ impl Default for MediaSegmentsConfig {
             theintrodb_base_url: default_theintrodb_base_url(),
             todb_api_key: String::new(),
             merge_chapters: true,
+            use_proxy: false,
             extra: BTreeMap::new(),
         }
     }
@@ -1714,6 +1717,8 @@ pub struct PluginInstanceConfig {
     #[serde(default)]
     pub insecure_tls: bool,
     #[serde(default)]
+    pub use_proxy: bool,
+    #[serde(default)]
     pub host_policy: PluginHostPolicy,
     /// Plugin-specific settings (explicit `extra:` mapping in Go & Rust YAML).
     #[serde(default)]
@@ -1738,6 +1743,7 @@ impl Default for PluginInstanceConfig {
             token: String::new(),
             stream_mode: String::new(),
             insecure_tls: false,
+            use_proxy: false,
             host_policy: PluginHostPolicy::default(),
             extra: BTreeMap::new(),
             unknown_fields: BTreeMap::new(),
@@ -1746,6 +1752,23 @@ impl Default for PluginInstanceConfig {
 }
 
 impl PluginInstanceConfig {
+    /// Whether this plugin instance has opted in to routing requests through `system.proxy`.
+    /// Checks both the first-class `use_proxy` field and legacy `extra["use_proxy"]`.
+    pub fn wants_system_proxy(&self) -> bool {
+        if self.use_proxy {
+            return true;
+        }
+        match self.extra.get("use_proxy") {
+            Some(serde_yaml_ng::Value::Bool(b)) => *b,
+            Some(serde_yaml_ng::Value::String(s)) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ),
+            Some(serde_yaml_ng::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+            _ => false,
+        }
+    }
+
     pub fn normalized_category(&self) -> &'static str {
         match self.category.trim().to_ascii_lowercase().as_str() {
             "source" => "source",
@@ -1775,6 +1798,8 @@ impl PluginInstanceConfig {
 pub struct NotificationsConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub use_proxy: bool,
     #[serde(default)]
     pub channels: Vec<NotificationChannelConfig>,
     #[serde(flatten)]
@@ -1834,6 +1859,8 @@ impl Default for NotificationChannelConfig {
 pub struct GoNotificationConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub use_proxy: bool,
     #[serde(
         default = "default_notification_type",
         rename = "type",
@@ -1863,6 +1890,7 @@ impl Default for GoNotificationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            use_proxy: false,
             channel_type: default_notification_type(),
             events: default_go_notification_events(),
             email: EmailNotificationConfig::default(),
@@ -2162,6 +2190,8 @@ pub struct PtCookieSyncConfig {
     pub cookiecloud_auto_create: bool,
     #[serde(default)]
     pub cookiecloud_user_agent: String,
+    #[serde(default, alias = "use_proxy")]
+    pub cookiecloud_use_proxy: bool,
     #[serde(default)]
     pub extension_sync_token: String,
     #[serde(default)]
@@ -2180,6 +2210,7 @@ impl Default for PtCookieSyncConfig {
             cookiecloud_interval_min: default_cookiecloud_interval_min(),
             cookiecloud_auto_create: false,
             cookiecloud_user_agent: String::new(),
+            cookiecloud_use_proxy: false,
             extension_sync_token: String::new(),
             extension_auto_create: false,
             extra: BTreeMap::new(),
@@ -2203,6 +2234,7 @@ impl PtCookieSyncConfig {
             || !self.cookiecloud_password.trim().is_empty()
             || self.cookiecloud_auto_create
             || !self.cookiecloud_user_agent.trim().is_empty()
+            || self.cookiecloud_use_proxy
             || !self.extension_sync_token.trim().is_empty()
             || self.extension_auto_create
             || self.cookiecloud_interval_min != default_cookiecloud_interval_min()
@@ -2532,6 +2564,8 @@ pub struct IpLocationConfig {
     pub iphiofd_token: String,
     #[serde(default)]
     pub iphiofd_db_path: String,
+    #[serde(default)]
+    pub use_proxy: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -2548,6 +2582,7 @@ impl Default for IpLocationConfig {
             iphiofd_url: String::new(),
             iphiofd_token: String::new(),
             iphiofd_db_path: String::new(),
+            use_proxy: false,
             extra: BTreeMap::new(),
         }
     }

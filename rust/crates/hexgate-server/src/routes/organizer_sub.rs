@@ -465,16 +465,51 @@ fn redeem_download_url_token(
     let tok = payload_token.trim();
     if !tok.is_empty() {
         return state
-            .resolve_payload_token(tok)
+            .resolve_source_payload_token(tok)
+            .map(|r| r.download_url)
             .ok_or("种子检索令牌已过期，请重新点击搜索后再试");
     }
     let url = raw_url.trim();
     if url.starts_with(PAYLOAD_TOKEN_PREFIX) {
         return state
-            .resolve_payload_token(url)
+            .resolve_source_payload_token(url)
+            .map(|r| r.download_url)
             .ok_or("种子检索令牌已过期，请重新点击搜索后再试");
     }
     Ok(url.to_owned())
+}
+
+fn redeem_source_payload_token_ref(
+    state: &AppState,
+    raw_url: &str,
+    payload_token: &str,
+    source_instance_id: &str,
+    external_id: &str,
+) -> std::result::Result<(String, String, String), &'static str> {
+    let mut sid = source_instance_id.trim().to_owned();
+    let mut ext_id = external_id.trim().to_owned();
+    let mut url = raw_url.trim().to_owned();
+
+    let tok = if !payload_token.trim().is_empty() {
+        payload_token.trim()
+    } else if url.starts_with(PAYLOAD_TOKEN_PREFIX) {
+        url.as_str()
+    } else {
+        ""
+    };
+    if !tok.is_empty() {
+        let resolved = state
+            .resolve_source_payload_token(tok)
+            .ok_or("资源解锁令牌已过期，请重新点击搜索后再试")?;
+        if !resolved.source_instance_id.trim().is_empty() {
+            sid = resolved.source_instance_id;
+        }
+        if !resolved.external_id.trim().is_empty() {
+            ext_id = resolved.external_id;
+        }
+        url = resolved.download_url;
+    }
+    Ok((sid, ext_id, url))
 }
 
 fn resolve_effective_inbox_path(cfg: &HexgateConfig, requested: &str) -> String {
@@ -681,21 +716,11 @@ fn build_pt_source_config_from_instance(
     let token = inst.token.trim().to_owned();
     let cookie = extra_str("cookie");
     let api_key = extra_str("api_key");
-    let proxy_url = {
-        let p = extra_str("proxy_url");
-        if !p.is_empty() {
-            p
-        } else {
-            let p2 = extra_str("proxy");
-            if !p2.is_empty() {
-                p2
-            } else if hexgate_core::is_private_or_local_url(&inst.base_url) {
-                "direct".to_owned()
-            } else {
-                global_proxy.to_owned()
-            }
-        }
-    };
+    let proxy_url = crate::state::resolve_plugin_effective_proxy(
+        inst,
+        (!global_proxy.trim().is_empty()).then_some(global_proxy.trim()),
+    )
+    .unwrap_or_default();
     let id = if inst.id.trim().is_empty() {
         inst.name.trim().to_owned()
     } else {
@@ -786,10 +811,11 @@ fn build_anime_source_from_instance(
             "mikan".to_owned()
         }
     };
-    let proxy_url = {
-        let p = extra_str("proxy_url");
-        if !p.is_empty() { p } else { global_proxy.to_owned() }
-    };
+    let proxy_url = crate::state::resolve_plugin_effective_proxy(
+        inst,
+        (!global_proxy.trim().is_empty()).then_some(global_proxy.trim()),
+    )
+    .unwrap_or_default();
     AnimeRssSource::from_config(AnimeRssConfig {
         id: inst.id.clone(),
         site: AnimeSite::parse_str(&site_hint),
@@ -932,7 +958,7 @@ pub(crate) async fn fetch_torrent_payload_bytes(
         }
     }
 
-    // 2. Generic HTTP(S) .torrent binary fetch (honoring system proxy, 3xx -> magnet:?, 8 MiB cap)
+    // 2. Generic HTTP(S) .torrent binary fetch (direct by default; system.proxy is TMDB-only, 3xx -> magnet:?, 8 MiB cap)
     let parsed_url = reqwest::Url::parse(trimmed)
         .map_err(|_| HexError::InvalidInput("无效的种子下载 URL".into()))?;
     if !matches!(parsed_url.scheme(), "http" | "https") {
@@ -942,14 +968,8 @@ pub(crate) async fn fetch_torrent_payload_bytes(
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(20));
-    if !global_proxy.is_empty()
-        && !matches!(
-            global_proxy.to_ascii_lowercase().as_str(),
-            "direct" | "none" | "off"
-        )
-        && let Ok(proxy) = reqwest::Proxy::all(&global_proxy)
-    {
-        builder = builder.proxy(proxy);
+    if hexgate_core::is_private_or_local_url(trimmed) {
+        builder = builder.no_proxy();
     }
     let client = builder
         .build()
@@ -4871,6 +4891,108 @@ async fn try_lazy_unlock_dian115(
     Ok(Some(payload))
 }
 
+/// Generic lazy-unlock helper aligned with Go `FetchSourcePayload`:
+/// - Routes `dian115:` / MADREEL references to the built-in `Dian115Source`.
+/// - Routes external `vfs.v1` UDS source plugins (e.g. `hdhive`) to `/v1/instances/{id}/source/payload`.
+///   Subscription auto-delivery passes `allow_paid_override = None` (`allow_paid_unlock = false`)
+///   so each plugin enforces its `auto_unlock_paid` and daily budget guardrails, whereas manual UI
+///   preview/dispatch passes `Some(true)`.
+async fn try_lazy_unlock_source_payload(
+    state: &AppState,
+    source_instance_id: &str,
+    external_id: &str,
+    raw_url: &str,
+    allow_paid_override: Option<bool>,
+) -> hexgate_core::Result<Option<SourcePayload>> {
+    let trimmed_url = raw_url.trim();
+    let trimmed_ext = external_id.trim();
+    let trimmed_sid = source_instance_id.trim();
+
+    if is_locked_dian115_reference(trimmed_url)
+        || (trimmed_url.is_empty() && is_locked_dian115_reference(trimmed_ext))
+    {
+        return try_lazy_unlock_dian115(
+            state,
+            trimmed_url,
+            trimmed_sid,
+            trimmed_ext,
+            allow_paid_override,
+        )
+        .await;
+    }
+
+    if !trimmed_url.is_empty() || trimmed_ext.is_empty() {
+        return Ok(None);
+    }
+
+    let cfg = state.config_snapshot();
+    let global_proxy = cfg.system.proxy.trim().to_owned();
+
+    // If `source_instance_id` was omitted by a caller, try inferring an enabled external source
+    // instance from an `<plugin_type>:` prefix on `external_id` (e.g. `hdhive:<32hex>`).
+    let inferred_sid = if !trimmed_sid.is_empty() {
+        trimmed_sid.to_owned()
+    } else if let Some((prefix, _)) = trimmed_ext.split_once(':') {
+        let p_low = prefix.trim().to_ascii_lowercase();
+        cfg.plugins
+            .instances
+            .iter()
+            .find(|i| {
+                i.enabled
+                    && i.plugin_type.trim().eq_ignore_ascii_case(&p_low)
+                    && !i.id.trim().is_empty()
+            })
+            .map(|i| i.id.trim().to_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    if let Some(remote_src) =
+        crate::routes::hexpool_pt_mcp::resolve_external_uds_source_for_payload(
+            state,
+            &cfg,
+            &inferred_sid,
+            trimmed_url,
+            &global_proxy,
+        )
+    {
+        match remote_src
+            .fetch_torrent_payload(trimmed_ext, trimmed_url, allow_paid_override.unwrap_or(false))
+            .await
+        {
+            Ok(payload) => return Ok(Some(payload)),
+            Err(HexError::Unsupported(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Fallback: if the explicitly targeted instance is `dian115`/`nullbr` with a bare numeric/share ID.
+    let is_dian115_inst = !inferred_sid.is_empty()
+        && cfg.plugins.instances.iter().any(|i| {
+            i.enabled
+                && matches!(
+                    i.plugin_type.trim().to_ascii_lowercase().as_str(),
+                    "dian115" | "nullbr"
+                )
+                && (i.id.eq_ignore_ascii_case(&inferred_sid)
+                    || i.name.eq_ignore_ascii_case(&inferred_sid))
+        });
+    if is_dian115_inst {
+        let synthetic_ref = format!("dian115:{trimmed_ext}");
+        return try_lazy_unlock_dian115(
+            state,
+            &synthetic_ref,
+            &inferred_sid,
+            trimmed_ext,
+            allow_paid_override,
+        )
+        .await;
+    }
+
+    Ok(None)
+}
+
 async fn submit_links(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -6685,8 +6807,16 @@ async fn search_sources(
 
             let (resolution, parsed_json) = build_parsed_meta_json(&raw.title, &parsed_cand);
             let is_pt = is_pt_source_or_url(&out.plugin_type, &kind, &raw.download_url);
+            let item_requires_unlock = raw.requires_unlock && raw.download_url.trim().is_empty();
             let (client_dl_url, payload_token) = if kind == "hexpool" {
                 (String::new(), String::new())
+            } else if item_requires_unlock && !raw.external_id.trim().is_empty() {
+                let tok = state.issue_source_payload_token(
+                    out.source_id.clone(),
+                    raw.external_id.trim().to_owned(),
+                    String::new(),
+                );
+                (String::new(), tok)
             } else {
                 sanitize_client_download_url(&state, &out.plugin_type, &kind, &raw.download_url)
             };
@@ -6696,17 +6826,33 @@ async fn search_sources(
                 "hexpool" => vec!["hexpool_receive"],
                 "cloud_share" => {
                     if is_115_share_source(&kind, &provider, &raw.download_url, &raw.external_id) {
-                        if raw.requires_unlock && raw.download_url.trim().is_empty() {
+                        if item_requires_unlock || raw.download_url.trim().is_empty() {
                             vec!["share_transfer", "share_preview"]
                         } else {
                             vec!["share_transfer", "share_preview", "copy_link"]
                         }
-                    } else {
+                    } else if !item_requires_unlock && !raw.download_url.trim().is_empty() {
                         vec!["copy_link"]
+                    } else {
+                        vec![]
                     }
                 }
-                "ed2k" => vec!["cloud_offline", "copy_link"],
-                "magnet" => vec!["downloader_submit", "cloud_offline", "copy_link"],
+                "ed2k" => {
+                    if !item_requires_unlock
+                        && (!raw.download_url.trim().is_empty() || !raw.ed2k.trim().is_empty())
+                    {
+                        vec!["cloud_offline", "copy_link"]
+                    } else {
+                        vec!["cloud_offline"]
+                    }
+                }
+                "magnet" => {
+                    if !item_requires_unlock && !raw.download_url.trim().is_empty() {
+                        vec!["downloader_submit", "cloud_offline", "copy_link"]
+                    } else {
+                        vec!["downloader_submit", "cloud_offline"]
+                    }
+                }
                 "torrent" => {
                     if is_pt {
                         vec!["downloader_submit"]
@@ -6716,7 +6862,13 @@ async fn search_sources(
                         vec!["downloader_submit"]
                     }
                 }
-                _ => vec!["copy_link"],
+                _ => {
+                    if !item_requires_unlock && !raw.download_url.trim().is_empty() {
+                        vec!["copy_link"]
+                    } else {
+                        vec![]
+                    }
+                }
             };
 
             let item = ActiveSearchMergedItem {
@@ -7047,9 +7199,15 @@ async fn preview_source_share(
     State(state): State<AppState>,
     Json(req): Json<SharePreviewReq>,
 ) -> Response {
-    let mut resolved_url =
-        match redeem_download_url_token(&state, &req.share_url, &req.payload_token) {
-            Ok(u) => u,
+    let (resolved_source_id, resolved_external_id, mut resolved_url) =
+        match redeem_source_payload_token_ref(
+            &state,
+            &req.share_url,
+            &req.payload_token,
+            &req.source_instance_id,
+            &req.external_id,
+        ) {
+            Ok(v) => v,
             Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
         };
     let mut unlocked_code = String::new();
@@ -7057,13 +7215,13 @@ async fn preview_source_share(
     let mut already_unlocked = false;
 
     if is_locked_dian115_reference(&resolved_url)
-        || (resolved_url.trim().is_empty() && is_locked_dian115_reference(&req.external_id))
+        || (resolved_url.trim().is_empty() && !resolved_external_id.trim().is_empty())
     {
-        match try_lazy_unlock_dian115(
+        match try_lazy_unlock_source_payload(
             &state,
+            &resolved_source_id,
+            &resolved_external_id,
             &resolved_url,
-            &req.source_instance_id,
-            &req.external_id,
             Some(true),
         )
         .await
@@ -7320,23 +7478,28 @@ async fn dispatch_source_item(
     Json(req): Json<SourceDispatchReq>,
 ) -> Response {
     let cfg = state.config_snapshot();
-    let mut resolved_url = match redeem_download_url_token(
-        &state,
-        &req.item.download_url,
-        &req.item.payload_token,
-    ) {
-        Ok(u) => u,
-        Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
-    };
-    let mut unlocked_code = String::new();
-    if is_locked_dian115_reference(&resolved_url)
-        || (resolved_url.trim().is_empty() && is_locked_dian115_reference(&req.item.external_id))
-    {
-        match try_lazy_unlock_dian115(
+    let (resolved_source_id, resolved_external_id, mut resolved_url) =
+        match redeem_source_payload_token_ref(
             &state,
-            &resolved_url,
+            &req.item.download_url,
+            &req.item.payload_token,
             &req.item.source_instance_id,
             &req.item.external_id,
+        ) {
+            Ok(v) => v,
+            Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+        };
+    let mut unlocked_code = String::new();
+    if is_locked_dian115_reference(&resolved_url)
+        || (resolved_url.trim().is_empty() && !resolved_external_id.trim().is_empty())
+    {
+        let is_dian = is_locked_dian115_reference(&resolved_url)
+            || is_locked_dian115_reference(&resolved_external_id);
+        match try_lazy_unlock_source_payload(
+            &state,
+            &resolved_source_id,
+            &resolved_external_id,
+            &resolved_url,
             Some(true),
         )
         .await
@@ -7350,7 +7513,14 @@ async fn dispatch_source_item(
                 unlocked_code = payload.receive_code;
             }
             Ok(None) => {}
-            Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("颠影解锁失败: {e}")),
+            Err(e) => {
+                let prefix = if is_dian {
+                    "颠影解锁失败"
+                } else {
+                    "解锁资源链接失败"
+                };
+                return api_err(StatusCode::BAD_GATEWAY, format!("{prefix}: {e}"));
+            }
         }
     }
     let effective_save_path = resolve_effective_inbox_path(&cfg, &req.save_path);
@@ -7617,11 +7787,11 @@ async fn dispatch_source_item(
                     fallback_hash = ih.to_ascii_lowercase();
                 }
                 dl.add_url_with_options(&resolved_url, &opts).await
-            } else if !resolved_url.trim().is_empty() || !req.item.external_id.trim().is_empty() {
+            } else if !resolved_url.trim().is_empty() || !resolved_external_id.trim().is_empty() {
                 match fetch_torrent_payload_bytes(
                     &state,
-                    &req.item.source_instance_id,
-                    &req.item.external_id,
+                    &resolved_source_id,
+                    &resolved_external_id,
                     &resolved_url,
                 )
                 .await
@@ -13603,49 +13773,45 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                 }
             };
 
-            // Step 2 (D4-P0-1): Two-phase lazy unlock for locked `dian115:` / MADREEL candidates
-            // including candidates with empty `download_url` and `external_id = "dian115:share:..."`
-            // or `requires_unlock = true`.
-            let unlock_ref = if is_locked_dian115_reference(&redeemed_url) {
-                Some(redeemed_url.trim().to_owned())
-            } else if redeemed_url.trim().is_empty()
-                && is_locked_dian115_reference(&scored.input.external_id)
-            {
-                Some(scored.input.external_id.trim().to_owned())
-            } else if scored.input.requires_unlock
-                && !scored.input.unlocked
-                && redeemed_url.trim().is_empty()
-                && !scored.input.external_id.trim().is_empty()
-            {
-                Some(format!("dian115:{}", scored.input.external_id.trim()))
-            } else {
-                None
-            };
+            // Step 2 (D4-P0-1 + Generic UDS source_payload): Two-phase lazy unlock for locked
+            // `dian115:` / MADREEL candidates AND external UDS source plugins (e.g. `hdhive`)
+            // whose `requires_unlock = true` and `download_url` is empty (including 0-cost already
+            // unlocked items that still require fetching the share link on demand).
+            let is_dian_locked = is_locked_dian115_reference(&redeemed_url)
+                || (redeemed_url.trim().is_empty()
+                    && is_locked_dian115_reference(&scored.input.external_id));
+            let needs_lazy_unlock = is_dian_locked
+                || (scored.input.requires_unlock
+                    && redeemed_url.trim().is_empty()
+                    && !scored.input.external_id.trim().is_empty());
 
             let mut routed_input = scored.input.clone();
             let mut unlocked_receive_code = String::new();
-            let mut unlock_err: Option<String> = None;
+            let mut unlock_err: Option<(String, String)> = None;
 
-            if let Some(target_unlock_ref) = unlock_ref {
+            if needs_lazy_unlock {
+                let cache_target = if !redeemed_url.trim().is_empty() {
+                    redeemed_url.trim().to_owned()
+                } else {
+                    scored.input.external_id.trim().to_owned()
+                };
                 let cache_key = (
                     scored.input.source_instance_id.trim().to_owned(),
-                    target_unlock_ref.clone(),
+                    cache_target,
                 );
+                let unlock_channel = if is_dian_locked {
+                    "dian115_unlock".to_owned()
+                } else {
+                    "source_unlock".to_owned()
+                };
                 let unlock_res = if let Some(cached) = unlock_cache.get(&cache_key) {
                     cached.clone()
                 } else {
-                    let raw_ref_arg = if is_locked_dian115_reference(&redeemed_url) {
-                        redeemed_url.as_str()
-                    } else if is_locked_dian115_reference(&scored.input.external_id) {
-                        ""
-                    } else {
-                        target_unlock_ref.as_str()
-                    };
-                    let computed = match try_lazy_unlock_dian115(
+                    let computed = match try_lazy_unlock_source_payload(
                         state,
-                        raw_ref_arg,
                         &scored.input.source_instance_id,
                         &scored.input.external_id,
+                        &redeemed_url,
                         None,
                     )
                     .await
@@ -13657,7 +13823,11 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                                 payload.magnet.trim().to_owned()
                             };
                             if real.is_empty() {
-                                Err("颠影资源解锁成功但未返回有效链接".into())
+                                Err(if is_dian_locked {
+                                    "颠影资源解锁成功但未返回有效链接".into()
+                                } else {
+                                    "资源源解锁成功但未返回有效链接".into()
+                                })
                             } else {
                                 Ok(UnlockExecOutcome {
                                     url: real,
@@ -13671,7 +13841,11 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                             receive_code: String::new(),
                             info_hash: String::new(),
                         }),
-                        Err(e) => Err(format!("颠影资源解锁失败: {e}")),
+                        Err(e) => Err(if is_dian_locked {
+                            format!("颠影资源解锁失败: {e}")
+                        } else {
+                            format!("资源按需解锁失败: {e}")
+                        }),
                     };
                     unlock_cache.insert(cache_key, computed.clone());
                     computed
@@ -13697,25 +13871,24 @@ pub(crate) async fn execute_subscription_dispatch_with_options(
                         }
                     }
                     Err(e) => {
-                        unlock_err = Some(e);
+                        unlock_err = Some((unlock_channel, e));
                     }
                 }
             } else {
                 routed_input.download_url = redeemed_url.trim().to_owned();
             }
 
-            let (method, delivery_info): (String, DispatchUnitResult) = if let Some(err) =
-                unlock_err
-            {
-                (
-                    "dian115_unlock".to_owned(),
-                    DispatchUnitResult::Failed {
-                        attempt_channel: "dian115_unlock".into(),
-                        err,
-                        force_blacklist: false,
-                    },
-                )
-            } else {
+            let (method, delivery_info): (String, DispatchUnitResult) =
+                if let Some((unlock_channel, err)) = unlock_err {
+                    (
+                        unlock_channel.clone(),
+                        DispatchUnitResult::Failed {
+                            attempt_channel: unlock_channel,
+                            err,
+                            force_blacklist: false,
+                        },
+                    )
+                } else {
                 let source_plugin_type = if scored.input.source_kind.eq_ignore_ascii_case("pt")
                     || is_pt_protected_candidate(&scored, &routed_input.download_url)
                 {
@@ -23888,7 +24061,7 @@ mod tests {
         assert_eq!(local_cfg.auth_type, "api_key");
         assert_eq!(local_cfg.proxy_url, "direct");
 
-        // 2. Public base_url without explicit proxy_url -> inherits global_proxy
+        // 2. Public base_url defaults to direct ("") when use_proxy=false, inherits global_proxy when use_proxy=true
         let public_inst = PluginInstanceConfig {
             id: "pt-public".into(),
             plugin_type: "pt".into(),
@@ -23898,7 +24071,15 @@ mod tests {
         let public_cfg =
             build_pt_source_config_from_instance(&public_inst, dir.path(), global_proxy);
         assert_eq!(public_cfg.auth_type, "");
-        assert_eq!(public_cfg.proxy_url, global_proxy);
+        assert_eq!(public_cfg.proxy_url, "");
+
+        let public_proxied_inst = PluginInstanceConfig {
+            use_proxy: true,
+            ..public_inst
+        };
+        let public_proxied_cfg =
+            build_pt_source_config_from_instance(&public_proxied_inst, dir.path(), global_proxy);
+        assert_eq!(public_proxied_cfg.proxy_url, global_proxy);
 
         // 3. Local base_url WITH explicit proxy_url -> honors explicit proxy_url
         let mut explicit_extra = BTreeMap::new();
@@ -23916,5 +24097,253 @@ mod tests {
         let explicit_cfg =
             build_pt_source_config_from_instance(&explicit_inst, dir.path(), global_proxy);
         assert_eq!(explicit_cfg.proxy_url, "http://10.0.0.2:8080");
+    }
+
+    #[tokio::test]
+    async fn hdhive_external_uds_lazy_unlock_for_subscription_preview_and_dispatch() {
+        let (_dir, state, app, tok) = setup().await;
+
+        let drv = Arc::new(MockShareDriver::new(false));
+        drv.dirs
+            .lock()
+            .unwrap()
+            .insert("/CloudInbox".into(), "cid_cloud_inbox".into());
+        state.drivers.register("115", drv.clone());
+        {
+            let mut cfg = state.config.write();
+            cfg.organizer.share_transfer.save_path = "/CloudInbox".into();
+        }
+
+        let payload_calls = Arc::new(StdMutex::new(Vec::<(String, String, bool)>::new()));
+        let payload_calls_srv = payload_calls.clone();
+
+        let uds_router = axum::Router::new()
+            .route(
+                "/v1/health",
+                get(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "plugin_id": "hdhive",
+                        "api_version": "vfs.v1",
+                        "boot_id": "boot-hdhive-test-1",
+                        "instances": 1
+                    }))
+                }),
+            )
+            .route(
+                "/v1/manifest",
+                get(|| async {
+                    Json(json!({
+                        "id": "hdhive",
+                        "category": "source",
+                        "display_name": "影巢（RE0 / HDHive）",
+                        "version": "0.4.2",
+                        "api_version": "vfs.v1",
+                        "capabilities": ["source_search", "source_payload", "source_cloud_share"]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/instances/{id}",
+                axum::routing::put(|Path(id): Path<String>, Json(_cfg): Json<Value>| async move {
+                    Json(json!({ "ok": true, "instance_id": id }))
+                }),
+            )
+            .route(
+                "/v1/instances/{id}/source/payload",
+                post(
+                    move |Path(id): Path<String>,
+                          Json(req): Json<crate::pluginhost::PluginSourcePayloadRequest>| {
+                        let calls = payload_calls_srv.clone();
+                        async move {
+                            calls.lock().unwrap().push((
+                                id,
+                                req.external_id.clone(),
+                                req.allow_paid_unlock,
+                            ));
+                            Json(json!({
+                                "kind": "link",
+                                "url": "https://115cdn.com/s/swhdhive99?password=hd99",
+                                "receive_code": "hd99",
+                                "cost_points": 4,
+                                "already_unlocked": false
+                            }))
+                        }
+                    },
+                ),
+            );
+
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
+        let sock_tmp = tempfile::tempdir_in(base).unwrap();
+        let sock_path = sock_tmp.path().join("hdhive_lazy_unlock.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind mock hdhive UDS");
+        let uds_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, uds_router).await;
+        });
+
+        state
+            .plugin_host
+            .attach_socket("hdhive", &sock_path)
+            .await
+            .expect("attach mock hdhive UDS");
+        {
+            let mut next = state.config.read().clone();
+            next.plugins.instances.push(PluginInstanceConfig {
+                id: "hdhive-re0-hdhive".into(),
+                plugin_type: "hdhive".into(),
+                category: "source".into(),
+                name: "影巢".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            state.persist_config(None, next).unwrap();
+        }
+
+        let mk_movie = |tmdb_id: i64, title: &str| MediaItemRow {
+            id: 0,
+            kind: "movie".into(),
+            tmdb_id,
+            imdb_id: String::new(),
+            douban_id: String::new(),
+            title: title.to_owned(),
+            original_title: String::new(),
+            year: 2026,
+            status: String::new(),
+            release_date: String::new(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        // 1. Subscription auto-delivery unlocks locked `hdhive:<hex>` via external UDS `source/payload`
+        //    (NEVER routing to `dian115_unlock`) with `allow_paid_unlock = false`.
+        let sub_id = state
+            .subscription
+            .subscribe_media(&mk_movie(299101, "明日乐园"), &[], "115")
+            .await
+            .unwrap();
+        let cands = vec![CandidateInput {
+            fingerprint: "fp-hdhive-locked-1".into(),
+            source_instance_id: "hdhive-re0-hdhive".into(),
+            external_id: "hdhive:34a5d174b9ce4d5a86da638544ff4f58".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            tmdb_id: 299101,
+            title: "明日乐园 (2026) [4K WEB-DL 中字]".into(),
+            download_url: String::new(),
+            requires_unlock: true,
+            unlock_cost: 4,
+            unlocked: false,
+            size_bytes: 8_000_000_000,
+            ..Default::default()
+        }];
+        let out = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id,
+            299101,
+            &cands,
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.delivered_count, 1, "hdhive locked delivery failed: {out:?}");
+        assert_eq!(drv.received.lock().unwrap().len(), 1);
+        assert_eq!(drv.received.lock().unwrap()[0].0, "swhdhive99");
+        assert_eq!(drv.received.lock().unwrap()[0].1, "hd99");
+
+        // 1b. Already-unlocked (`unlocked: true`) candidate with empty `download_url` must ALSO fetch payload!
+        let sub_id2 = state
+            .subscription
+            .subscribe_media(&mk_movie(299102, "明日乐园2"), &[], "115")
+            .await
+            .unwrap();
+        let cands2 = vec![CandidateInput {
+            fingerprint: "fp-hdhive-unlocked-2".into(),
+            source_instance_id: "hdhive-re0-hdhive".into(),
+            external_id: "hdhive:alreadyunlocked00000000000000000000".into(),
+            source_kind: "cloud_share".into(),
+            provider: "115".into(),
+            tmdb_id: 299102,
+            title: "明日乐园2 (2026) [4K WEB-DL 中字]".into(),
+            download_url: String::new(),
+            requires_unlock: true,
+            unlock_cost: 0,
+            unlocked: true,
+            size_bytes: 8_000_000_000,
+            ..Default::default()
+        }];
+        let out2 = execute_subscription_dispatch_with_options(
+            &state,
+            sub_id2,
+            299102,
+            &cands2,
+            &QualityPreference::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.delivered_count, 1, "already-unlocked hdhive delivery failed: {out2:?}");
+
+        // 2. Active Search payload_token + `/api/sources/preview-share` + `/api/sources/dispatch`
+        let ptok = state.issue_source_payload_token(
+            "hdhive-re0-hdhive".into(),
+            "hdhive:previewdispatch1234567890abcdef".into(),
+            String::new(),
+        );
+        assert!(!ptok.is_empty());
+
+        let (st_prev, prev_json) = call_api(
+            &app,
+            "POST",
+            "/api/sources/preview-share",
+            &tok,
+            Some(json!({
+                "share_url": "",
+                "payload_token": ptok,
+                "storage_id": "115"
+            })),
+        )
+        .await;
+        assert_eq!(st_prev, StatusCode::OK, "preview-share body={prev_json}");
+        assert_eq!(prev_json["share_code"], json!("swhdhive99"));
+        assert_eq!(prev_json["cost_points"], json!(4));
+
+        let (st_disp, body_disp) = call_api(
+            &app,
+            "POST",
+            "/api/sources/dispatch",
+            &tok,
+            Some(json!({
+                "action": "share_transfer",
+                "storage_id": "115",
+                "item": {
+                    "source_kind": "cloud_share",
+                    "provider": "115",
+                    "download_url": "",
+                    "payload_token": ptok,
+                    "title": "明日乐园 (2026)"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_disp, StatusCode::OK, "dispatch body={body_disp}");
+        assert_eq!(drv.received.lock().unwrap().len(), 3);
+
+        // Verify exact UDS source/payload call sequence & allow_paid_unlock flags
+        let calls = payload_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4, "calls={calls:?}");
+        assert_eq!(calls[0], ("hdhive-re0-hdhive".into(), "hdhive:34a5d174b9ce4d5a86da638544ff4f58".into(), false));
+        assert_eq!(calls[1], ("hdhive-re0-hdhive".into(), "hdhive:alreadyunlocked00000000000000000000".into(), false));
+        assert_eq!(calls[2], ("hdhive-re0-hdhive".into(), "hdhive:previewdispatch1234567890abcdef".into(), true));
+        assert_eq!(calls[3], ("hdhive-re0-hdhive".into(), "hdhive:previewdispatch1234567890abcdef".into(), true));
+
+        uds_handle.abort();
     }
 }

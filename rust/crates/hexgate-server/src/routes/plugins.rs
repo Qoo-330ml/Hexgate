@@ -985,7 +985,7 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                         { "key": "token", "label": "API Token（可选）", "type": "password", "secret": true, "placeholder": "Bearer Token 或 X-API-Key" },
                         { "key": "cloud_types", "label": "网盘类型过滤（可选）", "type": "text", "placeholder": "115,quark,123,aliyun,baidu,magnet" },
                         { "key": "feed_keywords", "label": "被动 Feed 关键词（可选）", "type": "text", "placeholder": "4K,HDR,杜比视界" },
-                        { "key": "proxy_url", "label": "独立代理地址（可选，留空跟随系统代理）", "type": "text" },
+                        { "key": "proxy_url", "label": "独立代理地址（可选，留空遵循「使用系统代理」开关）", "type": "text" },
                         { "key": "timeout_sec", "label": "请求超时（秒）", "type": "number", "default": 20 }
                     ]
                 }
@@ -1243,11 +1243,11 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                             },
                             {
                                 "key": "proxy_url",
-                                "label": "独立代理地址（可选，留空跟随系统代理）",
+                                "label": "独立代理地址（可选，留空遵循「使用系统代理」开关）",
                                 "type": "text",
                                 "default": "",
-                                "placeholder": "留空自动继承系统全局代理；填 direct 强制直连；或填 http://IP:端口 / socks5://IP:端口",
-                                "help": "留空时自动继承 Hexgate「系统设置 → 代理」；填写完整代理地址可单独覆盖；填 direct 可强制直连。同时作用于网页预览抓取与 MTProto 登录连接"
+                                "placeholder": "留空默认直连（开启「使用系统代理」后走全局代理）；填 direct 强制直连；或填 http://IP:端口 / socks5://IP:端口",
+                                "help": "留空时默认直连，开启实例「使用系统代理」开关后走 Hexgate「系统设置 → 代理」；填写完整代理地址可单独覆盖；填 direct 可强制直连。同时作用于网页预览抓取与 MTProto 登录连接"
                             },
                             {
                                 "key": "timeout_sec",
@@ -1284,7 +1284,7 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                         { "key": "exclude_keywords", "label": "排除关键词（可选）", "type": "text" },
                         { "key": "nyaa_category", "label": "Nyaa 分类代码（仅 Nyaa 生效）", "type": "text", "default": "1_0" },
                         { "key": "nyaa_filter", "label": "Nyaa 过滤模式（仅 Nyaa 生效）", "type": "select", "default": "0", "options": ["0", "1", "2"] },
-                        { "key": "proxy_url", "label": "独立代理地址（可选，留空跟随系统代理）", "type": "text" }
+                        { "key": "proxy_url", "label": "独立代理地址（可选，留空遵循「使用系统代理」开关）", "type": "text" }
                     ]
                 }
             }),
@@ -2298,34 +2298,9 @@ fn extra_vec_str(inst: &PluginInstanceConfig, key: &str) -> Vec<String> {
     }
 }
 
-fn resolve_inst_target_url(inst: &PluginInstanceConfig) -> String {
-    let base = inst.base_url.trim();
-    if !base.is_empty() {
-        return base.to_owned();
-    }
-    for key in ["api_url", "base_url", "url", "rss_url"] {
-        let val = extra_str(inst, key);
-        if !val.is_empty() {
-            return val;
-        }
-    }
-    String::new()
-}
-
 fn effective_proxy(state: &AppState, inst: &PluginInstanceConfig) -> String {
-    let p = extra_str(inst, "proxy_url");
-    if !p.is_empty() {
-        return p;
-    }
-    let p2 = extra_str(inst, "proxy");
-    if !p2.is_empty() {
-        return p2;
-    }
-    let target_url = resolve_inst_target_url(inst);
-    if !target_url.is_empty() && hexgate_core::is_private_or_local_url(&target_url) {
-        return "direct".to_owned();
-    }
-    state.config.read().system.proxy.clone()
+    let global_proxy = system_proxy_opt(state);
+    crate::state::resolve_plugin_effective_proxy(inst, global_proxy.as_deref()).unwrap_or_default()
 }
 
 fn system_proxy_opt(state: &AppState) -> Option<String> {
@@ -2333,65 +2308,119 @@ fn system_proxy_opt(state: &AppState) -> Option<String> {
     if raw.is_empty() { None } else { Some(raw) }
 }
 
+fn json_value_as_opt_bool(v: &Value) -> Option<bool> {
+    if let Some(b) = v.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n != 0);
+    }
+    if let Some(n) = v.as_u64() {
+        return Some(n != 0);
+    }
+    if let Some(s) = v.as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => return Some(true),
+            "false" | "0" | "no" | "off" => return Some(false),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn json_nested_opt_bool(raw: &Value, key: &str) -> Option<bool> {
+    let unwrapped = raw.get("params").filter(|v| v.is_object()).unwrap_or(raw);
+    unwrapped
+        .get(key)
+        .or_else(|| raw.get(key))
+        .or_else(|| unwrapped.get("extra").and_then(Value::as_object).and_then(|e| e.get(key)))
+        .or_else(|| raw.get("extra").and_then(Value::as_object).and_then(|e| e.get(key)))
+        .and_then(json_value_as_opt_bool)
+}
+
+fn auth_params_want_system_proxy(state: &AppState, params: &Value) -> bool {
+    if let Some(flag) = json_nested_opt_bool(params, "use_proxy") {
+        return flag;
+    }
+    let instance_id = json_nested_str(params, "instance_id");
+    if !instance_id.is_empty() {
+        let cfg = state.config.read();
+        if let Some(inst) = cfg.plugins.instances.iter().find(|i| {
+            i.id.eq_ignore_ascii_case(&instance_id) || i.name.eq_ignore_ascii_case(&instance_id)
+        }) {
+            return inst.wants_system_proxy();
+        }
+    }
+    false
+}
+
 fn build_webdav_cfg(state: &AppState, inst: &PluginInstanceConfig) -> WebDavConfig {
     let global_proxy = system_proxy_opt(state);
-    let local_aware_proxy =
-        crate::state::resolve_local_aware_storage_proxy(inst, global_proxy.as_deref());
-    WebDavConfig::from_plugin_instance(inst).with_proxy_fallback(local_aware_proxy.as_deref())
+    let effective = crate::state::resolve_plugin_effective_proxy(inst, global_proxy.as_deref());
+    WebDavConfig::from_plugin_instance(inst).with_proxy_fallback(effective.as_deref())
 }
 
 fn build_openlist_cfg(state: &AppState, inst: &PluginInstanceConfig) -> OpenListConfig {
     let global_proxy = system_proxy_opt(state);
-    let local_aware_proxy =
-        crate::state::resolve_local_aware_storage_proxy(inst, global_proxy.as_deref());
-    OpenListConfig::from_plugin_instance(inst).with_proxy_fallback(local_aware_proxy.as_deref())
+    let effective = crate::state::resolve_plugin_effective_proxy(inst, global_proxy.as_deref());
+    OpenListConfig::from_plugin_instance(inst).with_proxy_fallback(effective.as_deref())
 }
 
 fn build_alipan_cfg(state: &AppState, inst: &PluginInstanceConfig) -> AlipanConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
     let global_proxy = system_proxy_opt(state);
+    let effective = crate::state::resolve_plugin_effective_proxy(inst, global_proxy.as_deref());
     AlipanConfig::from_plugin_instance(inst, Some(state_dir))
-        .with_proxy_fallback(global_proxy.as_deref())
+        .with_proxy_fallback(effective.as_deref())
 }
 
 fn build_pan123_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Pan123Config {
     let state_dir = state.data_dir().join("plugins").join("state");
     let global_proxy = system_proxy_opt(state);
+    let effective = crate::state::resolve_plugin_effective_proxy(inst, global_proxy.as_deref());
     Pan123Config::from_plugin_instance(inst, Some(state_dir))
-        .with_proxy_fallback(global_proxy.as_deref())
+        .with_proxy_fallback(effective.as_deref())
 }
 
 fn build_cloud189_cfg(state: &AppState, inst: &PluginInstanceConfig) -> Cloud189Config {
     let state_dir = state.data_dir().join("plugins").join("state");
     let global_proxy = system_proxy_opt(state);
+    let effective = crate::state::resolve_plugin_effective_proxy(inst, global_proxy.as_deref());
     Cloud189Config::from_plugin_instance(inst, Some(state_dir))
-        .with_proxy_fallback(global_proxy.as_deref())
+        .with_proxy_fallback(effective.as_deref())
 }
 
 fn build_guangya_cfg(state: &AppState, inst: &PluginInstanceConfig) -> GuangyaConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
     let global_proxy = system_proxy_opt(state);
+    let effective = crate::state::resolve_plugin_effective_proxy(inst, global_proxy.as_deref());
     GuangyaConfig::from_plugin_instance(inst, Some(state_dir))
-        .with_proxy_fallback(global_proxy.as_deref())
+        .with_proxy_fallback(effective.as_deref())
 }
 
 fn build_guangya_auth_cfg(state: &AppState, params: &Value) -> GuangyaConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
-    let global_proxy = system_proxy_opt(state);
+    let global_proxy = auth_params_want_system_proxy(state, params)
+        .then(|| system_proxy_opt(state))
+        .flatten();
     GuangyaConfig::from_auth_start_params(params, Some(state_dir))
         .with_proxy_fallback(global_proxy.as_deref())
 }
 
 fn build_cloud189_auth_cfg(state: &AppState, params: &Value) -> Cloud189Config {
     let state_dir = state.data_dir().join("plugins").join("state");
-    let global_proxy = system_proxy_opt(state);
+    let global_proxy = auth_params_want_system_proxy(state, params)
+        .then(|| system_proxy_opt(state))
+        .flatten();
     Cloud189Config::from_auth_start_params(params, Some(state_dir))
         .with_proxy_fallback(global_proxy.as_deref())
 }
 
 fn build_alipan_auth_cfg(state: &AppState, params: &Value) -> AlipanConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
-    let global_proxy = system_proxy_opt(state);
+    let global_proxy = auth_params_want_system_proxy(state, params)
+        .then(|| system_proxy_opt(state))
+        .flatten();
     AlipanConfig::from_auth_start_params(params, Some(state_dir))
         .with_proxy_fallback(global_proxy.as_deref())
 }
@@ -2399,11 +2428,27 @@ fn build_alipan_auth_cfg(state: &AppState, params: &Value) -> AlipanConfig {
 fn build_dian115_source(
     state: &AppState,
     inst: &PluginInstanceConfig,
-) -> hexgate_core::Result<Dian115Source> {
-    let state_dir = state.data_dir().join("plugins").join("state");
+) -> hexgate_core::Result<std::sync::Arc<Dian115Source>> {
     let sys_proxy = state.config.read().system.proxy.clone();
     let proxy_opt = (!sys_proxy.trim().is_empty()).then_some(sys_proxy.as_str());
-    Dian115Source::from_plugin_instance(inst, proxy_opt, Some(state_dir))
+    let id = if !inst.id.trim().is_empty() {
+        inst.id.trim()
+    } else {
+        inst.name.trim()
+    };
+    let fp = AppState::dian115_instance_fingerprint(inst, proxy_opt);
+    if !id.is_empty()
+        && let Some(entry) = state.dian115_sources.get(id)
+        && entry.value().0 == fp
+    {
+        return Ok(entry.value().1.clone());
+    }
+    let state_dir = state.plugin_host.state_dir().to_path_buf();
+    Ok(std::sync::Arc::new(Dian115Source::from_plugin_instance(
+        inst,
+        proxy_opt,
+        Some(state_dir),
+    )?))
 }
 
 #[allow(dead_code)]
@@ -2555,13 +2600,14 @@ fn json_nested_i32(raw: &Value, key: &str) -> i32 {
 
 /// Hydrate Telegram MTProto credentials from auth/action request params, automatically resolving
 /// masked `"********"` secrets (or empty values when `instance_id` is supplied) from saved `"tg"`
-/// instances in `state.config`, and falling back `proxy_url` to global proxy while preserving
-/// explicit `"direct"` / `"none"` / `"off"`.
+/// instances in `state.config`, and falling back `proxy_url` to global proxy only when `use_proxy`
+/// is explicitly enabled while preserving explicit `"direct"` / `"none"` / `"off"`.
 fn hydrate_tg_credentials(state: &AppState, params: &Value) -> (i32, String, String, String) {
     let mut api_id = json_nested_i32(params, "api_id");
     let mut api_hash = json_nested_str(params, "api_hash");
     let mut token = json_nested_str(params, "token");
     let mut proxy_url = json_nested_str(params, "proxy_url");
+    let mut use_proxy = json_nested_opt_bool(params, "use_proxy");
     let instance_id = json_nested_str(params, "instance_id");
 
     let api_hash_masked = is_secret_mask_sentinel(&api_hash);
@@ -2573,7 +2619,7 @@ fn hydrate_tg_credentials(state: &AppState, params: &Value) -> (i32, String, Str
     if need_api_hash
         || need_token
         || (api_id <= 0 && !instance_id.is_empty())
-        || (proxy_url.is_empty() && !instance_id.is_empty())
+        || (proxy_url.is_empty() && (!instance_id.is_empty() || (use_proxy.is_none() && api_id > 0)))
     {
         let tg_instances: Vec<&PluginInstanceConfig> = cfg
             .plugins
@@ -2648,6 +2694,9 @@ fn hydrate_tg_credentials(state: &AppState, params: &Value) -> (i32, String, Str
                     }
                 }
             }
+            if use_proxy.is_none() {
+                use_proxy = Some(inst.wants_system_proxy());
+            }
         }
     }
 
@@ -2657,7 +2706,7 @@ fn hydrate_tg_credentials(state: &AppState, params: &Value) -> (i32, String, Str
     if is_secret_mask_sentinel(&token) {
         token.clear();
     }
-    if proxy_url.is_empty() {
+    if proxy_url.is_empty() && use_proxy.unwrap_or(false) {
         let sys_proxy = cfg.system.proxy.trim();
         if !sys_proxy.is_empty() {
             proxy_url = sys_proxy.to_owned();
@@ -2819,16 +2868,11 @@ async fn run_instance_connectivity_test(
     let result: Result<(String, Value, usize), String> = match kind.as_str() {
         "115" => {
             if !inst.token.trim().is_empty() {
-                // Match Go (`drivers/115/plugin.go`): only honor explicit per-instance proxy
-                // overrides; never inherit global `system.proxy` for 115 connectivity checks.
-                let proxy = {
-                    let p = extra_str(&inst, "proxy_url");
-                    if !p.is_empty() { p } else { extra_str(&inst, "proxy") }
-                };
-                match Pan115Client::from_cookie(
-                    inst.token.trim(),
-                    (!proxy.trim().is_empty()).then_some(proxy.as_str()),
-                ) {
+                // Default direct; honor explicit per-instance proxy override or opt-in `use_proxy`.
+                let global_proxy = system_proxy_opt(&state);
+                let proxy =
+                    crate::state::resolve_plugin_effective_proxy(&inst, global_proxy.as_deref());
+                match Pan115Client::from_cookie(inst.token.trim(), proxy.as_deref()) {
                     Ok(client) => match client.get_user().await {
                         Ok(u) => match client.list_page("0", 0, 100, true, None).await {
                             Ok((entries, total)) => Ok((
@@ -3098,6 +3142,9 @@ async fn run_instance_connectivity_test(
             if inst.base_url.trim().is_empty() {
                 Err("base_url is required".into())
             } else {
+                let global_proxy = system_proxy_opt(&state);
+                let proxy =
+                    crate::state::resolve_plugin_effective_proxy(&inst, global_proxy.as_deref());
                 let dl = QBittorrentClient::new(
                     "test-qb",
                     &inst.base_url,
@@ -3108,7 +3155,8 @@ async fn run_instance_connectivity_test(
                     extra_str(&inst, "default_save_path"),
                     extra_str(&inst, "default_category"),
                     inst.insecure_tls,
-                );
+                )
+                .with_proxy(proxy.as_deref());
                 dl.get_version_and_free_space()
                     .await
                     .and_then(|st| {
@@ -3125,13 +3173,17 @@ async fn run_instance_connectivity_test(
             if inst.base_url.trim().is_empty() {
                 Err("base_url is required".into())
             } else {
+                let global_proxy = system_proxy_opt(&state);
+                let proxy =
+                    crate::state::resolve_plugin_effective_proxy(&inst, global_proxy.as_deref());
                 let dl = TransmissionClient::new(
                     "test-tr",
                     &inst.base_url,
                     &inst.username,
                     &inst.password,
                 )
-                .with_defaults(extra_str(&inst, "default_save_path"), inst.insecure_tls);
+                .with_defaults(extra_str(&inst, "default_save_path"), inst.insecure_tls)
+                .with_proxy(proxy.as_deref());
                 dl.get_version_and_free_space()
                     .await
                     .and_then(|st| {
@@ -4540,25 +4592,36 @@ fn resolve_oauth_token_exchange_proxy(
     inst: Option<&PluginInstanceConfig>,
     global_proxy: &str,
 ) -> Option<String> {
-    if crate::state::is_private_or_local_base_url(token_url) {
-        return Some("direct".to_owned());
-    }
     if let Some(inst) = inst {
         let inst_proxy = extra_str(inst, "proxy_url");
         if !inst_proxy.is_empty() {
+            if matches!(
+                inst_proxy.trim().to_ascii_lowercase().as_str(),
+                "direct" | "none" | "off"
+            ) {
+                return Some("direct".to_owned());
+            }
             return Some(inst_proxy);
         }
         let inst_proxy_alt = extra_str(inst, "proxy");
         if !inst_proxy_alt.is_empty() {
+            if matches!(
+                inst_proxy_alt.trim().to_ascii_lowercase().as_str(),
+                "direct" | "none" | "off"
+            ) {
+                return Some("direct".to_owned());
+            }
             return Some(inst_proxy_alt);
         }
+        if inst.wants_system_proxy() {
+            let gp = global_proxy.trim();
+            return (!gp.is_empty()).then(|| gp.to_owned());
+        }
     }
-    let gp = global_proxy.trim();
-    if !gp.is_empty() {
-        Some(gp.to_owned())
-    } else {
-        None
+    if crate::state::is_private_or_local_base_url(token_url) {
+        return Some("direct".to_owned());
     }
+    None
 }
 
 fn build_oauth_token_exchange_client(
@@ -4575,12 +4638,8 @@ fn build_oauth_token_exchange_client(
         builder = builder.danger_accept_invalid_certs(true);
     }
 
-    if crate::state::is_private_or_local_base_url(token_url) {
-        builder = builder.no_proxy();
-    } else {
-        let effective = resolve_oauth_token_exchange_proxy(token_url, inst, global_proxy);
-        builder = hexgate_drivers::apply_optional_proxy(builder, effective.as_deref());
-    }
+    let effective = resolve_oauth_token_exchange_proxy(token_url, inst, global_proxy);
+    builder = hexgate_drivers::apply_optional_proxy(builder, effective.as_deref());
 
     builder
         .build()
@@ -4931,13 +4990,12 @@ fn resolve_plugin_oauth_callback_action(
     (None, display_name)
 }
 
-fn inject_system_proxy_into_action_params(state: &AppState, plugin_id: &str, params: &mut Value) {
+fn inject_system_proxy_into_action_params(state: &AppState, _plugin_id: &str, params: &mut Value) {
     let sys_proxy = state.config.read().system.proxy.trim().to_owned();
     if sys_proxy.is_empty() {
         return;
     }
-    let is_source = resolve_plugin_category(state, plugin_id) == "source";
-    if !is_source {
+    if !auth_params_want_system_proxy(state, params) {
         return;
     }
     if let Some(obj) = params.as_object_mut() {
@@ -4949,12 +5007,7 @@ fn inject_system_proxy_into_action_params(state: &AppState, plugin_id: &str, par
                 .get("proxy")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
-        let base_url = obj
-            .get("base_url")
-            .or_else(|| obj.get("url"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !has_proxy && !crate::state::is_private_or_local_base_url(base_url) {
+        if !has_proxy {
             obj.insert("proxy_url".into(), Value::String(sys_proxy));
             obj.insert("_proxy_source".into(), Value::String("system".into()));
         }
@@ -8573,15 +8626,8 @@ fn parse_loose_bool(raw: &str) -> bool {
 fn resolve_package_proxy_opts(state: &AppState, use_proxy: Option<bool>) -> (bool, Option<String>) {
     let sys_proxy = state.config.read().system.proxy.trim().to_owned();
     match use_proxy {
-        Some(false) => (false, None),
         Some(true) => (true, (!sys_proxy.is_empty()).then_some(sys_proxy)),
-        None => {
-            if sys_proxy.is_empty() {
-                (false, None)
-            } else {
-                (true, Some(sys_proxy))
-            }
-        }
+        Some(false) | None => (false, None),
     }
 }
 
@@ -10190,6 +10236,9 @@ async fn patch_instance_ui_config(
         if let Some(v) = obj.get("insecure_tls").and_then(Value::as_bool) {
             target.insecure_tls = v;
         }
+        if let Some(v) = obj.get("use_proxy").and_then(Value::as_bool) {
+            target.use_proxy = v;
+        }
         if let Some(v) = obj.get("password").and_then(Value::as_str) {
             if v == "__CLEAR__" {
                 target.password.clear();
@@ -10892,6 +10941,19 @@ mod tests {
             .clone();
         let d115_src = build_dian115_source(&state, &d115_inst).unwrap();
         assert_eq!(d115_src.account_count(), 2);
+        // When the live cached Dian115Source matches the fingerprint, `build_dian115_source` reuses it
+        // without rebuilding, and unsaved test edits do not overwrite the live cache.
+        let cached_d115 = state.get_or_build_dian115_source(&d115_inst).unwrap();
+        let reused_d115 = build_dian115_source(&state, &d115_inst).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&cached_d115, &reused_d115));
+        let mut unsaved_d115 = d115_inst.clone();
+        unsaved_d115.base_url = "https://alt.dian115.example".into();
+        let ephemeral_d115 = build_dian115_source(&state, &unsaved_d115).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&cached_d115, &ephemeral_d115));
+        assert!(std::sync::Arc::ptr_eq(
+            &cached_d115,
+            &state.get_live_dian115_source("dian115-main").unwrap()
+        ));
 
         // Exercise all 7+ TG actions end-to-end against mounted FTS5 state.tg_history!
         let (st_sync, _, body_sync) = send_req(
@@ -11109,8 +11171,10 @@ mod tests {
             state.persist_config(None, cfg).unwrap();
         }
 
-        // 2. Unit-verify `hydrate_tg_credentials` resolves masked api_hash/token & preserves explicit direct
-        let (hid, hhash, htok, hproxy) = hydrate_tg_credentials(
+        // 2. Unit-verify `hydrate_tg_credentials` resolves masked api_hash/token,
+        //    defaults to direct when use_proxy=false, inherits system.proxy when use_proxy=true,
+        //    and preserves explicit direct override.
+        let (hid, hhash, htok, hproxy_default) = hydrate_tg_credentials(
             &state,
             &json!({
                 "params": {
@@ -11124,7 +11188,21 @@ mod tests {
         assert_eq!(hid, 246810);
         assert_eq!(hhash, "deadbeef0123456789abcdef01234567");
         assert_eq!(htok, "saved_session_token_b64");
-        assert_eq!(hproxy, "http://127.0.0.1:7890");
+        assert_eq!(hproxy_default, "");
+
+        let (_, _, _, hproxy_opt_in) = hydrate_tg_credentials(
+            &state,
+            &json!({
+                "params": {
+                    "api_id": 246810,
+                    "api_hash": "********",
+                    "token": "********",
+                    "use_proxy": true,
+                    "proxy_url": ""
+                }
+            }),
+        );
+        assert_eq!(hproxy_opt_in, "http://127.0.0.1:7890");
 
         let (_, hhash2, _, hproxy_direct) = hydrate_tg_credentials(
             &state,
@@ -11132,6 +11210,7 @@ mod tests {
                 "params": {
                     "instance_id": "tg-saved",
                     "api_hash": "",
+                    "use_proxy": true,
                     "proxy_url": "direct"
                 }
             }),
@@ -12574,15 +12653,16 @@ mod tests {
     async fn p1_29_package_check_update_and_upgrade_use_live_system_proxy() {
         let (_dir, state, app, tok) = test_app_and_token().await;
 
-        // 1. Verify resolve_package_proxy_opts tracks live config.system.proxy mutations
+        // 1. Verify resolve_package_proxy_opts defaults to direct (None => false) and tracks live config.system.proxy when opted in (Some(true))
         assert_eq!(resolve_package_proxy_opts(&state, None), (false, None));
         {
             let mut cfg = state.config.read().clone();
             cfg.system.proxy = "http://127.0.0.1:19999".into();
             state.persist_config(None, cfg).unwrap();
         }
+        assert_eq!(resolve_package_proxy_opts(&state, None), (false, None));
         assert_eq!(
-            resolve_package_proxy_opts(&state, None),
+            resolve_package_proxy_opts(&state, Some(true)),
             (true, Some("http://127.0.0.1:19999".into()))
         );
         assert_eq!(resolve_package_proxy_opts(&state, Some(false)), (false, None));
@@ -12655,13 +12735,15 @@ mod tests {
         assert_eq!(direct_val["has_update"], true);
         assert_eq!(direct_val["latest_version"], "2.0.0");
 
-        // With live invalid proxy URL in config.system.proxy + default use_proxy, check-update MUST attempt live proxy and fail rather than ignoring config.system.proxy!
+        // With live invalid proxy URL in config.system.proxy:
+        // - default (omitted use_proxy) stays direct and succeeds against local mock manifest
+        // - explicit use_proxy=true MUST attempt live proxy and fail rather than ignoring config.system.proxy!
         {
             let mut cfg = state.config.read().clone();
             cfg.system.proxy = "http://127.0.0.1:1".into();
             state.persist_config(None, cfg).unwrap();
         }
-        let (st_proxied, _, _) = send_req(
+        let (st_default_direct, _, body_default_direct) = send_req(
             &app,
             "POST",
             "/api/plugins/packages/demo-live-proxy/check-update",
@@ -12669,10 +12751,23 @@ mod tests {
             Some(json!({})),
         )
         .await;
+        assert_eq!(
+            st_default_direct,
+            StatusCode::OK,
+            "omitted use_proxy must default to direct even when system.proxy is set: {body_default_direct}"
+        );
+        let (st_proxied, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/demo-live-proxy/check-update",
+            Some(&tok),
+            Some(json!({ "use_proxy": true })),
+        )
+        .await;
         assert_ne!(
             st_proxied,
             StatusCode::OK,
-            "check-update must honor live config.system.proxy instead of silently bypassing it"
+            "check-update with use_proxy=true must honor live config.system.proxy instead of silently bypassing it"
         );
     }
 
@@ -13872,8 +13967,8 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. External UDS auth flow start injects system.proxy into params
-        let (st_auth, _, body_auth) = send_req(
+        // 1a. External UDS auth flow start defaults to direct (no system.proxy injection)
+        let (st_auth_dir, _, body_auth_dir) = send_req(
             &app,
             "POST",
             "/api/plugins/proxysrc/auth/qr_proxy/start",
@@ -13881,12 +13976,29 @@ mod tests {
             Some(json!({ "params": {} })),
         )
         .await;
-        assert_eq!(st_auth, StatusCode::OK, "auth_start={body_auth}");
+        assert_eq!(st_auth_dir, StatusCode::OK, "auth_start={body_auth_dir}");
         {
             let got = captured.lock().unwrap();
             assert_eq!(got.len(), 1);
-            assert_eq!(got[0]["params"]["proxy_url"], "http://127.0.0.1:7890");
-            assert_eq!(got[0]["params"]["_proxy_source"], "system");
+            assert!(got[0]["params"].get("proxy_url").is_none());
+            assert!(got[0]["params"].get("_proxy_source").is_none());
+        }
+
+        // 1b. With use_proxy=true, external UDS auth flow start injects system.proxy into params
+        let (st_auth, _, body_auth) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/proxysrc/auth/qr_proxy/start",
+            Some(&tok),
+            Some(json!({ "params": { "use_proxy": true } })),
+        )
+        .await;
+        assert_eq!(st_auth, StatusCode::OK, "auth_start={body_auth}");
+        {
+            let got = captured.lock().unwrap();
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[1]["params"]["proxy_url"], "http://127.0.0.1:7890");
+            assert_eq!(got[1]["params"]["_proxy_source"], "system");
         }
 
         // 2. PT site catalog response includes `data.sites` aligned with Go/frontend
@@ -14898,7 +15010,7 @@ mod tests {
             cfg.system.proxy = "http://127.0.0.1:7890".into();
         }
 
-        // 1. Empty string `proxy_url: ""` on public source plugin inherits system.proxy
+        // 1a. Empty string `proxy_url: ""` with use_proxy=false stays direct (no system.proxy injection)
         let mut extra_empty = BTreeMap::new();
         extra_empty.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
         let src_public = PluginInstanceConfig {
@@ -14911,11 +15023,22 @@ mod tests {
             extra: extra_empty,
             ..Default::default()
         };
-        let out_pub = build_remote_instance_config_json(&state, &src_public, "src-pub", "pt");
+        let out_pub_default =
+            build_remote_instance_config_json(&state, &src_public, "src-pub", "pt");
+        assert_eq!(out_pub_default["extra"]["proxy_url"], "");
+        assert!(out_pub_default["extra"].get("_proxy_source").is_none());
+
+        // 1b. With use_proxy=true, public source plugin inherits system.proxy
+        let src_public_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..src_public
+        };
+        let out_pub =
+            build_remote_instance_config_json(&state, &src_public_proxied, "src-pub", "pt");
         assert_eq!(out_pub["extra"]["proxy_url"], "http://127.0.0.1:7890");
         assert_eq!(out_pub["extra"]["_proxy_source"], "system");
 
-        // 2. Private `base_url` does NOT inherit system.proxy
+        // 2. Private `base_url` with use_proxy=false does NOT inherit system.proxy
         let mut extra_lan = BTreeMap::new();
         extra_lan.insert("proxy_url".into(), serde_yaml_ng::Value::String("".into()));
         let src_lan = PluginInstanceConfig {
@@ -14932,7 +15055,7 @@ mod tests {
         assert_eq!(out_lan["extra"]["proxy_url"], "");
         assert!(out_lan["extra"].get("_proxy_source").is_none());
 
-        // 3. Storage plugin does NOT inherit system.proxy
+        // 3. Storage plugin defaults to direct (use_proxy=false), and opts in when use_proxy=true
         let storage_inst = PluginInstanceConfig {
             id: "stor-1".into(),
             name: "WebDAV".into(),
@@ -14946,6 +15069,19 @@ mod tests {
             build_remote_instance_config_json(&state, &storage_inst, "stor-1", "webdav");
         assert!(out_stor["extra"].get("proxy_url").is_none());
         assert!(out_stor["extra"].get("_proxy_source").is_none());
+
+        let storage_inst_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..storage_inst
+        };
+        let out_stor_proxied = build_remote_instance_config_json(
+            &state,
+            &storage_inst_proxied,
+            "stor-1",
+            "webdav",
+        );
+        assert_eq!(out_stor_proxied["extra"]["proxy_url"], "http://127.0.0.1:7890");
+        assert_eq!(out_stor_proxied["extra"]["_proxy_source"], "system");
     }
 
     #[test]
@@ -15143,9 +15279,9 @@ mod tests {
             cfg.system.proxy = sys_proxy.into();
         }
 
-        // 1. Third-party cloud storage builders inherit global `system.proxy` when unset,
-        //    and preserve explicit `"direct"` or custom proxy overrides.
-        let mk_inst = |kind: &str, base_url: &str, proxy: Option<&str>| {
+        // 1. Third-party cloud storage builders default to direct when use_proxy=false,
+        //    inherit global `system.proxy` when use_proxy=true, and preserve explicit `"direct"` or custom proxy overrides.
+        let mk_inst = |kind: &str, base_url: &str, use_proxy: bool, proxy: Option<&str>| {
             let mut extra = BTreeMap::new();
             if let Some(p) = proxy {
                 extra.insert("proxy_url".into(), serde_yaml_ng::Value::String(p.into()));
@@ -15156,6 +15292,7 @@ mod tests {
                 plugin_type: kind.into(),
                 category: "storage".into(),
                 enabled: true,
+                use_proxy,
                 base_url: base_url.into(),
                 extra,
                 ..Default::default()
@@ -15163,84 +15300,115 @@ mod tests {
         };
 
         assert_eq!(
-            build_alipan_cfg(&state, &mk_inst("alipan", "", None)).proxy_url,
+            build_alipan_cfg(&state, &mk_inst("alipan", "", false, None)).proxy_url,
+            ""
+        );
+        assert_eq!(
+            build_alipan_cfg(&state, &mk_inst("alipan", "", true, None)).proxy_url,
             sys_proxy
         );
         assert_eq!(
-            build_alipan_cfg(&state, &mk_inst("alipan", "", Some("direct"))).proxy_url,
+            build_alipan_cfg(&state, &mk_inst("alipan", "", true, Some("direct"))).proxy_url,
             "direct"
         );
         assert_eq!(
-            build_alipan_cfg(&state, &mk_inst("alipan", "", Some("http://10.0.0.2:8080")))
-                .proxy_url,
+            build_alipan_cfg(
+                &state,
+                &mk_inst("alipan", "", false, Some("http://10.0.0.2:8080"))
+            )
+            .proxy_url,
             "http://10.0.0.2:8080"
         );
 
         assert_eq!(
-            build_pan123_cfg(&state, &mk_inst("123pan", "", None)).proxy_url,
+            build_pan123_cfg(&state, &mk_inst("123pan", "", false, None)).proxy_url,
+            ""
+        );
+        assert_eq!(
+            build_pan123_cfg(&state, &mk_inst("123pan", "", true, None)).proxy_url,
             sys_proxy
         );
         assert_eq!(
-            build_pan123_cfg(&state, &mk_inst("123pan", "", Some("direct"))).proxy_url,
+            build_pan123_cfg(&state, &mk_inst("123pan", "", true, Some("direct"))).proxy_url,
             "direct"
         );
 
         assert_eq!(
-            build_cloud189_cfg(&state, &mk_inst("cloud189", "", None)).proxy_url,
+            build_cloud189_cfg(&state, &mk_inst("cloud189", "", false, None)).proxy_url,
+            ""
+        );
+        assert_eq!(
+            build_cloud189_cfg(&state, &mk_inst("cloud189", "", true, None)).proxy_url,
             sys_proxy
         );
         assert_eq!(
-            build_cloud189_cfg(&state, &mk_inst("cloud189", "", Some("direct"))).proxy_url,
+            build_cloud189_cfg(&state, &mk_inst("cloud189", "", true, Some("direct"))).proxy_url,
             "direct"
         );
 
         assert_eq!(
-            build_guangya_cfg(&state, &mk_inst("guangyapan", "", None)).proxy_url,
+            build_guangya_cfg(&state, &mk_inst("guangyapan", "", false, None)).proxy_url,
+            ""
+        );
+        assert_eq!(
+            build_guangya_cfg(&state, &mk_inst("guangyapan", "", true, None)).proxy_url,
             sys_proxy
         );
         assert_eq!(
-            build_guangya_cfg(&state, &mk_inst("guangyapan", "", Some("direct"))).proxy_url,
+            build_guangya_cfg(&state, &mk_inst("guangyapan", "", true, Some("direct"))).proxy_url,
             "direct"
         );
 
-        // 2. QR auth start configs inherit global `system.proxy` fallback and honor explicit `"direct"`.
+        // 2. QR auth start configs default to direct, inherit global `system.proxy` when use_proxy=true, and honor explicit `"direct"`.
+        assert_eq!(build_guangya_auth_cfg(&state, &json!({})).proxy_url, "");
         assert_eq!(
-            build_guangya_auth_cfg(&state, &json!({})).proxy_url,
+            build_guangya_auth_cfg(&state, &json!({ "params": { "use_proxy": true } })).proxy_url,
             sys_proxy
         );
         assert_eq!(
-            build_guangya_auth_cfg(&state, &json!({ "params": { "proxy_url": "direct" } }))
+            build_guangya_auth_cfg(
+                &state,
+                &json!({ "params": { "use_proxy": true, "proxy_url": "direct" } })
+            )
+            .proxy_url,
+            "direct"
+        );
+        assert_eq!(build_cloud189_auth_cfg(&state, &json!({})).proxy_url, "");
+        assert_eq!(
+            build_cloud189_auth_cfg(&state, &json!({ "use_proxy": true })).proxy_url,
+            sys_proxy
+        );
+        assert_eq!(
+            build_cloud189_auth_cfg(&state, &json!({ "use_proxy": true, "proxy_url": "direct" }))
                 .proxy_url,
             "direct"
         );
+        assert_eq!(build_alipan_auth_cfg(&state, &json!({})).proxy_url, "");
         assert_eq!(
-            build_cloud189_auth_cfg(&state, &json!({})).proxy_url,
+            build_alipan_auth_cfg(&state, &json!({ "params": { "use_proxy": true } })).proxy_url,
             sys_proxy
         );
         assert_eq!(
-            build_cloud189_auth_cfg(&state, &json!({ "proxy_url": "direct" })).proxy_url,
-            "direct"
-        );
-        assert_eq!(
-            build_alipan_auth_cfg(&state, &json!({})).proxy_url,
-            sys_proxy
-        );
-        assert_eq!(
-            build_alipan_auth_cfg(&state, &json!({ "params": { "proxy_url": "direct" } }))
-                .proxy_url,
+            build_alipan_auth_cfg(
+                &state,
+                &json!({ "params": { "use_proxy": true, "proxy_url": "direct" } })
+            )
+            .proxy_url,
             "direct"
         );
 
-        // 3. WebDAV & OpenList: public URL inherits global proxy; explicit `"direct"` stays `"direct"`;
-        //    private/LAN URL delegates to `resolve_local_aware_storage_proxy` (never inherits global proxy,
-        //    resolving to `"direct"` or empty direct bypass).
-        let pub_wd = mk_inst("webdav", "https://dav.example.com", None);
+        // 3. WebDAV & OpenList: public URL defaults to direct when use_proxy=false, inherits global proxy when use_proxy=true;
+        //    explicit `"direct"` stays `"direct"`; private/LAN URL delegates to `resolve_local_aware_storage_proxy`.
+        let pub_wd_default = mk_inst("webdav", "https://dav.example.com", false, None);
+        assert_eq!(build_webdav_cfg(&state, &pub_wd_default).proxy_url, "");
+
+        let pub_wd = mk_inst("webdav", "https://dav.example.com", true, None);
         assert_eq!(build_webdav_cfg(&state, &pub_wd).proxy_url, sys_proxy);
 
-        let pub_wd_dir = mk_inst("webdav", "https://dav.example.com", Some("direct"));
+        let pub_wd_dir = mk_inst("webdav", "https://dav.example.com", true, Some("direct"));
         assert_eq!(build_webdav_cfg(&state, &pub_wd_dir).proxy_url, "direct");
 
-        let lan_wd = mk_inst("webdav", "http://192.168.1.10:5244/dav", None);
+        let lan_wd = mk_inst("webdav", "http://192.168.1.10:5244/dav", false, None);
         let expected_lan_wd =
             crate::state::resolve_local_aware_storage_proxy(&lan_wd, Some(sys_proxy))
                 .unwrap_or_default();
@@ -15252,10 +15420,13 @@ mod tests {
             "LAN WebDAV must not inherit system.proxy, got {actual_lan_wd:?}"
         );
 
-        let pub_ol = mk_inst("openlist", "https://alist.example.com", None);
+        let pub_ol_default = mk_inst("openlist", "https://alist.example.com", false, None);
+        assert_eq!(build_openlist_cfg(&state, &pub_ol_default).proxy_url, "");
+
+        let pub_ol = mk_inst("openlist", "https://alist.example.com", true, None);
         assert_eq!(build_openlist_cfg(&state, &pub_ol).proxy_url, sys_proxy);
 
-        let lan_ol = mk_inst("openlist", "http://127.0.0.1:5244", None);
+        let lan_ol = mk_inst("openlist", "http://127.0.0.1:5244", false, None);
         let expected_lan_ol =
             crate::state::resolve_local_aware_storage_proxy(&lan_ol, Some(sys_proxy))
                 .unwrap_or_default();
@@ -15292,8 +15463,29 @@ mod tests {
         };
         let pub_url = "http://oauth.example.test/oauth/token";
         let lan_url = "http://192.168.1.50:8080/oauth/token";
+        // Default without instance or with use_proxy=false stays direct (None)
         assert_eq!(
-            resolve_oauth_token_exchange_proxy(pub_url, None, "http://127.0.0.1:7890").as_deref(),
+            resolve_oauth_token_exchange_proxy(pub_url, None, "http://127.0.0.1:7890"),
+            None
+        );
+        assert_eq!(
+            resolve_oauth_token_exchange_proxy(
+                pub_url,
+                Some(&mk_inst(None)),
+                "http://127.0.0.1:7890",
+            ),
+            None
+        );
+        // Instance with use_proxy=true falls back to global system.proxy
+        let mut inst_opt_in = mk_inst(None);
+        inst_opt_in.use_proxy = true;
+        assert_eq!(
+            resolve_oauth_token_exchange_proxy(
+                pub_url,
+                Some(&inst_opt_in),
+                "http://127.0.0.1:7890",
+            )
+            .as_deref(),
             Some("http://127.0.0.1:7890")
         );
         assert_eq!(
@@ -15321,7 +15513,7 @@ mod tests {
                 "http://127.0.0.1:7890",
             )
             .as_deref(),
-            Some("none")
+            Some("direct")
         );
         assert_eq!(
             resolve_oauth_token_exchange_proxy(
@@ -15330,15 +15522,10 @@ mod tests {
                 "http://127.0.0.1:7890",
             )
             .as_deref(),
-            Some("off")
+            Some("direct")
         );
         assert_eq!(
-            resolve_oauth_token_exchange_proxy(
-                lan_url,
-                Some(&mk_inst(Some(("proxy_url", "http://10.0.0.2:8080")))),
-                "http://127.0.0.1:7890",
-            )
-            .as_deref(),
+            resolve_oauth_token_exchange_proxy(lan_url, None, "http://127.0.0.1:7890").as_deref(),
             Some("direct")
         );
         for direct_override in ["direct", "none", "off"] {
@@ -15462,7 +15649,7 @@ mod tests {
         assert_eq!(inst_exchanged.access_token, "proxied-oauth-tok");
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
 
-        // 3c. Public token_url without instance proxy falls back to global `system.proxy`.
+        // 3c. Public token_url with instance use_proxy=true falls back to global `system.proxy`.
         {
             let mut cfg = state.config.write();
             cfg.system.proxy = proxy_url_str;
@@ -15471,11 +15658,11 @@ mod tests {
             &state,
             &pending,
             Some(&pub_meta),
-            None,
+            Some(&inst_opt_in),
             "code-global-proxy",
         )
         .await
-        .expect("public OAuth exchange must fall back to global system.proxy");
+        .expect("public OAuth exchange with use_proxy=true must fall back to global system.proxy");
         assert_eq!(global_exchanged.access_token, "proxied-oauth-tok");
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
     }
@@ -15760,16 +15947,22 @@ srv.serve_forever()
             cfg.system.proxy = "http://127.0.0.1:7890".into();
         }
 
-        let mut params = json!({ "base_url": "https://ext.example.org" });
+        // Default without use_proxy=true stays direct (no proxy_url injected)
+        let mut default_params = json!({ "base_url": "https://ext.example.org" });
+        inject_system_proxy_into_action_params(&state, "extsrc", &mut default_params);
+        assert!(default_params.get("proxy_url").is_none());
+
+        // Opt-in use_proxy=true injects system.proxy for stopped external plugin
+        let mut params = json!({ "base_url": "https://ext.example.org", "use_proxy": true });
         inject_system_proxy_into_action_params(&state, "extsrc", &mut params);
         assert_eq!(
             params["proxy_url"].as_str(),
             Some("http://127.0.0.1:7890"),
-            "stopped external source plugin must receive system.proxy injection, got: {params}"
+            "stopped external source plugin with use_proxy=true must receive system.proxy injection, got: {params}"
         );
         assert_eq!(params["_proxy_source"].as_str(), Some("system"));
 
-        // Private/local base_url must still skip system.proxy injection
+        // Private/local base_url without use_proxy=true skips system.proxy injection
         let mut local_params = json!({ "base_url": "http://127.0.0.1:9117" });
         inject_system_proxy_into_action_params(&state, "extsrc", &mut local_params);
         assert!(local_params.get("proxy_url").is_none());
@@ -16014,7 +16207,7 @@ srv.serve_forever()
         };
         assert_eq!(build_pt_cfg(&state, &lan_api_pt).proxy_url, "direct");
 
-        // 4. Public PT URL still inherits system.proxy and forwards auth_type.
+        // 4. Public PT URL defaults to direct ("") when use_proxy=false and inherits system.proxy when use_proxy=true.
         let mut pub_pt_extra = BTreeMap::new();
         pub_pt_extra.insert(
             "auth_type".into(),
@@ -16030,7 +16223,15 @@ srv.serve_forever()
             extra: pub_pt_extra,
             ..Default::default()
         };
-        let pub_pt_cfg = build_pt_cfg(&state, &pub_pt);
+        let pub_pt_default_cfg = build_pt_cfg(&state, &pub_pt);
+        assert_eq!(pub_pt_default_cfg.proxy_url, "");
+        assert_eq!(pub_pt_default_cfg.auth_type, "cookie");
+
+        let pub_pt_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..pub_pt
+        };
+        let pub_pt_cfg = build_pt_cfg(&state, &pub_pt_proxied);
         assert_eq!(pub_pt_cfg.proxy_url, "http://127.0.0.1:7890");
         assert_eq!(pub_pt_cfg.auth_type, "cookie");
 
@@ -16087,8 +16288,14 @@ srv.serve_forever()
             base_url: "https://pansou.example.com".into(),
             ..Default::default()
         };
+        assert_eq!(build_pansou_cfg(&state, &pub_pansou).proxy_url, "");
+
+        let pub_pansou_proxied = PluginInstanceConfig {
+            use_proxy: true,
+            ..pub_pansou
+        };
         assert_eq!(
-            build_pansou_cfg(&state, &pub_pansou).proxy_url,
+            build_pansou_cfg(&state, &pub_pansou_proxied).proxy_url,
             "http://127.0.0.1:7890"
         );
     }

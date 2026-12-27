@@ -129,6 +129,7 @@ export default function DownloadersPanel({ tabBar, onChanged, onCountChange, onO
       username: inst.username || "",
       password: inst.password || "",
       insecure_tls: Boolean(inst.insecure_tls),
+      use_proxy: Boolean(inst.use_proxy),
       extra: { ...(inst.extra || {}) },
     })
     setDetectResult(initialDetect ?? null)

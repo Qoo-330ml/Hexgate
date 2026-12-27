@@ -482,6 +482,8 @@ pub struct QBittorrentClient {
     password: String,
     default_save_path: String,
     default_category: String,
+    insecure_tls: bool,
+    proxy_url: Option<String>,
     http: reqwest::Client,
     auth_epoch: AtomicU64,
     auth_mu: AsyncMutex<()>,
@@ -499,11 +501,7 @@ impl QBittorrentClient {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .cookie_store(true)
-            .timeout(Duration::from_secs(25))
-            .build()
-            .unwrap_or_default();
+        let http = crate::configure_http_client(25, None, false, None, true).unwrap_or_default();
         Self {
             id: id.into(),
             base_url: base_url.into().trim().trim_end_matches('/').to_owned(),
@@ -511,10 +509,24 @@ impl QBittorrentClient {
             password: password.into(),
             default_save_path: String::new(),
             default_category: String::new(),
+            insecure_tls: false,
+            proxy_url: None,
             http,
             auth_epoch: AtomicU64::new(0),
             auth_mu: AsyncMutex::new(()),
             use_legacy_pause_resume: AtomicBool::new(false),
+        }
+    }
+
+    fn rebuild_http(&mut self) {
+        if let Ok(c) = crate::configure_http_client(
+            25,
+            self.proxy_url.as_deref(),
+            self.insecure_tls,
+            None,
+            true,
+        ) {
+            self.http = c;
         }
     }
 
@@ -526,15 +538,17 @@ impl QBittorrentClient {
     ) -> Self {
         self.default_save_path = default_save_path.into().trim().to_owned();
         self.default_category = default_category.into().trim().to_owned();
-        if insecure_tls
-            && let Ok(c) = reqwest::Client::builder()
-                .cookie_store(true)
-                .danger_accept_invalid_certs(true)
-                .timeout(Duration::from_secs(25))
-                .build()
-        {
-            self.http = c;
-        }
+        self.insecure_tls = insecure_tls;
+        self.rebuild_http();
+        self
+    }
+
+    /// Configure an optional HTTP/SOCKS5 proxy URL (or `"direct"` to bypass env proxies).
+    pub fn with_proxy(mut self, proxy_url: Option<&str>) -> Self {
+        self.proxy_url = proxy_url
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        self.rebuild_http();
         self
     }
 
@@ -1765,6 +1779,8 @@ pub struct TransmissionClient {
     username: String,
     password: String,
     default_save_path: String,
+    insecure_tls: bool,
+    proxy_url: Option<String>,
     session_id: RwLock<String>,
     http: reqwest::Client,
 }
@@ -1777,10 +1793,7 @@ impl TransmissionClient {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(25))
-            .build()
-            .unwrap_or_default();
+        let http = crate::configure_http_client(25, None, false, None, false).unwrap_or_default();
         let raw_url = rpc_url.into();
         Self {
             id: id.into(),
@@ -1788,6 +1801,8 @@ impl TransmissionClient {
             username: username.into().trim().to_owned(),
             password: password.into(),
             default_save_path: String::new(),
+            insecure_tls: false,
+            proxy_url: None,
             session_id: RwLock::new(String::new()),
             http,
         }
@@ -1797,20 +1812,35 @@ impl TransmissionClient {
         &self.rpc_url
     }
 
+    fn rebuild_http(&mut self) {
+        if let Ok(c) = crate::configure_http_client(
+            25,
+            self.proxy_url.as_deref(),
+            self.insecure_tls,
+            None,
+            false,
+        ) {
+            self.http = c;
+        }
+    }
+
     pub fn with_defaults(
         mut self,
         default_save_path: impl Into<String>,
         insecure_tls: bool,
     ) -> Self {
         self.default_save_path = default_save_path.into().trim().to_owned();
-        if insecure_tls
-            && let Ok(c) = reqwest::Client::builder()
-                .danger_accept_invalid_certs(true)
-                .timeout(Duration::from_secs(25))
-                .build()
-        {
-            self.http = c;
-        }
+        self.insecure_tls = insecure_tls;
+        self.rebuild_http();
+        self
+    }
+
+    /// Configure an optional HTTP/SOCKS5 proxy URL (or `"direct"` to bypass env proxies).
+    pub fn with_proxy(mut self, proxy_url: Option<&str>) -> Self {
+        self.proxy_url = proxy_url
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        self.rebuild_http();
         self
     }
 

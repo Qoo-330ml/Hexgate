@@ -939,8 +939,127 @@ struct PersistedState {
     last_checkin_date: String,
     #[serde(default)]
     last_checkin_result: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    auth_email: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    auth_token: String,
     #[serde(default)]
     auth_tokens: BTreeMap<String, String>,
+}
+
+fn fold_legacy_auth_fields(st: &mut PersistedState) {
+    let legacy_email = st.auth_email.trim().to_ascii_lowercase();
+    let legacy_tok = st.auth_token.trim().to_owned();
+    if !legacy_email.is_empty() && !legacy_tok.is_empty() {
+        st.auth_tokens.entry(legacy_email).or_insert(legacy_tok);
+    }
+    // Backfill share_id from map key if legacy JSON omitted share_id.
+    for (k, rec) in &mut st.unlocked {
+        if rec.share_id <= 0
+            && let Ok(parsed) = k.trim().parse::<i64>()
+        {
+            rec.share_id = parsed;
+        }
+    }
+}
+
+/// Non-destructively merge a legacy Go plugin state (`<state_dir>/dian115/dian115/<id>.json`)
+/// into the canonical Rust state (`<state_dir>/dian115/<id>.json`).
+/// Returns `true` if any fields were imported or updated.
+fn merge_legacy_persisted_state(dst: &mut PersistedState, mut legacy: PersistedState) -> bool {
+    fold_legacy_auth_fields(&mut legacy);
+    let mut changed = false;
+
+    for (k, rec) in legacy.unlocked {
+        if rec.url.trim().is_empty() {
+            continue;
+        }
+        let key = if rec.share_id > 0 {
+            rec.share_id.to_string()
+        } else {
+            k
+        };
+        let should_insert = match dst.unlocked.get(&key) {
+            None => true,
+            Some(existing) => {
+                existing.url.trim().is_empty()
+                    || (rec.unlocked_at > 0 && rec.unlocked_at > existing.unlocked_at)
+            }
+        };
+        if should_insert {
+            dst.unlocked.insert(key, rec);
+            changed = true;
+        }
+    }
+
+    for (date, spent) in legacy.daily_spent {
+        let entry = dst.daily_spent.entry(date).or_insert(0);
+        if spent > *entry {
+            *entry = spent;
+            changed = true;
+        }
+    }
+
+    for (acct, by_date) in legacy.account_daily_unlocks {
+        let acct_key = acct.trim().to_ascii_lowercase();
+        if acct_key.is_empty() {
+            continue;
+        }
+        let dst_map = dst.account_daily_unlocks.entry(acct_key).or_default();
+        for (date, count) in by_date {
+            let entry = dst_map.entry(date).or_insert(0);
+            if count > *entry {
+                *entry = count;
+                changed = true;
+            }
+        }
+    }
+
+    for (acct, c) in legacy.account_checkins {
+        let acct_key = acct.trim().to_ascii_lowercase();
+        if acct_key.is_empty() || c.date.trim().is_empty() {
+            continue;
+        }
+        let should_replace = match dst.account_checkins.get(&acct_key) {
+            None => true,
+            Some(cur) => {
+                c.date > cur.date || (c.date == cur.date && cur.result.trim().is_empty() && !c.result.trim().is_empty())
+            }
+        };
+        if should_replace {
+            dst.account_checkins.insert(acct_key, c);
+            changed = true;
+        }
+    }
+
+    if !legacy.last_checkin_date.trim().is_empty()
+        && (legacy.last_checkin_date > dst.last_checkin_date
+            || (legacy.last_checkin_date == dst.last_checkin_date
+                && dst.last_checkin_result.trim().is_empty()
+                && !legacy.last_checkin_result.trim().is_empty()))
+    {
+        dst.last_checkin_date = legacy.last_checkin_date;
+        dst.last_checkin_result = legacy.last_checkin_result;
+        changed = true;
+    }
+
+    for (email, tok) in legacy.auth_tokens {
+        let norm = email.trim().to_ascii_lowercase();
+        let trimmed_tok = tok.trim();
+        if norm.is_empty() || trimmed_tok.is_empty() {
+            continue;
+        }
+        let missing = dst
+            .auth_tokens
+            .get(&norm)
+            .is_none_or(|existing| existing.trim().is_empty());
+        if missing {
+            dst.auth_tokens.insert(norm, trimmed_tok.to_owned());
+            changed = true;
+        }
+    }
+
+    changed
 }
 
 fn shanghai_date_key() -> String {
@@ -955,30 +1074,54 @@ pub struct Dian115StateStore {
 
 impl Dian115StateStore {
     pub fn open(state_dir: Option<&Path>, instance_id: &str) -> Self {
-        let path = state_dir.filter(|p| !p.as_os_str().is_empty()).map(|dir| {
-            let safe: String = instance_id
-                .trim()
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            let name = if safe.is_empty() { "default".into() } else { safe };
-            dir.join("dian115").join(format!("{name}.json"))
-        });
-        let loaded = path
+        let (path, legacy_path) = match state_dir.filter(|p| !p.as_os_str().is_empty()) {
+            Some(dir) => {
+                let safe: String = instance_id
+                    .trim()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let name = if safe.is_empty() { "default".into() } else { safe };
+                let filename = format!("{name}.json");
+                let canonical = dir.join("dian115").join(&filename);
+                // Legacy Go external-plugin path: pluginhost passed `-state-dir <state_dir>/dian115`
+                // and Go `sources/dian115/store.go` joined `dian115/<id>.json`.
+                let legacy = dir.join("dian115").join("dian115").join(&filename);
+                (Some(canonical), Some(legacy))
+            }
+            None => (None, None),
+        };
+        let mut loaded = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
             .unwrap_or_default();
-        Self {
+        fold_legacy_auth_fields(&mut loaded);
+
+        let mut migrated_from_legacy = false;
+        if let Some(ref lp) = legacy_path
+            && Some(lp) != path.as_ref()
+            && let Ok(raw) = std::fs::read_to_string(lp)
+            && let Ok(legacy_state) = serde_json::from_str::<PersistedState>(&raw)
+            && merge_legacy_persisted_state(&mut loaded, legacy_state)
+        {
+            migrated_from_legacy = true;
+        }
+
+        let store = Self {
             path,
             state: Mutex::new(loaded),
+        };
+        if migrated_from_legacy && let Ok(st) = store.state.lock() {
+            store.save_locked(&st);
         }
+        store
     }
 
     fn save_locked(&self, st: &PersistedState) {
@@ -1397,11 +1540,42 @@ impl Dian115Client {
             .header("Accept", "application/json, text/plain, */*")
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .header("X-Requested-With", "XMLHttpRequest")
+            .header("Sec-Fetch-Dest", "empty")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Site", "same-origin")
             .header("Referer", format!("{}{rpath}", self.base_url));
         if matches!(method, "POST" | "PUT" | "PATCH") {
             req = req.header("Origin", &self.base_url);
         }
         req
+    }
+
+    fn check_risk_http_status(&self, status: u16, body: &[u8]) -> Result<()> {
+        if status == 429 && !is_business_unlock_limit_429(body) {
+            self.trigger_cooldown(
+                Duration::from_secs(DEFAULT_RISK_COOLDOWN_SECS),
+                "HTTP 429 请求过于频繁",
+            );
+            return Err(HexError::RateLimited("颠影返回 HTTP 429，已进入风控冷却".into()));
+        }
+        if status == 403 {
+            let low = String::from_utf8_lossy(body).to_ascii_lowercase();
+            if low.contains("cloudflare")
+                || low.contains("just a moment")
+                || low.contains("cf-mitigated")
+                || serde_json::from_slice::<Value>(body).is_err()
+            {
+                self.trigger_cooldown(
+                    Duration::from_secs(DEFAULT_RISK_COOLDOWN_SECS),
+                    "HTTP 403 Cloudflare/地区拦截",
+                );
+                return Err(HexError::RiskBlocked(
+                    "颠影返回 HTTP 403（可能触发 Cloudflare 地区拦截，请确认已配置海外代理节点）"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Two-step browser handshake:
@@ -1448,15 +1622,18 @@ impl Dian115Client {
             .send()
             .await
             .map_err(|e| HexError::Network(format!("browser-challenge failed: {e}")))?;
-        if !chal_resp.status().is_success() {
+        let chal_status = chal_resp.status();
+        let chal_body = chal_resp
+            .bytes()
+            .await
+            .map_err(|e| HexError::Network(format!("browser-challenge read failed: {e}")))?;
+        self.check_risk_http_status(chal_status.as_u16(), &chal_body)?;
+        if !chal_status.is_success() {
             return Err(HexError::upstream(format!(
-                "browser-challenge HTTP {}",
-                chal_resp.status()
+                "browser-challenge HTTP {chal_status}"
             )));
         }
-        let chal: Value = chal_resp
-            .json()
-            .await
+        let chal: Value = serde_json::from_slice(&chal_body)
             .map_err(|e| HexError::Parse(e.to_string()))?;
         let proof = chal
             .get("proof")
@@ -1483,17 +1660,21 @@ impl Dian115Client {
             .send()
             .await
             .map_err(|e| HexError::Network(format!("browser-session failed: {e}")))?;
-        if !sess_resp.status().is_success() {
+        let sess_status = sess_resp.status();
+        let sess_headers = sess_resp.headers().clone();
+        let sess_body = sess_resp
+            .bytes()
+            .await
+            .map_err(|e| HexError::Network(format!("browser-session read failed: {e}")))?;
+        self.check_risk_http_status(sess_status.as_u16(), &sess_body)?;
+        if !sess_status.is_success() {
             return Err(HexError::upstream(format!(
-                "browser-session HTTP {}",
-                sess_resp.status()
+                "browser-session HTTP {sess_status}"
             )));
         }
         let browser_cookie =
-            extract_cookie_from_headers(sess_resp.headers(), "__Host-portal_browser");
-        let sess: Value = sess_resp
-            .json()
-            .await
+            extract_cookie_from_headers(&sess_headers, "__Host-portal_browser");
+        let sess: Value = serde_json::from_slice(&sess_body)
             .map_err(|e| HexError::Parse(e.to_string()))?;
         if browser_cookie.is_empty() {
             return Err(HexError::upstream(
@@ -1754,28 +1935,7 @@ impl Dian115Client {
                 .map_err(|e| HexError::Network(format!("读取响应失败: {e}")))?
                 .to_vec();
 
-            if status == 429 && !is_business_unlock_limit_429(&body) {
-                self.trigger_cooldown(
-                    Duration::from_secs(DEFAULT_RISK_COOLDOWN_SECS),
-                    "HTTP 429 请求过于频繁",
-                );
-                return Err(HexError::RateLimited("颠影返回 HTTP 429，已进入风控冷却".into()));
-            }
-            if status == 403 {
-                let low = String::from_utf8_lossy(&body).to_ascii_lowercase();
-                if low.contains("cloudflare")
-                    || low.contains("just a moment")
-                    || serde_json::from_slice::<Value>(&body).is_err()
-                {
-                    self.trigger_cooldown(
-                        Duration::from_secs(DEFAULT_RISK_COOLDOWN_SECS),
-                        "HTTP 403 Cloudflare/地区拦截",
-                    );
-                    return Err(HexError::RiskBlocked(
-                        "颠影返回 HTTP 403（可能触发 Cloudflare 地区拦截）".into(),
-                    ));
-                }
-            }
+            self.check_risk_http_status(status, &body)?;
 
             let env_code = serde_json::from_slice::<Value>(&body)
                 .ok()
@@ -2293,14 +2453,34 @@ impl Dian115Client {
             .to_ascii_lowercase();
         let msg = val.get("msg").and_then(Value::as_str).unwrap_or("").trim();
         if code == "already_signed" || msg.contains("已签到") {
+            let balance = val
+                .get("points_balance")
+                .or_else(|| val.get("balance"))
+                .or_else(|| val.pointer("/user/points"))
+                .and_then(Value::as_i64)
+                .map(|n| n as i32)
+                .filter(|&n| n > 0)
+                .or_else(|| self.last_known_points())
+                .unwrap_or(0);
+            let streak = val
+                .get("consecutive_signin")
+                .or_else(|| val.get("streak"))
+                .or_else(|| val.pointer("/user/consecutive_signin"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32;
+            if balance > 0 {
+                self.set_last_known_points(balance);
+            }
             return Ok(PortalSigninResult {
                 already_signed: true,
+                points_delta: 0,
+                points_balance: balance,
+                consecutive_signin: streak,
                 message: if msg.is_empty() {
                     "今日已签到".into()
                 } else {
                     msg.to_owned()
                 },
-                ..Default::default()
             });
         }
         if !(200..300).contains(&status) || (!code.is_empty() && code != "ok") {
@@ -2635,8 +2815,10 @@ impl Dian115Config {
                 let p2 = yaml_str("proxy");
                 if !p2.is_empty() {
                     p2
-                } else {
+                } else if inst.wants_system_proxy() {
                     system_proxy.unwrap_or("").trim().to_owned()
+                } else {
+                    String::new()
                 }
             }
         };
@@ -7962,5 +8144,212 @@ extra:
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dian115_migrates_legacy_go_state_headers_cloudflare_403_and_already_signed_balance() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Legacy Go double-nested state (<state_dir>/dian115/dian115/<id>.json) auto-merges into canonical path
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_dir = dir.path().join("dian115").join("dian115");
+        let canonical_dir = dir.path().join("dian115");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_file = legacy_dir.join("dian115-madreel-115.json");
+        let canonical_file = canonical_dir.join("dian115-madreel-115.json");
+
+        std::fs::write(
+            &legacy_file,
+            serde_json::to_vec(&json!({
+                "unlocked": {
+                    "1001": {
+                        "share_id": 1001,
+                        "url": "https://115cdn.com/s/swlegacy1001?password=abcd",
+                        "receive_code": "abcd",
+                        "unlocked_at": 1700000100
+                    },
+                    "1002": {
+                        "share_id": 1002,
+                        "url": "https://115cdn.com/s/swlegacy1002?password=efgh",
+                        "receive_code": "efgh",
+                        "unlocked_at": 1700000200
+                    }
+                },
+                "daily_spent": { "2026-12-26": 15, "2026-12-27": 8 },
+                "account_daily_unlocks": { "a@example.com": { "2026-12-27": 3 } },
+                "account_checkins": { "a@example.com": { "date": "2026-12-27", "result": "签到成功" } },
+                "last_checkin_date": "2026-12-27",
+                "last_checkin_result": "签到成功",
+                "auth_email": "legacy@example.com",
+                "auth_token": "tok-legacy-single",
+                "auth_tokens": { "a@example.com": "tok-a-legacy" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            &canonical_file,
+            serde_json::to_vec(&json!({
+                "unlocked": {
+                    "1002": {
+                        "share_id": 1002,
+                        "url": "https://115cdn.com/s/swnewer1002?password=new2",
+                        "receive_code": "new2",
+                        "unlocked_at": 1700000999
+                    },
+                    "1003": {
+                        "share_id": 1003,
+                        "url": "https://115cdn.com/s/swrust1003?password=rst3",
+                        "receive_code": "rst3",
+                        "unlocked_at": 1700000300
+                    }
+                },
+                "daily_spent": { "2026-12-27": 12 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = Dian115StateStore::open(Some(dir.path()), "dian115-madreel-115");
+        assert_eq!(store.unlocked_count(), 3);
+        assert_eq!(
+            store.get_unlocked(1001).unwrap().url,
+            "https://115cdn.com/s/swlegacy1001?password=abcd"
+        );
+        // Newer canonical record wins over older legacy record for same share_id
+        assert_eq!(
+            store.get_unlocked(1002).unwrap().url,
+            "https://115cdn.com/s/swnewer1002?password=new2"
+        );
+        assert_eq!(
+            store.get_unlocked(1003).unwrap().url,
+            "https://115cdn.com/s/swrust1003?password=rst3"
+        );
+        assert_eq!(store.get_saved_auth_token("legacy@example.com"), "tok-legacy-single");
+        assert_eq!(store.get_saved_auth_token("a@example.com"), "tok-a-legacy");
+        assert_eq!(
+            store.get_checkin_state("a@example.com"),
+            ("2026-12-27".to_owned(), "签到成功".to_owned())
+        );
+        // Verify merged state was persisted back to canonical path
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&canonical_file).unwrap()).unwrap();
+        assert_eq!(persisted["daily_spent"]["2026-12-26"], json!(15));
+        assert_eq!(persisted["daily_spent"]["2026-12-27"], json!(12));
+        assert!(persisted["unlocked"]["1001"].is_object());
+
+        // 2. browser-challenge sends Sec-Fetch-* headers & classifies Cloudflare HTML 403 as RiskBlocked + cooldown
+        let cf_headers = Arc::new(Mutex::new(String::new()));
+        let cf_headers_srv = cf_headers.clone();
+        let cf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cf_addr = cf_listener.local_addr().unwrap();
+        let cf_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = cf_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *cf_headers_srv.lock().unwrap() =
+                    String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let body = "<html><title>Just a moment...</title><body>Cloudflare</body></html>";
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cf_src = Dian115Source::from_config(Dian115Config {
+            id: "dian-cf-test".into(),
+            base_url: format!("http://{cf_addr}"),
+            token: "tok-cf".into(),
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let cf_err = cf_src.accounts[0].client.ensure_browser_session().await.unwrap_err();
+        assert!(
+            matches!(cf_err, HexError::RiskBlocked(ref m) if m.contains("Cloudflare")),
+            "expected Cloudflare RiskBlocked, got {cf_err:?}"
+        );
+        assert!(
+            cf_src.accounts[0].client.in_risk_cooldown(),
+            "Cloudflare 403 on browser-challenge must activate risk cooldown"
+        );
+        let captured = cf_headers.lock().unwrap().clone();
+        assert!(captured.contains("sec-fetch-dest: empty"), "missing sec-fetch-dest: {captured}");
+        assert!(captured.contains("sec-fetch-mode: cors"), "missing sec-fetch-mode: {captured}");
+        assert!(
+            captured.contains("sec-fetch-site: same-origin"),
+            "missing sec-fetch-site: {captured}"
+        );
+        cf_srv.abort();
+
+        // 3. signin() already_signed preserves last_known_points and parses streak
+        let si_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let si_addr = si_listener.local_addr().unwrap();
+        let si_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = si_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/");
+                    let (status, body, extra) = match path {
+                        "/api/portal/auth/browser-challenge" => (
+                            "HTTP/1.1 200 OK",
+                            json!({ "proof": "p-si", "ttl": 300 }).to_string(),
+                            "",
+                        ),
+                        "/api/portal/auth/browser-session" => (
+                            "HTTP/1.1 200 OK",
+                            json!({ "ttl": 300, "server_time_ms": Utc::now().timestamp_millis() }).to_string(),
+                            "Set-Cookie: __Host-portal_browser=b-si; Path=/; HttpOnly\r\n",
+                        ),
+                        "/api/portal/signin" => (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "code": "already_signed",
+                                "msg": "今日已签到",
+                                "consecutive_signin": 9
+                            })
+                            .to_string(),
+                            "",
+                        ),
+                        _ => ("HTTP/1.1 404 Not Found", json!({"code":"not_found"}).to_string(), ""),
+                    };
+                    let resp = format!(
+                        "{status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let si_src = Dian115Source::from_config(Dian115Config {
+            id: "dian-si-test".into(),
+            base_url: format!("http://{si_addr}"),
+            token: "tok-si".into(),
+            min_interval_sec: 0.0,
+            ..Default::default()
+        })
+        .unwrap();
+        si_src.accounts[0].client.set_last_known_points(888);
+        let si_res = si_src.accounts[0].client.signin("lucky").await.unwrap();
+        assert!(si_res.already_signed);
+        assert_eq!(si_res.points_balance, 888);
+        assert_eq!(si_res.consecutive_signin, 9);
+        si_srv.abort();
     }
 }
