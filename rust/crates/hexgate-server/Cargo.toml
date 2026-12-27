@@ -30,6 +30,7 @@ hexgate-upload.workspace = true
 hex.workspace = true
 hmac.workspace = true
 jsonwebtoken.workspace = true
+mimalloc.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 reqwest.workspace = true

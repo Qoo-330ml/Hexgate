@@ -11,6 +11,9 @@ use tracing::{info, warn};
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::EnvFilter;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const DEFAULT_LOG_MAX_SIZE_MB: u64 = 20;
 const DEFAULT_LOG_MAX_BACKUPS: usize = 5;
 

@@ -100,6 +100,7 @@ parking_lot = "0.12"
 dashmap = "6"
 notify = "8"
 tempfile = "3"
+mimalloc = { version = "0.1", default-features = false }
 
 # Internal workspace crates
 hexgate-core = { path = "crates/hexgate-core" }

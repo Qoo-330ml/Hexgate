@@ -52,6 +52,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV TZ=Asia/Shanghai \
     PUID=0 \
     PGID=0 \
+    MALLOC_ARENA_MAX=2 \
     CONFIG_PATH=/data/config.yaml \
     SERVER_PORT=2084 \
     HEXGATE_PLAYBACK_ADDR=0.0.0.0:2083 \
