@@ -107,6 +107,23 @@ pub fn is_deterministic_cookie_failure_code(errno: i64) -> bool {
     )
 }
 
+/// Synthetic `HexError::Upstream { code, .. }` code returned when `proapi.115.com/android/2.0/user/points_sign`
+/// rejects the current login terminal (e.g. Web `A1` cookie) with an auth error while `cookie_check()`
+/// confirms the Cookie session itself is still valid.
+pub const ERRNO_POINTS_SIGN_UNSUPPORTED_TERMINAL: i64 = -11599;
+
+/// Returns `true` if `err` indicates that 115's Android `points_sign` endpoint rejected an
+/// incompatible login terminal (such as Web `A1`) for a Cookie whose session is still valid.
+pub fn is_points_sign_unsupported_terminal_error(err: &HexError) -> bool {
+    matches!(
+        err,
+        HexError::Upstream {
+            code: ERRNO_POINTS_SIGN_UNSUPPORTED_TERMINAL,
+            ..
+        }
+    )
+}
+
 /// Returns `true` if an error message represents 115's idempotent "offline task already exists"
 /// response (`errcode=10008` / `"任务已存在"` / `"任务已经存在"` / `"offline task existed"`).
 pub fn is_offline_task_existed_error_msg(msg: &str) -> bool {
@@ -2679,7 +2696,27 @@ impl Pan115Client {
         hex::encode(Sha1::digest(raw.as_bytes()))
     }
 
+    /// Return the uppercased terminal/device SSOEnt tag (e.g. `A1`, `R1`, `F1`) of the current cookie.
+    pub fn cookie_sso_ent(&self) -> String {
+        self.cred
+            .read()
+            .as_ref()
+            .and_then(|c| parse_sso_ent_from_uid(&c.uid))
+            .unwrap_or_default()
+    }
+
     /// Perform real 115 daily points check-in (`POST proapi.115.com/android/2.0/user/points_sign`).
+    ///
+    /// Note: 115's Android `proapi` sign-in endpoint rejects Web (`A1`) cookies with
+    /// `errno=99 ("请重新登录")` even when the Cookie session itself is completely valid.
+    /// Therefore, auth errors from `points_sign` are ALWAYS cross-checked via `cookie_check()`
+    /// before triggering protective cookie auto-disable:
+    /// - `cookie_check() == Ok(())`: cookie is healthy; withhold `notify_cookie_failure` and
+    ///   return `ERRNO_POINTS_SIGN_UNSUPPORTED_TERMINAL`.
+    /// - `cookie_check() == Err(HexError::Auth(_))`: cookie is genuinely invalid (`cookie_check()`
+    ///   already fired `notify_cookie_failure`); propagate the auth error.
+    /// - `cookie_check()` hits a transient network/rate/risk error: withhold `notify_cookie_failure`
+    ///   to avoid disabling a healthy account on transient failures.
     pub async fn points_sign_in(&self) -> Result<Value> {
         let user_id = self.ensure_user_id().await?;
         if user_id <= 0 {
@@ -2692,17 +2729,73 @@ impl Pan115Client {
         headers.insert(ORIGIN, HeaderValue::from_static("https://proapi.115.com"));
         headers.insert(REFERER, HeaderValue::from_static("https://proapi.115.com/"));
         let url = self.endpoints.read().points_sign_in.clone();
-        let resp = self
+        let req = self
             .http
             .post(&url)
             .headers(headers)
-            .form(&[("token", token.as_str()), ("token_time", ts_str.as_str())])
-            .send()
-            .await
-            .map_err(Self::map_reqwest_err)?;
-        let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(Self::map_reqwest_err)?;
-        self.parse_checked_json_for_client(status, &body)
+            .form(&[("token", token.as_str()), ("token_time", ts_str.as_str())]);
+        let (status, body) = self.send_traced("POST", &url, req).await?;
+
+        if body.iter().all(|b| b.is_ascii_whitespace()) {
+            let err = HexError::Upstream {
+                code: status as i64,
+                message: format!("115 points sign-in returned empty response body (HTTP {status})"),
+            };
+            self.observe_client_error(&err);
+            return Err(err);
+        }
+
+        // Go parity: treat `state=false, errno=0, data.is_sign=1` ("今日已签到") as success.
+        if status < 400
+            && let Ok(raw_json) = serde_json::from_slice::<Value>(&body)
+        {
+            let errno = json_i64(&raw_json, &["errno", "errNo", "errcode", "code"]).unwrap_or(0);
+            let is_sign = raw_json
+                .pointer("/data/is_sign")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .unwrap_or(0);
+            if errno == 0 && is_sign == 1 {
+                return Ok(raw_json);
+            }
+        }
+
+        match Self::parse_checked_json(status, &body) {
+            Ok(json) => Ok(json),
+            Err(err) if matches!(err, HexError::Auth(_)) => match self.cookie_check().await {
+                Ok(()) => {
+                    let ssoent = self.cookie_sso_ent();
+                    let terminal_desc = if ssoent.is_empty() {
+                        "当前登录端".to_owned()
+                    } else {
+                        format!("登录端 {ssoent}")
+                    };
+                    Err(HexError::Upstream {
+                        code: ERRNO_POINTS_SIGN_UNSUPPORTED_TERMINAL,
+                        message: format!(
+                            "115 签到接口不支持{terminal_desc}（Cookie 仍有效，未停用）；如需自动签到请改用小程序/Android/TV 端 Cookie（上游返回: {err}）"
+                        ),
+                    })
+                }
+                Err(check_err) if matches!(check_err, HexError::Auth(_)) => {
+                    // `cookie_check()` already observed the auth error and fired
+                    // `notify_cookie_failure`; return the original points_sign auth error.
+                    Err(err)
+                }
+                Err(transient_err) => Err(HexError::Upstream {
+                    code: 0,
+                    message: format!(
+                        "115 签到返回鉴权异常但二次校验遇到临时错误，已暂缓停用 Cookie（签到错误: {err}；二次校验: {transient_err}）"
+                    ),
+                }),
+            },
+            Err(err) => {
+                self.observe_client_error(&err);
+                Err(err)
+            }
+        }
     }
 
     // ---- Upload (Rapid SHA-1 + Range Challenge + Aliyun OSS PutObject / Multipart) ----
@@ -4137,6 +4230,149 @@ mod tests {
             "expected existed error, got {batch_err:?}"
         );
         assert!(matches!(batch_err, HexError::Upstream { code: 10008, .. }));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn points_sign_in_cross_checks_cookie_and_avoids_false_disable() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let sign_mode = Arc::new(Mutex::new("errno99"));
+        let status_mode = Arc::new(Mutex::new("ok"));
+
+        let sm = sign_mode.clone();
+        let stm = status_mode.clone();
+
+        let app = Router::new()
+            .route(
+                "/android/2.0/user/points_sign",
+                post(move || {
+                    let sm = sm.clone();
+                    async move {
+                        let mode = *sm.lock();
+                        match mode {
+                            "errno99" => (
+                                StatusCode::OK,
+                                r#"{"state":false,"error":"请重新登录","errno":99,"request":"/android/2.0/user/points_sign","data":[]}"#,
+                            ),
+                            "already_signed" => (
+                                StatusCode::OK,
+                                r#"{"state":false,"errno":0,"error":"今日已签到","data":{"is_sign":1,"points_num":0}}"#,
+                            ),
+                            _ => (
+                                StatusCode::OK,
+                                r#"{"state":true,"code":0,"data":{"points_num":1,"continuous_day":1}}"#,
+                            ),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/status_check",
+                get(move || {
+                    let stm = stm.clone();
+                    async move {
+                        let mode = *stm.lock();
+                        match mode {
+                            "ok" => (StatusCode::OK, r#"{"state":true}"#),
+                            "expired" => (
+                                StatusCode::OK,
+                                r#"{"state":false,"errno":99,"error":"请重新登录"}"#,
+                            ),
+                            _ => (StatusCode::INTERNAL_SERVER_ERROR, "upstream temporary 500"),
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hh = hook_hits.clone();
+
+        let cli = Pan115Client::from_cookie(
+            "UID=1182480_A1_1797901524; CID=cid_a1; SEID=seid_a1; KID=kid_a1",
+            None,
+        )
+        .unwrap();
+        cli.set_account_name("Qoo小号");
+        cli.set_api_endpoints(ApiEndpoints {
+            points_sign_in: format!("{base}/android/2.0/user/points_sign"),
+            status_check: format!("{base}/status_check"),
+            ..Default::default()
+        });
+        cli.set_cookie_failure_hook(Some(Arc::new(move |_acct, _reason| {
+            hh.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        // 1. Healthy Web A1 cookie rejected by proapi points_sign with errno=99 ->
+        //    secondary cookie_check succeeds -> NO cookie failure hook, non-Auth unsupported-terminal error.
+        let err_a1 = cli.points_sign_in().await.unwrap_err();
+        assert!(
+            is_points_sign_unsupported_terminal_error(&err_a1),
+            "expected unsupported-terminal error, got {err_a1:?}"
+        );
+        assert!(!err_a1.is_auth(), "must not be classified as Auth error");
+        assert!(err_a1.to_string().contains("A1"));
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            0,
+            "healthy A1 cookie must NOT trigger cookie failure hook"
+        );
+        assert_eq!(cli.debug_snapshot()["auth_failures"], 0);
+
+        // 2. Transient HTTP 500 on secondary cookie_check -> still withhold protective disable.
+        *status_mode.lock() = "transient_500";
+        let err_transient = cli.points_sign_in().await.unwrap_err();
+        assert!(
+            !err_transient.is_auth(),
+            "transient secondary check failure must not return Auth: {err_transient:?}"
+        );
+        assert!(!is_points_sign_unsupported_terminal_error(&err_transient));
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            0,
+            "transient check error must NOT trigger cookie failure hook"
+        );
+
+        // 3. Already signed in (`state=false, errno=0, data.is_sign=1`) treated as success.
+        *sign_mode.lock() = "already_signed";
+        let already = cli.points_sign_in().await.unwrap();
+        assert_eq!(already.pointer("/data/is_sign").and_then(Value::as_i64), Some(1));
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
+
+        // 4. Normal sign-in success.
+        *sign_mode.lock() = "ok";
+        let ok_val = cli.points_sign_in().await.unwrap();
+        assert_eq!(ok_val.pointer("/data/points_num").and_then(Value::as_i64), Some(1));
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
+
+        // 5. Genuinely expired cookie: points_sign returns errno=99 AND cookie_check fails ->
+        //    MUST still fire cookie failure hook and return Auth error.
+        *sign_mode.lock() = "errno99";
+        *status_mode.lock() = "expired";
+        let err_expired = cli.points_sign_in().await.unwrap_err();
+        assert!(
+            err_expired.is_auth(),
+            "genuinely expired cookie must return Auth error, got {err_expired:?}"
+        );
+        assert!(!is_points_sign_unsupported_terminal_error(&err_expired));
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            1,
+            "genuinely expired cookie MUST trigger cookie failure hook"
+        );
 
         srv.abort();
     }

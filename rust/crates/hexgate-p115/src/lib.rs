@@ -53,9 +53,11 @@ pub use pool::{
     open115_binding_fingerprint, strip_115_terminal_suffix,
 };
 pub use sdk::{
-    AccountInfo, ApiEndpoints, CookieFailureHook, Credential, IndexInfo, LoginDeviceInfo,
-    OfflineTaskItem, OfflineTaskListResponse, P115Client, Pan115Client, QRCodeSession,
-    QRCodeStatus, RecycleBinItem, ShareSendInfo, ShareSendOptions, ShareSnapItem, ShareSnapPage,
-    UserInfo, clear_global_cookie_failure_hook, is_deterministic_cookie_failure_code,
-    parse_sso_ent_from_cookie, set_global_cookie_failure_hook,
+    AccountInfo, ApiEndpoints, CookieFailureHook, Credential,
+    ERRNO_POINTS_SIGN_UNSUPPORTED_TERMINAL, IndexInfo, LoginDeviceInfo, OfflineTaskItem,
+    OfflineTaskListResponse, P115Client, Pan115Client, QRCodeSession, QRCodeStatus,
+    RecycleBinItem, ShareSendInfo, ShareSendOptions, ShareSnapItem, ShareSnapPage, UserInfo,
+    clear_global_cookie_failure_hook, is_deterministic_cookie_failure_code,
+    is_points_sign_unsupported_terminal_error, parse_sso_ent_from_cookie,
+    set_global_cookie_failure_hook,
 };
