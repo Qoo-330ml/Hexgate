@@ -24,9 +24,10 @@ pub use debug::{
 };
 pub use driver::Driver115;
 pub use guest_cleanup::{
-    GuestCleanupAccountReport, GuestCleanupConfig, GuestCleanupOperator, GuestCleanupReport,
-    GuestCleanupService, GuestFileLedger, GuestFileRecord, is_safe_cleanup_dir_path,
-    select_oldest_files_to_delete,
+    GUEST_CLEANUP_IDLE_INTERVAL, GUEST_CLEANUP_NEAR_WATERMARK_MARGIN_PCT,
+    GuestCleanupAccountReport, GuestCleanupConfig, GuestCleanupOperator, GuestCleanupPollTracker,
+    GuestCleanupReport, GuestCleanupService, GuestFileLedger, GuestFileRecord,
+    is_safe_cleanup_dir_path, select_oldest_files_to_delete,
 };
 pub use instant_transfer::{
     GuestAccountSpec, GuestRoutingTable, InstantTransferAdapter, InstantTransferManager,

@@ -40,6 +40,43 @@ pub const MAX_DIR_PAGE_LIMIT: usize = 1150;
 pub const DOWNFOLDERS_PER_PAGE: usize = 5000;
 const MD5_SALT: &str = "Qclm8MGWUv59TnrR0XPg";
 const DEFAULT_APP_VER: &str = "30.5.1";
+const APP_VER_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+const APP_VER_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const APP_VER_FAILURE_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Default)]
+struct AppVerCacheState {
+    ver: Option<String>,
+    fetched_at: Option<std::time::Instant>,
+    failed_at: Option<std::time::Instant>,
+}
+
+impl AppVerCacheState {
+    fn cached_if_fresh(&self, now: std::time::Instant, force: bool) -> Option<&str> {
+        if let (Some(ver), Some(ts)) = (self.ver.as_deref(), self.fetched_at) {
+            let ttl = if force {
+                APP_VER_FORCE_REFRESH_COOLDOWN
+            } else {
+                APP_VER_CACHE_TTL
+            };
+            if now.saturating_duration_since(ts) < ttl {
+                return Some(ver);
+            }
+        }
+        None
+    }
+
+    fn is_in_failure_backoff(&self, now: std::time::Instant) -> bool {
+        self.failed_at
+            .is_some_and(|ts| now.saturating_duration_since(ts) < APP_VER_FAILURE_BACKOFF)
+    }
+}
+
+static GLOBAL_APP_VER_CACHE: RwLock<AppVerCacheState> = RwLock::new(AppVerCacheState {
+    ver: None,
+    fetched_at: None,
+    failed_at: None,
+});
 
 // 115 API endpoints (strictly aligned with Hexgate docs/115-api-reference.md)
 pub const API_LOGIN_CHECK: &str = "https://passportapi.115.com/app/1.0/web/1.0/check/sso";
@@ -537,6 +574,7 @@ pub struct Pan115Client {
     upload_meta: Arc<RwLock<UploadSessionMeta>>,
     app_ver: Arc<RwLock<String>>,
     app_ver_fetched_at: Arc<RwLock<Option<std::time::Instant>>>,
+    app_ver_failed_at: Arc<RwLock<Option<std::time::Instant>>>,
     use_internal_oss: bool,
     account_name: Arc<RwLock<String>>,
     cookie_failure_hook: Arc<RwLock<Option<CookieFailureHook>>>,
@@ -583,6 +621,7 @@ impl Pan115Client {
             upload_meta: Arc::new(RwLock::new(UploadSessionMeta::default())),
             app_ver: Arc::new(RwLock::new(DEFAULT_APP_VER.to_owned())),
             app_ver_fetched_at: Arc::new(RwLock::new(None)),
+            app_ver_failed_at: Arc::new(RwLock::new(None)),
             use_internal_oss: false,
             account_name: Arc::new(RwLock::new(String::new())),
             cookie_failure_hook: Arc::new(RwLock::new(None)),
@@ -642,6 +681,7 @@ impl Pan115Client {
         if !trimmed.is_empty() {
             *self.app_ver.write() = trimmed;
             *self.app_ver_fetched_at.write() = Some(std::time::Instant::now());
+            *self.app_ver_failed_at.write() = None;
         }
     }
 
@@ -694,19 +734,19 @@ impl Pan115Client {
                 message: "115 app version response contained no version_code".into(),
             })?;
         self.set_app_ver(&resolved);
+        if url == API_GET_VERSION {
+            let mut global = GLOBAL_APP_VER_CACHE.write();
+            global.ver = Some(resolved.clone());
+            global.fetched_at = Some(std::time::Instant::now());
+            global.failed_at = None;
+        }
         Ok(resolved)
     }
 
-    /// Ensure `app_ver` is refreshed (24h TTL) before `initupload.php` calls.
+    /// Ensure `app_ver` is refreshed (24h TTL, process-global cache for the default endpoint,
+    /// 15-minute cooldown on forced refresh, and 5-minute failure backoff) before `initupload.php` calls.
     /// Avoids hitting live `appversion.115.com` when a test overrides `upload_init` without overriding `app_version`.
     async fn ensure_latest_app_ver(&self, force: bool) -> String {
-        const APP_VER_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
-        if !force
-            && let Some(ts) = *self.app_ver_fetched_at.read()
-            && ts.elapsed() < APP_VER_CACHE_TTL
-        {
-            return self.app_ver();
-        }
         let (upload_init_ep, app_ver_ep) = {
             let eps = self.endpoints.read();
             (eps.upload_init.clone(), eps.app_version.clone())
@@ -714,9 +754,50 @@ impl Pan115Client {
         if upload_init_ep != API_UPLOAD_INIT && app_ver_ep == API_GET_VERSION {
             return self.app_ver();
         }
+
+        let now = std::time::Instant::now();
+        let ttl = if force {
+            APP_VER_FORCE_REFRESH_COOLDOWN
+        } else {
+            APP_VER_CACHE_TTL
+        };
+        if let Some(ts) = *self.app_ver_fetched_at.read()
+            && now.saturating_duration_since(ts) < ttl
+        {
+            return self.app_ver();
+        }
+
+        let use_global = app_ver_ep == API_GET_VERSION;
+        if use_global {
+            let global = GLOBAL_APP_VER_CACHE.read();
+            if let Some(ver) = global.cached_if_fresh(now, force) {
+                let ver = ver.to_owned();
+                let ts = global.fetched_at;
+                drop(global);
+                *self.app_ver.write() = ver.clone();
+                *self.app_ver_fetched_at.write() = ts;
+                *self.app_ver_failed_at.write() = None;
+                return ver;
+            }
+            if global.is_in_failure_backoff(now) {
+                return self.app_ver();
+            }
+        } else if self
+            .app_ver_failed_at
+            .read()
+            .is_some_and(|ts| now.saturating_duration_since(ts) < APP_VER_FAILURE_BACKOFF)
+        {
+            return self.app_ver();
+        }
+
         match self.fetch_latest_app_ver().await {
             Ok(v) => v,
             Err(e) => {
+                let failed_now = std::time::Instant::now();
+                *self.app_ver_failed_at.write() = Some(failed_now);
+                if use_global {
+                    GLOBAL_APP_VER_CACHE.write().failed_at = Some(failed_now);
+                }
                 tracing::warn!(error = %e, fallback = %self.app_ver(), "failed to fetch latest 115 app version; keeping fallback");
                 self.app_ver()
             }
@@ -2916,6 +2997,48 @@ impl Pan115Client {
         hex::encode(Md5::digest(raw.as_bytes()))
     }
 
+    /// Encode `initupload.php` form body with strictly sorted keys (matching Go `url.Values.Encode()`).
+    ///
+    /// 115's `uplb.115.com/4.0/initupload.php` rejects unsorted form payloads with
+    /// `status=4, statuscode=400, statusmsg="token invalid"`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_upload_init_form(
+        user_id: i64,
+        app_ver: &str,
+        file_name: &str,
+        file_size_str: &str,
+        sha1_hex: &str,
+        target: &str,
+        sig: &str,
+        t_str: &str,
+        token: &str,
+        sign_key: &str,
+        sign_val: &str,
+    ) -> String {
+        let user_id_str = user_id.to_string();
+        let mut pairs: Vec<(&str, &str)> = vec![
+            ("appid", "0"),
+            ("appversion", app_ver),
+            ("fileid", sha1_hex),
+            ("filename", file_name),
+            ("filesize", file_size_str),
+            ("sig", sig),
+            ("t", t_str),
+            ("target", target),
+            ("token", token),
+            ("topupload", "true"),
+            ("userid", &user_id_str),
+        ];
+        if !sign_key.is_empty() && !sign_val.is_empty() {
+            pairs.push(("sign_key", sign_key));
+            pairs.push(("sign_val", sign_val));
+        }
+        pairs.sort_by_key(|(k, _)| *k);
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish()
+    }
+
     /// Execute a single-shot 115 v4.0 ECDH-encrypted `initupload.php` call with explicit
     /// `(sign_key, sign_val)` (used by cross-account InstantTransfer `status=7` handshake).
     pub async fn rapid_upload_init_single(
@@ -2955,26 +3078,19 @@ impl Pan115Client {
                 &app_ver,
             );
 
-            let mut pairs = vec![
-                ("appid", "0".to_owned()),
-                ("appversion", app_ver.clone()),
-                ("userid", user_id.to_string()),
-                ("filename", file_name.to_owned()),
-                ("filesize", file_size_str.clone()),
-                ("fileid", sha1_hex.to_owned()),
-                ("target", target.clone()),
-                ("sig", sig.clone()),
-                ("topupload", "true".to_owned()),
-                ("t", t_str),
-                ("token", token),
-            ];
-            if !sign_key.is_empty() && !sign_val.is_empty() {
-                pairs.push(("sign_key", sign_key.to_owned()));
-                pairs.push(("sign_val", sign_val.to_owned()));
-            }
-            let form_encoded = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(pairs)
-                .finish();
+            let form_encoded = Self::encode_upload_init_form(
+                user_id,
+                &app_ver,
+                file_name,
+                &file_size_str,
+                sha1_hex,
+                &target,
+                &sig,
+                &t_str,
+                &token,
+                sign_key,
+                sign_val,
+            );
             let encrypted_body = cipher.encrypt(form_encoded.as_bytes())?;
 
             let disk_ua = format!("Mozilla/5.0 115disk/{app_ver}");
@@ -3072,26 +3188,19 @@ impl Pan115Client {
                 &app_ver,
             );
 
-            let mut pairs = vec![
-                ("appid", "0".to_owned()),
-                ("appversion", app_ver.clone()),
-                ("userid", user_id.to_string()),
-                ("filename", file_name.to_owned()),
-                ("filesize", file_size_str.clone()),
-                ("fileid", sha1_hex.to_owned()),
-                ("target", target.clone()),
-                ("sig", sig.clone()),
-                ("topupload", "true".to_owned()),
-                ("t", t_str),
-                ("token", token),
-            ];
-            if !sign_key.is_empty() && !sign_val.is_empty() {
-                pairs.push(("sign_key", sign_key.clone()));
-                pairs.push(("sign_val", sign_val.clone()));
-            }
-            let form_encoded = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(pairs)
-                .finish();
+            let form_encoded = Self::encode_upload_init_form(
+                user_id,
+                &app_ver,
+                file_name,
+                &file_size_str,
+                sha1_hex,
+                &target,
+                &sig,
+                &t_str,
+                &token,
+                &sign_key,
+                &sign_val,
+            );
             let encrypted_body = cipher.encrypt(form_encoded.as_bytes())?;
 
             let disk_ua = format!("Mozilla/5.0 115disk/{app_ver}");
@@ -4372,6 +4481,193 @@ mod tests {
             hook_hits.load(Ordering::SeqCst),
             1,
             "genuinely expired cookie MUST trigger cookie failure hook"
+        );
+
+        srv.abort();
+    }
+
+    #[test]
+    fn upload_init_form_keys_are_sorted_alphabetically_with_and_without_challenge() {
+        let encoded_no_challenge = Pan115Client::encode_upload_init_form(
+            123456,
+            "39.1.1",
+            "My Movie 2025.mkv",
+            "1048576",
+            "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            "U_1_0",
+            "SIGHEX",
+            "1770000000000",
+            "tokenhex",
+            "",
+            "",
+        );
+        let keys_no_challenge: Vec<&str> = encoded_no_challenge
+            .split('&')
+            .map(|kv| kv.split_once('=').unwrap().0)
+            .collect();
+        assert_eq!(
+            keys_no_challenge,
+            vec![
+                "appid",
+                "appversion",
+                "fileid",
+                "filename",
+                "filesize",
+                "sig",
+                "t",
+                "target",
+                "token",
+                "topupload",
+                "userid",
+            ]
+        );
+        assert!(encoded_no_challenge.contains("filename=My+Movie+2025.mkv"));
+
+        let encoded_with_challenge = Pan115Client::encode_upload_init_form(
+            123456,
+            "39.1.1",
+            "demo.mkv",
+            "1048576",
+            "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            "U_1_0",
+            "SIGHEX",
+            "1770000000000",
+            "tokenhex",
+            "sk_123",
+            "SV_456",
+        );
+        let keys_with_challenge: Vec<&str> = encoded_with_challenge
+            .split('&')
+            .map(|kv| kv.split_once('=').unwrap().0)
+            .collect();
+        assert_eq!(
+            keys_with_challenge,
+            vec![
+                "appid",
+                "appversion",
+                "fileid",
+                "filename",
+                "filesize",
+                "sig",
+                "sign_key",
+                "sign_val",
+                "t",
+                "target",
+                "token",
+                "topupload",
+                "userid",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn app_ver_cache_enforces_force_refresh_cooldown_and_failure_backoff() {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1. Unit-test AppVerCacheState TTL, forced-refresh cooldown, and failure backoff.
+        let t0 = std::time::Instant::now();
+        let state = AppVerCacheState {
+            ver: Some("39.1.1".into()),
+            fetched_at: Some(t0),
+            failed_at: None,
+        };
+        assert_eq!(state.cached_if_fresh(t0 + Duration::from_secs(60), false), Some("39.1.1"));
+        assert_eq!(
+            state.cached_if_fresh(t0 + Duration::from_secs(60), true),
+            Some("39.1.1"),
+            "force refresh within 15m cooldown must reuse cached version"
+        );
+        assert_eq!(
+            state.cached_if_fresh(t0 + APP_VER_FORCE_REFRESH_COOLDOWN + Duration::from_secs(1), true),
+            None,
+            "force refresh after 15m cooldown should allow refetch"
+        );
+        assert_eq!(
+            state.cached_if_fresh(t0 + APP_VER_FORCE_REFRESH_COOLDOWN + Duration::from_secs(1), false),
+            Some("39.1.1"),
+            "non-forced lookup stays valid for 24h"
+        );
+        assert_eq!(
+            state.cached_if_fresh(t0 + APP_VER_CACHE_TTL + Duration::from_secs(1), false),
+            None
+        );
+
+        let failed_state = AppVerCacheState {
+            ver: None,
+            fetched_at: None,
+            failed_at: Some(t0),
+        };
+        assert!(failed_state.is_in_failure_backoff(t0 + Duration::from_secs(60)));
+        assert!(!failed_state.is_in_failure_backoff(t0 + APP_VER_FAILURE_BACKOFF + Duration::from_secs(1)));
+
+        // 2. End-to-end client test: repeated ensure_latest_app_ver(true) within cooldown makes only 1 HTTP request.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fail_mode = Arc::new(AtomicBool::new(false));
+        let h = hits.clone();
+        let fm = fail_mode.clone();
+
+        let app = Router::new().route(
+            "/api/chrome",
+            get(move || {
+                let h = h.clone();
+                let fm = fm.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    if fm.load(Ordering::SeqCst) {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "temporary error")
+                    } else {
+                        (
+                            StatusCode::OK,
+                            r#"{"state":true,"data":{"android":{"version_code":"39.1.1"}}}"#,
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cli = Pan115Client::new(None).unwrap();
+        cli.set_api_endpoints(ApiEndpoints {
+            app_version: format!("{base}/api/chrome"),
+            upload_init: format!("{base}/4.0/initupload.php"),
+            ..Default::default()
+        });
+
+        assert_eq!(cli.ensure_latest_app_ver(false).await, "39.1.1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Forced refresh immediately after (e.g. on status=4) must NOT spam /api/chrome.
+        assert_eq!(cli.ensure_latest_app_ver(true).await, "39.1.1");
+        assert_eq!(cli.ensure_latest_app_ver(true).await, "39.1.1");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "forced app_ver refresh within cooldown must not re-request /api/chrome"
+        );
+
+        // Failure backoff on a fresh client: 2nd attempt within 5m does not re-hit failing endpoint.
+        fail_mode.store(true, Ordering::SeqCst);
+        let cli_fail = Pan115Client::new(None).unwrap();
+        cli_fail.set_api_endpoints(ApiEndpoints {
+            app_version: format!("{base}/api/chrome"),
+            upload_init: format!("{base}/4.0/initupload.php"),
+            ..Default::default()
+        });
+        assert_eq!(cli_fail.ensure_latest_app_ver(false).await, DEFAULT_APP_VER);
+        assert_eq!(cli_fail.ensure_latest_app_ver(false).await, DEFAULT_APP_VER);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "failing appversion endpoint must back off for 5 minutes"
         );
 
         srv.abort();

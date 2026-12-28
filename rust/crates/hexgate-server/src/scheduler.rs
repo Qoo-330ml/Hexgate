@@ -4965,6 +4965,8 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
     }
 
     let ledger = state.pool115.guest_ledger();
+    let ledger_rev = ledger.as_ref().map_or(0, |l| l.revision());
+    let poll_tracker = state.pool115.guest_cleanup_tracker();
     let targets = state.pool115.collect_guest_cleanup_targets();
     let svc = GuestCleanupService::new();
     let mut summary = GuestCleanupReport::default();
@@ -4985,6 +4987,14 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
         if !acct_cfg.enabled {
             continue;
         }
+        if !poll_tracker.should_poll(
+            &target.account_key,
+            acct_cfg.high_watermark_pct,
+            ledger_rev,
+            force,
+        ) {
+            continue;
+        }
 
         summary.accounts_checked += 1;
         match svc
@@ -4992,6 +5002,15 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
             .await
         {
             Ok(acct_report) => {
+                poll_tracker.record_result(
+                    &target.account_key,
+                    acct_cfg.high_watermark_pct,
+                    ledger_rev,
+                    acct_report.used_pct_before,
+                    acct_report.total_bytes,
+                    acct_report.triggered,
+                    false,
+                );
                 if acct_report.triggered {
                     summary.accounts_triggered += 1;
                 }
@@ -5005,6 +5024,15 @@ async fn run_guest_watermark_cleanup(state: &AppState, force: bool) -> Value {
                 summary.accounts.push(acct_report);
             }
             Err(err) => {
+                poll_tracker.record_result(
+                    &target.account_key,
+                    acct_cfg.high_watermark_pct,
+                    ledger_rev,
+                    0.0,
+                    0,
+                    false,
+                    true,
+                );
                 warn!(
                     account = %target.account_name,
                     account_key = %target.account_key,
