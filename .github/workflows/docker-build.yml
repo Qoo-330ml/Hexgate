@@ -1,16 +1,20 @@
-name: Hexgate Docker Build (Multi-Arch)
+name: Hexgate Go Docker Build (Multi-Arch)
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches: [go]
   pull_request:
-    branches: [main]
+    branches: [go]
   workflow_dispatch:
+
+concurrency:
+  group: docker-build-go-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   IMAGE_NAME_GHCR: ghcr.io/qoo-330ml/hexgate
   IMAGE_NAME_DOCKERHUB: qoo330ml/hexgate
+  GO_IMAGE_TAG: go
 
 jobs:
   prepare:
@@ -87,13 +91,13 @@ jobs:
           {
             echo "tags<<EOF"
             if [ "${{ needs.prepare.outputs.push_ghcr }}" = "true" ]; then
-              echo "${{ env.IMAGE_NAME_GHCR }}:${{ matrix.suffix }}"
+              echo "${{ env.IMAGE_NAME_GHCR }}:${{ env.GO_IMAGE_TAG }}-${{ matrix.suffix }}"
             fi
             if [ "${{ needs.prepare.outputs.push_dockerhub }}" = "true" ]; then
-              echo "${{ env.IMAGE_NAME_DOCKERHUB }}:${{ matrix.suffix }}"
+              echo "${{ env.IMAGE_NAME_DOCKERHUB }}:${{ env.GO_IMAGE_TAG }}-${{ matrix.suffix }}"
             fi
             if [ "${{ needs.prepare.outputs.should_push }}" != "true" ]; then
-              echo "${{ env.IMAGE_NAME_GHCR }}:${{ matrix.suffix }}"
+              echo "${{ env.IMAGE_NAME_GHCR }}:${{ env.GO_IMAGE_TAG }}-${{ matrix.suffix }}"
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
@@ -149,46 +153,28 @@ jobs:
         if: needs.prepare.outputs.push_ghcr == 'true'
         run: |
           IMAGE="${{ env.IMAGE_NAME_GHCR }}"
-          TAG="${{ steps.buildtime.outputs.tag }}"
-
-          TAG_ARGS="-t ${IMAGE}:latest -t ${IMAGE}:${TAG}"
-
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-            TAG_ARGS="${TAG_ARGS} -t ${IMAGE}:${VERSION}"
-            if [[ "$VERSION" == *.* ]]; then
-              MINOR="${VERSION%.*}"
-              TAG_ARGS="${TAG_ARGS} -t ${IMAGE}:${MINOR}"
-            fi
-          fi
+          BASE_TAG="${{ env.GO_IMAGE_TAG }}"
+          BUILD_TAG="${{ steps.buildtime.outputs.tag }}"
 
           docker buildx imagetools create \
-            ${TAG_ARGS} \
-            ${IMAGE}:amd64 \
-            ${IMAGE}:arm64
+            -t "${IMAGE}:${BASE_TAG}" \
+            -t "${IMAGE}:${BASE_TAG}-${BUILD_TAG}" \
+            "${IMAGE}:${BASE_TAG}-amd64" \
+            "${IMAGE}:${BASE_TAG}-arm64"
 
-          docker buildx imagetools inspect ${IMAGE}:latest
+          docker buildx imagetools inspect "${IMAGE}:${BASE_TAG}"
 
       - name: Create DockerHub manifest list and push
         if: needs.prepare.outputs.push_dockerhub == 'true'
         run: |
           DH_IMAGE="${{ env.IMAGE_NAME_DOCKERHUB }}"
-          TAG="${{ steps.buildtime.outputs.tag }}"
-
-          DH_TAG_ARGS="-t ${DH_IMAGE}:latest -t ${DH_IMAGE}:${TAG}"
-
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-            DH_TAG_ARGS="${DH_TAG_ARGS} -t ${DH_IMAGE}:${VERSION}"
-            if [[ "$VERSION" == *.* ]]; then
-              MINOR="${VERSION%.*}"
-              DH_TAG_ARGS="${DH_TAG_ARGS} -t ${DH_IMAGE}:${MINOR}"
-            fi
-          fi
+          BASE_TAG="${{ env.GO_IMAGE_TAG }}"
+          BUILD_TAG="${{ steps.buildtime.outputs.tag }}"
 
           docker buildx imagetools create \
-            ${DH_TAG_ARGS} \
-            ${DH_IMAGE}:amd64 \
-            ${DH_IMAGE}:arm64
+            -t "${DH_IMAGE}:${BASE_TAG}" \
+            -t "${DH_IMAGE}:${BASE_TAG}-${BUILD_TAG}" \
+            "${DH_IMAGE}:${BASE_TAG}-amd64" \
+            "${DH_IMAGE}:${BASE_TAG}-arm64"
 
-          docker buildx imagetools inspect ${DH_IMAGE}:latest
+          docker buildx imagetools inspect "${DH_IMAGE}:${BASE_TAG}"
