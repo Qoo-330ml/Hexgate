@@ -8,6 +8,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   IMAGE_NAME_GHCR: ghcr.io/qoo-330ml/hexgate
   IMAGE_NAME_DOCKERHUB: qoo330ml/hexgate
@@ -103,17 +107,15 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          file: ./Dockerfile.rust
           platforms: ${{ matrix.platform }}
-          build-args: |
-            TARGETOS=linux
-            TARGETARCH=${{ matrix.suffix }}
           push: ${{ needs.prepare.outputs.should_push == 'true' }}
           provenance: false
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
           tags: ${{ steps.tags.outputs.tags }}
-          cache-from: type=gha,scope=build-${{ matrix.suffix }}
-          cache-to: type=gha,scope=build-${{ matrix.suffix }},mode=max
+          cache-from: type=gha,scope=rust-build-${{ matrix.suffix }}
+          cache-to: type=gha,scope=rust-build-${{ matrix.suffix }},mode=max
 
   merge:
     if: needs.prepare.outputs.should_push == 'true'
