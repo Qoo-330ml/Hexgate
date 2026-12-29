@@ -1,0 +1,17 @@
+name = "hexgate-gd-edge"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# Deploy steps:
+#   1. cp wrangler.toml.example wrangler.toml
+#   2. npx wrangler secret put EDGE_SECRET
+#      (Must match Hexgate Google Drive instance -> `edge_proxy_secret`)
+#   3. Optional — ONLY if using `signed_id` mode instead of `sealed_ticket`:
+#      npx wrangler secret put GD_CLIENT_ID
+#      npx wrangler secret put GD_CLIENT_SECRET
+#      npx wrangler secret put GD_REFRESH_TOKEN
+#   4. npx wrangler deploy
+
+[vars]
+# Optional: comma-separated extra allowed upstream origins (default already allows https://www.googleapis.com)
+# ALLOWED_API_ORIGINS = "https://www.googleapis.com"

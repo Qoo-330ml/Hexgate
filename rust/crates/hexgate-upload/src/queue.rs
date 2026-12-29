@@ -3744,7 +3744,11 @@ async fn resolve_driver_root_id(driver: &dyn StorageDriver) -> Result<String> {
     match driver.kind() {
         VfsKind::WebDav | VfsKind::OpenList | VfsKind::Local => Ok("/".to_owned()),
         VfsKind::P115 | VfsKind::P115Open => Ok("0".to_owned()),
-        VfsKind::Pan123 | VfsKind::Alipan | VfsKind::Cloud189 | VfsKind::Guangya => {
+        VfsKind::Pan123
+        | VfsKind::Alipan
+        | VfsKind::Cloud189
+        | VfsKind::Guangya
+        | VfsKind::GoogleDrive => {
             let dir = driver.get_dir_by_path("/").await?;
             let id = dir.id.trim();
             if id.is_empty() {

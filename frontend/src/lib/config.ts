@@ -82,6 +82,14 @@ export interface PluginSchemaOption {
   group?: string
 }
 
+export interface PluginFieldCondition {
+  field: string
+  equals?: unknown
+  not_equals?: unknown
+  in?: unknown[]
+  truthy?: boolean
+}
+
 export interface PluginSchemaField {
   key: string
   label: string
@@ -114,6 +122,7 @@ export interface PluginSchemaField {
   hidden?: boolean
   advanced?: boolean
   help?: string
+  visible_when?: PluginFieldCondition | PluginFieldCondition[]
 }
 
 export interface PluginSettingsSection {
@@ -122,6 +131,7 @@ export interface PluginSettingsSection {
   description?: string
   collapsible?: boolean
   collapsed?: boolean
+  visible_when?: PluginFieldCondition | PluginFieldCondition[]
   fields: PluginSchemaField[]
 }
 
@@ -487,7 +497,11 @@ export const defaultPluginHostPolicy: PluginHostPolicy = {
 }
 
 export function normalizePluginType(raw?: string): string {
-  return (raw ?? "").trim().toLowerCase()
+  const low = (raw ?? "").trim().toLowerCase()
+  if (low === "gdrive" || low === "google_drive" || low === "google-drive") {
+    return "googledrive"
+  }
+  return low
 }
 
 const NON_STORAGE_PLUGIN_TYPES = new Set([

@@ -12,6 +12,7 @@ import { apiQuery } from "@/lib/query"
 import { useToast } from "@/lib/toast"
 import { getErrorMessage } from "@/lib/config"
 import type {
+  PluginFieldCondition,
   PluginManifest,
   PluginSchemaField,
   PluginSchemaOption,
@@ -69,6 +70,39 @@ interface FormOptionsResponse {
   message?: string
 }
 
+function matchesSingleCondition(
+  cond: PluginFieldCondition,
+  values: Record<string, unknown>,
+  fieldDefaults: Record<string, unknown>,
+): boolean {
+  const raw = values[cond.field] !== undefined ? values[cond.field] : fieldDefaults[cond.field]
+  if (cond.equals !== undefined && raw !== cond.equals) {
+    return false
+  }
+  if (cond.not_equals !== undefined && raw === cond.not_equals) {
+    return false
+  }
+  if (Array.isArray(cond.in) && !cond.in.includes(raw)) {
+    return false
+  }
+  if (cond.truthy !== undefined && Boolean(raw) !== Boolean(cond.truthy)) {
+    return false
+  }
+  return true
+}
+
+function matchesVisibleWhen(
+  rule: PluginFieldCondition | PluginFieldCondition[] | undefined,
+  values: Record<string, unknown>,
+  fieldDefaults: Record<string, unknown>,
+): boolean {
+  if (!rule) return true
+  if (Array.isArray(rule)) {
+    return rule.every(cond => matchesSingleCondition(cond, values, fieldDefaults))
+  }
+  return matchesSingleCondition(rule, values, fieldDefaults)
+}
+
 export default function PluginSchemaForm({
   pluginId,
   instanceId,
@@ -93,6 +127,18 @@ export default function PluginSchemaForm({
   }, [schema, manifest])
 
   const savedSecretSet = useMemo(() => new Set(savedSecretKeys), [savedSecretKeys])
+
+  const fieldDefaults = useMemo(() => {
+    const map: Record<string, unknown> = {}
+    for (const sec of effectiveSchema.sections) {
+      for (const f of sec.fields) {
+        if (f.default !== undefined) {
+          map[f.key] = f.default
+        }
+      }
+    }
+    return map
+  }, [effectiveSchema])
 
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({})
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, string>>({})
@@ -200,6 +246,9 @@ export default function PluginSchemaForm({
 
   const renderField = (field: PluginSchemaField) => {
     if (field.type === "hidden" || field.hidden) {
+      return null
+    }
+    if (!matchesVisibleWhen(field.visible_when, values, fieldDefaults)) {
       return null
     }
     const rawVal = values[field.key]
@@ -365,17 +414,24 @@ export default function PluginSchemaForm({
     }
 
     if (field.type === "textarea") {
+      const hasSaved = isSecret && savedSecretSet.has(field.key)
       return (
         <div key={field.key} className="space-y-1.5">
-          <Label className="text-xs">
-            {field.label}
+          <Label className="text-xs flex items-center gap-1.5">
+            <span>{field.label}</span>
             {field.required && <span className="text-destructive ml-0.5">*</span>}
+            {hasSaved && (
+              <Badge variant="outline" className="h-4 px-1.5 text-[10px] font-normal gap-0.5">
+                <ShieldCheck className="h-2.5 w-2.5" />
+                已托管
+              </Badge>
+            )}
           </Label>
           <Textarea
             rows={3}
             disabled={isFieldDisabled}
             value={String(rawVal ?? "")}
-            placeholder={field.placeholder || ""}
+            placeholder={hasSaved ? "已保存密钥内容（留空保持不变，粘贴新 JSON 可覆盖）" : field.placeholder || ""}
             onChange={e => updateField(field.key, e.target.value)}
           />
           {field.help && <p className="text-[11px] text-muted-foreground">{field.help}</p>}
@@ -500,6 +556,15 @@ export default function PluginSchemaForm({
   return (
     <form onSubmit={handleFormSubmit} className={cn("space-y-4", className)}>
       {effectiveSchema.sections.map(section => {
+        if (!matchesVisibleWhen(section.visible_when, values, fieldDefaults)) {
+          return null
+        }
+        const visibleFields = section.fields.filter(
+          f => f.type !== "hidden" && !f.hidden && matchesVisibleWhen(f.visible_when, values, fieldDefaults),
+        )
+        if (visibleFields.length === 0) {
+          return null
+        }
         const isCollapsed = Boolean(section.collapsible && collapsedSections[section.id])
         return (
           <div
@@ -533,7 +598,7 @@ export default function PluginSchemaForm({
             </div>
             {!isCollapsed && (
               <div className="space-y-3">
-                {section.fields.map(field => renderField(field))}
+                {visibleFields.map(field => renderField(field))}
               </div>
             )}
           </div>

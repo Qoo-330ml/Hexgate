@@ -28,8 +28,9 @@ use hexgate_db::{
 };
 use hexgate_drivers::{
     AlipanConfig, AlipanDriver, Cloud189Config, Cloud189Driver, DriverRegistry,
-    Dual115RoutingPolicy, DualDriver115, GuangyaConfig, GuangyaDriver, LocalFsDriver,
-    OpenListConfig, OpenListDriver, Pan123Config, Pan123Driver, WebDavConfig, WebDavDriver,
+    Dual115RoutingPolicy, DualDriver115, GoogleDriveConfig, GoogleDriveDriver, GuangyaConfig,
+    GuangyaDriver, LocalFsDriver, OpenListConfig, OpenListDriver, Pan123Config, Pan123Driver,
+    WebDavConfig, WebDavDriver,
 };
 use hexgate_organizer::{
     new_shared_inbox_cache, DoubanClient, InboxScanCache, OrganizeRunOptions, OrganizerEngine,
@@ -1443,6 +1444,10 @@ fn is_known_non_115_storage_type(raw: &str) -> bool {
             | "189"
             | "guangya"
             | "guangyapan"
+            | "googledrive"
+            | "gdrive"
+            | "google_drive"
+            | "google-drive"
             | "local"
             | "localfs"
             | "smb"
@@ -2570,6 +2575,7 @@ pub fn builtin_plugin_ids() -> HashSet<String> {
         "cloud189",
         "openlist",
         "guangyapan",
+        "googledrive",
         "local",
         "pansou",
         "dian115",
@@ -6048,6 +6054,12 @@ impl AppState {
                 GuangyaConfig::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
                     .with_proxy_fallback(plugin_proxy_opt),
             ))),
+            "googledrive" | "gdrive" | "google_drive" | "google-drive" => {
+                Some(Arc::new(GoogleDriveDriver::new_with_config(
+                    GoogleDriveConfig::from_plugin_instance(inst, Some(state_dir.to_path_buf()))
+                        .with_proxy_fallback(plugin_proxy_opt),
+                )))
+            }
             "local" | "localfs" => {
                 let root = if !inst.base_url.trim().is_empty() {
                     inst.base_url.trim().to_owned()

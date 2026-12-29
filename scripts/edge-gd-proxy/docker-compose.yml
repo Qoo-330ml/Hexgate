@@ -1,0 +1,18 @@
+services:
+  hexgate-gd-edge:
+    build: .
+    container_name: hexgate-gd-edge
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      # 必填：与 Hexgate Google Drive 实例中的 `edge_proxy_secret` 保持完全一致
+      EDGE_SECRET: "replace-with-a-strong-random-secret"
+      # 可选：仅在使用 `signed_id` 协议时填写以下 Google OAuth2 或 Service Account 凭证；
+      # 默认 `sealed_ticket` 模式下边缘完全无状态，只需上面的 EDGE_SECRET！
+      # GD_CLIENT_ID: ""
+      # GD_CLIENT_SECRET: ""
+      # GD_REFRESH_TOKEN: ""
+      # GD_SERVICE_ACCOUNT_FILE: "/secrets/sa.json"
+    # volumes:
+    #   - ./sa.json:/secrets/sa.json:ro

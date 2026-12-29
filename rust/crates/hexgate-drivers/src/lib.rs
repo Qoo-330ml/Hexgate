@@ -3,6 +3,7 @@
 pub mod alipan;
 pub mod cloud189;
 pub mod dual115;
+pub mod googledrive;
 pub mod guangyapan;
 pub mod local;
 pub mod openlist;
@@ -23,6 +24,14 @@ pub use cloud189::{
 pub use dual115::{
     Dual115Config, Dual115RoutingPolicy, DualDriver115, should_abort_fallback,
     sort_rename_keys_deepest_first,
+};
+pub use googledrive::{
+    DEFAULT_GD_API_BASE, DEFAULT_GD_OAUTH_AUTH_URL, DEFAULT_GD_OAUTH_TOKEN_URL,
+    DEFAULT_GD_ONLINE_API, DEFAULT_GD_SCOPE, EdgeTicketPayload, GD_AUTH_FLOW_ID,
+    GD_AUTH_FLOW_KIND, GoogleDriveAccountInfo, GoogleDriveAuthMode, GoogleDriveConfig,
+    GoogleDriveDeliveryMode, GoogleDriveDriver, GoogleDriveEdgeTokenMode, GoogleDriveTokenState,
+    derive_edge_aes_key, open_edge_ticket, seal_edge_ticket, sign_edge_file_id,
+    verify_edge_file_id,
 };
 pub use guangyapan::{
     GUANGYA_AUTH_FLOW_ID, GUANGYA_AUTH_FLOW_KIND, GuangyaAccountInfo, GuangyaConfig,

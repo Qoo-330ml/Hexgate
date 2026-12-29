@@ -23,15 +23,19 @@ use hexgate_core::config::{
     restore_secret_keep_empty,
 };
 use hexgate_core::{HexError, HexgateConfig, StorageDriver};
+use hexgate_drivers::googledrive::{
+    DEFAULT_GD_OAUTH_AUTH_URL, DEFAULT_GD_OAUTH_TOKEN_URL, DEFAULT_GD_ONLINE_API,
+    DEFAULT_GD_SCOPE, GD_AUTH_FLOW_ID, GD_AUTH_FLOW_KIND,
+};
 use hexgate_drivers::guangyapan::{DEFAULT_GUANGYA_ACCOUNT_BASE, GUANGYA_CLIENT_ID};
 use hexgate_drivers::pan123::DEFAULT_PAN123_API;
 use hexgate_drivers::{
     ALIPAN_AUTH_FLOW_ID, ALIPAN_AUTH_FLOW_KIND, AlipanConfig, AlipanDriver, AlipanQrPoll,
     AlipanQrSession, CLOUD189_AUTH_FLOW_ID, CLOUD189_AUTH_FLOW_KIND, Cloud189Config,
     Cloud189Driver, Cloud189QrPoll, Cloud189QrSession, GUANGYA_AUTH_FLOW_ID,
-    GUANGYA_AUTH_FLOW_KIND, GuangyaConfig, GuangyaDeviceAuthPoll, GuangyaDeviceCode, GuangyaDriver,
-    LocalFsDriver, OpenListConfig, OpenListDriver, Pan123Config, Pan123Driver, WebDavConfig,
-    WebDavDriver,
+    GUANGYA_AUTH_FLOW_KIND, GoogleDriveConfig, GoogleDriveDriver, GuangyaConfig,
+    GuangyaDeviceAuthPoll, GuangyaDeviceCode, GuangyaDriver, LocalFsDriver, OpenListConfig,
+    OpenListDriver, Pan123Config, Pan123Driver, WebDavConfig, WebDavDriver,
 };
 use hexgate_p115::open_api::{DEFAULT_OPEN_CLIENT_ID, OPEN_PASSPORT_BASE};
 use hexgate_p115::{Credential, Driver115, OpenDeviceCodeSession, Pan115Client, QRCodeSession};
@@ -120,6 +124,8 @@ struct OAuthStartMeta {
     client_secret: String,
     token_url: String,
     base_url: String,
+    proxy_url: String,
+    use_system_proxy: bool,
     created_at: Instant,
 }
 
@@ -249,6 +255,7 @@ pub fn routes() -> Router<AppState> {
 fn normalize_plugin_type(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "guangya" | "guangyapan" => "guangyapan".into(),
+        "gdrive" | "google_drive" | "google-drive" | "googledrive" => "googledrive".into(),
         "aliyun" | "alipan" => "alipan".into(),
         "pan123" | "123pan" => "123pan".into(),
         "189" | "cloud189" => "cloud189".into(),
@@ -267,7 +274,7 @@ fn normalize_plugin_type(raw: &str) -> String {
 fn infer_plugin_category(plugin_type: &str) -> &'static str {
     match normalize_plugin_type(plugin_type).as_str() {
         "115" | "webdav" | "alipan" | "123pan" | "cloud189" | "openlist" | "guangyapan"
-        | "local" => "storage",
+        | "googledrive" | "local" => "storage",
         "pansou" | "dian115" | "tg" | "anime" | "pt" => "source",
         "qbittorrent" | "transmission" => "downloader",
         _ => "other",
@@ -941,6 +948,233 @@ fn builtin_plugin_catalog() -> Vec<Value> {
                 }
             }),
             &["guangya"],
+        ),
+        wrap_plugin_descriptor(
+            json!({
+                "id": "googledrive",
+                "category": "storage",
+                "display_name": "Google Drive (谷歌云盘)",
+                "version": ver,
+                "api_version": "vfs.v1",
+                "description": "Google Drive API v3 原生驱动，支持 OAuth2 / Service Account 双认证，以及「方案 1 本地流式反代」与「方案 2 302 边缘反代（CF Worker / 独立节点）」按实例自由切换",
+                "capabilities": ["vfs_read", "vfs_write", "tree_export", "search", "upload_stream", "space_info", "stream_resolve", "changes_sync"],
+                "default_policy": { "api_qps": 6, "download_qps": 4, "max_concurrent": 4 },
+                "auth_flows": [
+                    {
+                        "id": GD_AUTH_FLOW_ID,
+                        "title": "Google OAuth2 浏览器授权",
+                        "kind": GD_AUTH_FLOW_KIND,
+                        "param_fields": ["client_id", "client_secret", "redirect_uri", "proxy_url"]
+                    }
+                ],
+                "actions": [
+                    { "id": "account_info", "title": "查询账号与空间配额", "description": "获取 Google Drive 当前认证账号信息与云盘总/已用空间" },
+                    { "id": "space_info", "title": "查询存储空间", "description": "获取 Google Drive 存储空间使用情况" }
+                ],
+                "settings_schema": {
+                    "version": 1,
+                    "sections": [
+                        {
+                            "id": "auth",
+                            "title": "认证方式",
+                            "description": "支持 OAuth2（适合个人盘，可一键浏览器授权或接入在线续期）与 Service Account（适合团队盘/Shared Drive，支持多 SA 自动轮换）。",
+                            "fields": [
+                                {
+                                    "key": "auth_mode",
+                                    "label": "认证模式",
+                                    "type": "select",
+                                    "default": "oauth2",
+                                    "options": ["oauth2", "service_account"],
+                                    "option_items": [
+                                        { "value": "oauth2", "label": "OAuth2（个人盘 / 推荐）" },
+                                        { "value": "service_account", "label": "Service Account（团队盘 / 多账号轮换）" }
+                                    ],
+                                    "help": "按网盘使用方式选择；下方表单会根据所选认证模式自动切换字段"
+                                },
+                                {
+                                    "key": "client_id",
+                                    "label": "OAuth Client ID",
+                                    "type": "text",
+                                    "placeholder": "xxxxxx.apps.googleusercontent.com",
+                                    "help": "在 Google Cloud Console 创建 OAuth 2.0 Web 应用凭据获取；点击上方授权按钮前请先填写",
+                                    "visible_when": { "field": "auth_mode", "equals": "oauth2" }
+                                },
+                                {
+                                    "key": "client_secret",
+                                    "label": "OAuth Client Secret",
+                                    "type": "password",
+                                    "secret": true,
+                                    "placeholder": "GOCSPX-...",
+                                    "visible_when": { "field": "auth_mode", "equals": "oauth2" }
+                                },
+                                {
+                                    "key": "refresh_token",
+                                    "label": "Refresh Token",
+                                    "type": "password",
+                                    "secret": true,
+                                    "placeholder": "1//0...（浏览器授权后自动回填，也可手动粘贴）",
+                                    "help": "用于长期自动刷新 Google Access Token",
+                                    "visible_when": { "field": "auth_mode", "equals": "oauth2" }
+                                },
+                                {
+                                    "key": "use_online_api",
+                                    "label": "使用在线续期接口（免自建 Client ID/Secret）",
+                                    "type": "boolean",
+                                    "default": false,
+                                    "help": "开启后使用 OpenList 兼容的在线 token 续期接口刷新 Refresh Token",
+                                    "visible_when": { "field": "auth_mode", "equals": "oauth2" }
+                                },
+                                {
+                                    "key": "api_url_address",
+                                    "label": "在线续期接口地址",
+                                    "type": "text",
+                                    "default": DEFAULT_GD_ONLINE_API,
+                                    "placeholder": DEFAULT_GD_ONLINE_API,
+                                    "visible_when": [
+                                        { "field": "auth_mode", "equals": "oauth2" },
+                                        { "field": "use_online_api", "truthy": true }
+                                    ]
+                                },
+                                {
+                                    "key": "token",
+                                    "label": "静态 Access Token（可选，临时调试用）",
+                                    "type": "password",
+                                    "secret": true,
+                                    "placeholder": "ya29....（仅填写此项时约 1 小时后过期）",
+                                    "visible_when": { "field": "auth_mode", "equals": "oauth2" }
+                                },
+                                {
+                                    "key": "service_account_json",
+                                    "label": "Service Account JSON 密钥内容",
+                                    "type": "textarea",
+                                    "secret": true,
+                                    "placeholder": "{\"type\":\"service_account\",\"client_email\":\"...\",\"private_key\":\"-----BEGIN PRIVATE KEY-----...\" }",
+                                    "help": "粘贴单个 SA 密钥 JSON；若配置了下方目录轮换可留空",
+                                    "visible_when": { "field": "auth_mode", "equals": "service_account" }
+                                },
+                                {
+                                    "key": "service_account_dir",
+                                    "label": "Service Account 密钥目录（可选，多 SA 轮换）",
+                                    "type": "text",
+                                    "placeholder": "/data/gd-accounts",
+                                    "help": "放置多个 .json 密钥文件的本机目录；遇到 403/429 配额上限时自动切换下一个 SA",
+                                    "visible_when": { "field": "auth_mode", "equals": "service_account" }
+                                },
+                                {
+                                    "key": "impersonate_email",
+                                    "label": "域委派模拟邮箱（可选，Workspace DWD）",
+                                    "type": "text",
+                                    "placeholder": "user@yourdomain.com",
+                                    "visible_when": { "field": "auth_mode", "equals": "service_account" }
+                                }
+                            ]
+                        },
+                        {
+                            "id": "delivery",
+                            "title": "播放 / 302 交付方案",
+                            "description": "Google Drive 下载必须携带 Authorization 请求头，原生不支持公开免鉴权 302。可按需选择 Hexgate 本地流式反代，或 302 重定向到你部署的边缘反代节点（CF Worker / 独立服务）。",
+                            "fields": [
+                                {
+                                    "key": "delivery_mode",
+                                    "label": "播放交付方案",
+                                    "type": "select",
+                                    "default": "local_proxy",
+                                    "options": ["local_proxy", "edge_302"],
+                                    "option_items": [
+                                        { "value": "local_proxy", "label": "方案 1：本地流式反代（零额外部署，开箱即用）" },
+                                        { "value": "edge_302", "label": "方案 2：302 边缘反代（CF Worker / 独立反代节点）" }
+                                    ],
+                                    "help": "方案 1 由 Hexgate 本机直接代拉并流式转发；方案 2 返回 302 到边缘节点，不消耗 Hexgate 本机出口带宽"
+                                },
+                                {
+                                    "key": "edge_proxy_url",
+                                    "label": "边缘反代节点地址",
+                                    "type": "url",
+                                    "required": false,
+                                    "placeholder": "https://gd-edge.example.com",
+                                    "help": "部署 scripts/edge-gd-proxy（Cloudflare Worker 或独立 VPS 服务）后获得的 HTTPS 域名",
+                                    "visible_when": { "field": "delivery_mode", "equals": "edge_302" }
+                                },
+                                {
+                                    "key": "edge_proxy_secret",
+                                    "label": "边缘签名密钥（EDGE_SECRET）",
+                                    "type": "password",
+                                    "secret": true,
+                                    "placeholder": "与边缘节点环境变量 EDGE_SECRET 保持一致",
+                                    "help": "用于加密票据（AES-256-GCM）或签名文件 ID（HMAC-SHA256），切勿泄露",
+                                    "visible_when": { "field": "delivery_mode", "equals": "edge_302" }
+                                },
+                                {
+                                    "key": "edge_token_mode",
+                                    "label": "边缘鉴权协议",
+                                    "type": "select",
+                                    "default": "sealed_ticket",
+                                    "options": ["sealed_ticket", "signed_id"],
+                                    "option_items": [
+                                        { "value": "sealed_ticket", "label": "加密票据 sealed_ticket（推荐，边缘完全无状态）" },
+                                        { "value": "signed_id", "label": "签名文件 ID signed_id（边缘独立持有谷歌凭证）" }
+                                    ],
+                                    "help": "sealed_ticket 下边缘仅需配置 EDGE_SECRET；signed_id 下边缘节点自行刷新 Google Token，URL 更短",
+                                    "visible_when": { "field": "delivery_mode", "equals": "edge_302" }
+                                },
+                                {
+                                    "key": "edge_ticket_ttl_sec",
+                                    "label": "302 链接有效期（秒）",
+                                    "type": "number",
+                                    "default": 1800,
+                                    "placeholder": "1800",
+                                    "help": "范围 60~3300 秒（默认 1800 秒，兼顾整部影片拖动与安全）",
+                                    "visible_when": { "field": "delivery_mode", "equals": "edge_302" }
+                                },
+                                {
+                                    "key": "edge_fallback_local_proxy",
+                                    "label": "边缘配置缺失时自动降级到本地反代",
+                                    "type": "boolean",
+                                    "default": true,
+                                    "help": "开启后若尚未填完边缘地址/密钥，自动回退到方案 1 避免播放报错",
+                                    "visible_when": { "field": "delivery_mode", "equals": "edge_302" }
+                                },
+                                {
+                                    "key": "proxy_url",
+                                    "label": "出站 HTTP/SOCKS 代理（可选）",
+                                    "type": "text",
+                                    "placeholder": "http://127.0.0.1:7890（留空跟随系统代理，填 direct 强制直连）",
+                                    "help": "访问 googleapis.com 与 oauth2.googleapis.com 时使用的代理"
+                                },
+                                {
+                                    "key": "acknowledge_abuse",
+                                    "label": "允许下载被 Google 标记风险的文件（acknowledgeAbuse）",
+                                    "type": "boolean",
+                                    "default": true
+                                }
+                            ]
+                        },
+                        {
+                            "id": "storage",
+                            "title": "目录与传输选项",
+                            "fields": [
+                                { "key": "root_folder_id", "label": "根目录 / 团队盘 ID（可选）", "type": "text", "default": "root", "placeholder": "root 或具体文件夹/团队盘 ID" },
+                                { "key": "root_path", "label": "远程根路径（可选）", "type": "text", "default": "/", "placeholder": "/" },
+                                { "key": "drive_id", "label": "Shared Drive 团队盘 ID（可选）", "type": "text", "placeholder": "仅团队盘按需填写，留空自动支持个人盘与共享盘" },
+                                {
+                                    "key": "remove_way",
+                                    "label": "删除文件方式",
+                                    "type": "select",
+                                    "default": "trash",
+                                    "options": ["trash", "delete"],
+                                    "option_items": [
+                                        { "value": "trash", "label": "移入回收站（安全推荐）" },
+                                        { "value": "delete", "label": "永久彻底删除" }
+                                    ]
+                                },
+                                { "key": "chunk_size_mb", "label": "分片上传块大小（MB）", "type": "number", "default": 16, "placeholder": "16" },
+                                { "key": "insecure_tls", "label": "跳过 TLS 证书校验", "type": "boolean", "default": false }
+                            ]
+                        }
+                    ]
+                }
+            }),
+            &["gdrive", "google_drive", "google-drive"],
         ),
         wrap_plugin_descriptor(
             json!({
@@ -2396,6 +2630,14 @@ fn build_guangya_cfg(state: &AppState, inst: &PluginInstanceConfig) -> GuangyaCo
         .with_proxy_fallback(effective.as_deref())
 }
 
+fn build_googledrive_cfg(state: &AppState, inst: &PluginInstanceConfig) -> GoogleDriveConfig {
+    let state_dir = state.data_dir().join("plugins").join("state");
+    let global_proxy = system_proxy_opt(state);
+    let effective = crate::state::resolve_plugin_effective_proxy(inst, global_proxy.as_deref());
+    GoogleDriveConfig::from_plugin_instance(inst, Some(state_dir))
+        .with_proxy_fallback(effective.as_deref())
+}
+
 fn build_guangya_auth_cfg(state: &AppState, params: &Value) -> GuangyaConfig {
     let state_dir = state.data_dir().join("plugins").join("state");
     let global_proxy = auth_params_want_system_proxy(state, params)
@@ -2997,6 +3239,33 @@ async fn run_instance_connectivity_test(
                         .unwrap_or("已认证");
                     Ok((
                         format!("光鸭云盘连通成功: {label}（根目录 {count} 项）"),
+                        json!({ "account": info, "root_entries": count }),
+                        count,
+                    ))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "googledrive" => {
+            let cfg = build_googledrive_cfg(&state, &inst);
+            let drv = GoogleDriveDriver::new_with_config(cfg);
+            match drv.list_dir("/").await {
+                Ok(entries) => {
+                    let count = entries.len();
+                    let info = drv.account_info().await.ok();
+                    let label = info
+                        .as_ref()
+                        .map(|i| {
+                            if !i.email_address.trim().is_empty() {
+                                i.email_address.as_str()
+                            } else {
+                                i.display_name.as_str()
+                            }
+                        })
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("已认证");
+                    Ok((
+                        format!("Google Drive 连通成功: {label}（根目录 {count} 项）"),
                         json!({ "account": info, "root_entries": count }),
                         count,
                     ))
@@ -4304,6 +4573,25 @@ fn build_provider_authorize_url(
                 "{base}/api/logbox/oauth2/authorize?client_id={enc_cid}&redirect_uri={enc_redir}&response_type=code&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
             ))
         }
+        "googledrive" => {
+            let auth_base = if base_trim.is_empty() {
+                DEFAULT_GD_OAUTH_AUTH_URL.to_owned()
+            } else if base_trim.contains("/o/oauth2/") {
+                base_trim.to_owned()
+            } else {
+                format!("{base_trim}/o/oauth2/v2/auth")
+            };
+            let eff_scope = if scope.trim().is_empty() {
+                DEFAULT_GD_SCOPE
+            } else {
+                scope.trim()
+            };
+            let sep = if auth_base.contains('?') { '&' } else { '?' };
+            Ok(format!(
+                "{auth_base}{sep}client_id={enc_cid}&redirect_uri={enc_redir}&response_type=code&scope={}&access_type=offline&prompt=consent&include_granted_scopes=true&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256",
+                urlencoding::encode(eff_scope)
+            ))
+        }
         other => Err(format!("plugin {other} does not support OAuth2 authorization")),
     }
 }
@@ -4351,6 +4639,7 @@ fn default_provider_token_url(plugin_id: &str, base_url_override: &str) -> Resul
             };
             Ok(format!("{base}/api/oauth2/accessToken.do"))
         }
+        "googledrive" => Ok(DEFAULT_GD_OAUTH_TOKEN_URL.to_owned()),
         other => Err(format!("no OAuth2 token endpoint defined for plugin {other}")),
     }
 }
@@ -4511,6 +4800,12 @@ async fn start_plugin_oauth_impl(state: AppState, plugin_id: String, raw: Value)
             created_at: now,
         },
     );
+    let req_proxy_url = first_non_empty(&[
+        &json_nested_str(&raw, "proxy_url"),
+        &json_nested_str(&raw, "proxy"),
+    ]);
+    let req_use_system_proxy = auth_params_want_system_proxy(&state, &raw);
+
     OAUTH_START_META.insert(
         oauth_state.clone(),
         OAuthStartMeta {
@@ -4518,6 +4813,8 @@ async fn start_plugin_oauth_impl(state: AppState, plugin_id: String, raw: Value)
             client_secret,
             token_url,
             base_url,
+            proxy_url: req_proxy_url,
+            use_system_proxy: req_use_system_proxy,
             created_at: now,
         },
     );
@@ -4587,9 +4884,19 @@ struct ExchangedOAuthTokens {
 
 fn resolve_oauth_token_exchange_proxy(
     token_url: &str,
+    meta: Option<&OAuthStartMeta>,
     inst: Option<&PluginInstanceConfig>,
     global_proxy: &str,
 ) -> Option<String> {
+    if let Some(meta) = meta {
+        let meta_proxy = meta.proxy_url.trim();
+        if !meta_proxy.is_empty() {
+            if matches!(meta_proxy.to_ascii_lowercase().as_str(), "direct" | "none" | "off") {
+                return Some("direct".to_owned());
+            }
+            return Some(meta_proxy.to_owned());
+        }
+    }
     if let Some(inst) = inst {
         let inst_proxy = extra_str(inst, "proxy_url");
         if !inst_proxy.is_empty() {
@@ -4615,6 +4922,9 @@ fn resolve_oauth_token_exchange_proxy(
             let gp = global_proxy.trim();
             return (!gp.is_empty()).then(|| gp.to_owned());
         }
+    } else if meta.is_some_and(|m| m.use_system_proxy) {
+        let gp = global_proxy.trim();
+        return (!gp.is_empty()).then(|| gp.to_owned());
     }
     if crate::state::is_private_or_local_base_url(token_url) {
         return Some("direct".to_owned());
@@ -4624,6 +4934,7 @@ fn resolve_oauth_token_exchange_proxy(
 
 fn build_oauth_token_exchange_client(
     token_url: &str,
+    meta: Option<&OAuthStartMeta>,
     inst: Option<&PluginInstanceConfig>,
     global_proxy: &str,
 ) -> Result<reqwest::Client, String> {
@@ -4636,7 +4947,7 @@ fn build_oauth_token_exchange_client(
         builder = builder.danger_accept_invalid_certs(true);
     }
 
-    let effective = resolve_oauth_token_exchange_proxy(token_url, inst, global_proxy);
+    let effective = resolve_oauth_token_exchange_proxy(token_url, meta, inst, global_proxy);
     builder = hexgate_drivers::apply_optional_proxy(builder, effective.as_deref());
 
     builder
@@ -4712,7 +5023,7 @@ async fn exchange_oauth_authorization_code(
     };
 
     let oauth_http =
-        build_oauth_token_exchange_client(&token_url, inst, &cfg.system.proxy)?;
+        build_oauth_token_exchange_client(&token_url, meta, inst, &cfg.system.proxy)?;
     let use_json_body = matches!(pending.plugin_id.as_str(), "alipan" | "guangyapan");
     let req_builder = oauth_http.post(&token_url);
     let resp = if use_json_body {
@@ -8416,6 +8727,23 @@ async fn dispatch_instance_action(
                 other => api_err(
                     StatusCode::BAD_REQUEST,
                     format!("unsupported cloud189 action: {other}"),
+                ),
+            }
+        }
+        "googledrive" => {
+            let drv = GoogleDriveDriver::new_with_config(build_googledrive_cfg(&state, &inst));
+            match act.as_str() {
+                "account_info" => match drv.account_info().await {
+                    Ok(info) => api_ok(json!({ "ok": true, "data": info })),
+                    Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+                },
+                "space_info" => match drv.space_info().await {
+                    Ok(sp) => api_ok(json!({ "ok": true, "data": sp })),
+                    Err(e) => api_err(StatusCode::BAD_GATEWAY, e.to_string()),
+                },
+                other => api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported googledrive action: {other}"),
                 ),
             }
         }
@@ -15470,12 +15798,13 @@ mod tests {
         let lan_url = "http://192.168.1.50:8080/oauth/token";
         // Default without instance or with use_proxy=false stays direct (None)
         assert_eq!(
-            resolve_oauth_token_exchange_proxy(pub_url, None, "http://127.0.0.1:7890"),
+            resolve_oauth_token_exchange_proxy(pub_url, None, None, "http://127.0.0.1:7890"),
             None
         );
         assert_eq!(
             resolve_oauth_token_exchange_proxy(
                 pub_url,
+                None,
                 Some(&mk_inst(None)),
                 "http://127.0.0.1:7890",
             ),
@@ -15487,6 +15816,7 @@ mod tests {
         assert_eq!(
             resolve_oauth_token_exchange_proxy(
                 pub_url,
+                None,
                 Some(&inst_opt_in),
                 "http://127.0.0.1:7890",
             )
@@ -15496,6 +15826,7 @@ mod tests {
         assert_eq!(
             resolve_oauth_token_exchange_proxy(
                 pub_url,
+                None,
                 Some(&mk_inst(Some(("proxy_url", "http://10.0.0.2:8080")))),
                 "http://127.0.0.1:7890",
             )
@@ -15505,6 +15836,7 @@ mod tests {
         assert_eq!(
             resolve_oauth_token_exchange_proxy(
                 pub_url,
+                None,
                 Some(&mk_inst(Some(("proxy", "direct")))),
                 "http://127.0.0.1:7890",
             )
@@ -15514,6 +15846,7 @@ mod tests {
         assert_eq!(
             resolve_oauth_token_exchange_proxy(
                 pub_url,
+                None,
                 Some(&mk_inst(Some(("proxy_url", "none")))),
                 "http://127.0.0.1:7890",
             )
@@ -15523,6 +15856,7 @@ mod tests {
         assert_eq!(
             resolve_oauth_token_exchange_proxy(
                 pub_url,
+                None,
                 Some(&mk_inst(Some(("proxy_url", "off")))),
                 "http://127.0.0.1:7890",
             )
@@ -15530,13 +15864,15 @@ mod tests {
             Some("direct")
         );
         assert_eq!(
-            resolve_oauth_token_exchange_proxy(lan_url, None, "http://127.0.0.1:7890").as_deref(),
+            resolve_oauth_token_exchange_proxy(lan_url, None, None, "http://127.0.0.1:7890")
+                .as_deref(),
             Some("direct")
         );
         for direct_override in ["direct", "none", "off"] {
             assert!(
                 build_oauth_token_exchange_client(
                     pub_url,
+                    None,
                     Some(&mk_inst(Some(("proxy_url", direct_override)))),
                     "http://127.0.0.1:1",
                 )
@@ -15623,6 +15959,8 @@ mod tests {
             client_secret: String::new(),
             token_url: format!("http://{lan_addr}/redirect-token"),
             base_url: String::new(),
+            proxy_url: String::new(),
+            use_system_proxy: false,
             created_at: Instant::now(),
         };
         let lan_exchanged =
@@ -15638,6 +15976,8 @@ mod tests {
             client_secret: String::new(),
             token_url: pub_url.into(),
             base_url: String::new(),
+            proxy_url: String::new(),
+            use_system_proxy: false,
             created_at: Instant::now(),
         };
         let proxy_url_str = format!("http://{proxy_addr}");

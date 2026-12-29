@@ -1711,6 +1711,7 @@ name = "hexgate-drivers"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "aes-gcm",
  "async-trait",
  "base64 0.22.1",
  "chrono",
@@ -1720,12 +1721,15 @@ dependencies = [
  "hexgate-core",
  "hexgate-p115",
  "hmac 0.12.1",
+ "jsonwebtoken",
  "md-5 0.10.6",
  "quick-xml",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
  "sha1 0.10.7",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",

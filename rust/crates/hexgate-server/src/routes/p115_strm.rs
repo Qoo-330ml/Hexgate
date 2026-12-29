@@ -1054,6 +1054,7 @@ fn driver_kind_label(kind: VfsKind) -> &'static str {
         VfsKind::Pan123 => "123pan",
         VfsKind::Cloud189 => "cloud189",
         VfsKind::Guangya => "guangyapan",
+        VfsKind::GoogleDrive => "googledrive",
         VfsKind::Local => "local",
     }
 }

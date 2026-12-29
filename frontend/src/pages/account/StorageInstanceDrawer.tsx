@@ -29,6 +29,7 @@ import {
 } from "@/lib/config"
 import type { EmbyUserAccount } from "./types"
 import {
+  collectManifestDefaultFields,
   createFallbackManifest,
   getDriverBadgeColor,
   getDriverShort,
@@ -205,7 +206,7 @@ export default function StorageInstanceDrawer({
                       const nextType = normalizePluginType(v) || v
                       const targetPlugin = availablePlugins.find(plug => plug.id === nextType)
                       const nextExtra: Record<string, unknown> = {}
-                      for (const f of targetPlugin?.config_schema?.fields ?? []) {
+                      for (const f of collectManifestDefaultFields(targetPlugin)) {
                         if (f.default !== undefined && !STANDARD_INSTANCE_KEYS.has(f.key)) {
                           nextExtra[f.key] = f.default
                         }

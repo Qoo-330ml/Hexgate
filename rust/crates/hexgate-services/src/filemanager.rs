@@ -930,11 +930,11 @@ impl FileManagerService {
         if trimmed.is_empty() || trimmed == "/" {
             return Ok(match driver.kind() {
                 VfsKind::Local | VfsKind::WebDav | VfsKind::OpenList => "/".to_owned(),
-                VfsKind::Alipan | VfsKind::Cloud189 | VfsKind::Guangya => {
+                VfsKind::Alipan | VfsKind::Cloud189 | VfsKind::Guangya | VfsKind::GoogleDrive => {
                     match driver.get_dir_by_path("/").await {
                         Ok(dir) if !dir.id.trim().is_empty() => dir.id,
                         _ => match driver.kind() {
-                            VfsKind::Alipan => "root".to_owned(),
+                            VfsKind::Alipan | VfsKind::GoogleDrive => "root".to_owned(),
                             VfsKind::Cloud189 => "-11".to_owned(),
                             _ => "0".to_owned(),
                         },

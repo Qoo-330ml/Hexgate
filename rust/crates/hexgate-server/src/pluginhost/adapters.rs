@@ -209,6 +209,7 @@ fn plugin_id_to_vfs_kind(plugin_id: &str) -> VfsKind {
         "alipan" | "aliyun" => VfsKind::Alipan,
         "cloud189" | "189" => VfsKind::Cloud189,
         "guangyapan" | "guangya" => VfsKind::Guangya,
+        "googledrive" | "gdrive" | "google_drive" => VfsKind::GoogleDrive,
         "openlist" | "alist" => VfsKind::OpenList,
         "local" | "localfs" => VfsKind::Local,
         _ => VfsKind::WebDav,

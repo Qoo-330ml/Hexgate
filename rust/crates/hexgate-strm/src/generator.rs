@@ -1920,8 +1920,12 @@ async fn resolve_sidecar_download_key(
                 ))
             }
         }
-        // ID-based non-115 cloud drivers (123pan, Alipan, Cloud189, Guangya) accept file_id or path.
-        VfsKind::Pan123 | VfsKind::Alipan | VfsKind::Cloud189 | VfsKind::Guangya => {
+        // ID-based non-115 cloud drivers (123pan, Alipan, Cloud189, Guangya, GoogleDrive) accept file_id or path.
+        VfsKind::Pan123
+        | VfsKind::Alipan
+        | VfsKind::Cloud189
+        | VfsKind::Guangya
+        | VfsKind::GoogleDrive => {
             if !file.id.trim().is_empty() {
                 Ok(file.id.trim().to_owned())
             } else if !file.path.trim().is_empty() {

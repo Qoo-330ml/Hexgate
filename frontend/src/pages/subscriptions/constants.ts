@@ -243,6 +243,10 @@ export function formatStorageTypeLabel(rawType?: string): string {
       return "阿里云盘"
     case "guangyapan":
       return "光鸭云盘"
+    case "googledrive":
+    case "gdrive":
+    case "google_drive":
+      return "Google Drive"
     case "quark":
       return "夸克网盘"
     case "baidu":

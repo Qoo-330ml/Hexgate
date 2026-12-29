@@ -84,6 +84,7 @@ const DRIVER_BADGE_COLORS: Record<string, string> = {
   "123pan": "bg-blue-600",
   cloud189: "bg-indigo-600",
   guangyapan: "bg-emerald-600",
+  googledrive: "bg-green-600",
   alipan: "bg-amber-600",
   aliyundrive: "bg-amber-600",
   quark: "bg-violet-600",
@@ -100,6 +101,7 @@ export function getDriverShort(id: string, displayName?: string): string {
   if (id === "123pan") return "123"
   if (id === "cloud189") return "189"
   if (id === "guangyapan") return "GY"
+  if (id === "googledrive") return "GD"
   if (id === "alipan" || id === "aliyundrive") return "AL"
   if (id === "quark") return "QK"
   const src = (displayName || id).trim()
@@ -155,6 +157,7 @@ export function hasInstanceCredentials(inst: PluginInstance, pType: string): boo
   const str = (key: string) => (typeof extra[key] === "string" ? extra[key].trim() : "")
   if (token) return true
   if (str("cookie") || str("refresh_token") || str("access_token")) return true
+  if (pType === "googledrive" && (str("service_account_json") || str("service_account_dir"))) return true
   if (pType === "123pan" && str("client_id") && str("client_secret")) return true
   if ((pType === "webdav" || pType === "openlist") && ((inst.username ?? "").trim() || (inst.password ?? "").trim())) return true
   return false
@@ -164,7 +167,13 @@ export function isInstanceUnconfigured(inst: PluginInstance, pType: string): boo
   if (pType === "webdav" || pType === "openlist") {
     return !(inst.base_url ?? "").trim()
   }
-  if (pType === "123pan" || pType === "guangyapan" || pType === "alipan" || pType === "cloud189") {
+  if (
+    pType === "123pan" ||
+    pType === "guangyapan" ||
+    pType === "alipan" ||
+    pType === "cloud189" ||
+    pType === "googledrive"
+  ) {
     return !hasInstanceCredentials(inst, pType)
   }
   return false
@@ -178,7 +187,7 @@ export function buildAuthStartParams(inst?: PluginInstance | null): Record<strin
   if (inst.insecure_tls) params.insecure_tls = true
   params.use_proxy = Boolean(inst.use_proxy)
   const extra = inst.extra ?? {}
-  for (const key of ["device_id", "client_id", "client_secret", "api_url_address", "alipan_type", "proxy_url"]) {
+  for (const key of ["device_id", "client_id", "client_secret", "redirect_uri", "api_url_address", "alipan_type", "proxy_url"]) {
     const val = extra[key]
     if (typeof val === "string" && val.trim()) {
       params[key] = val.trim()
