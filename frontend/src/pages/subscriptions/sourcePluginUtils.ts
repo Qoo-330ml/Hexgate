@@ -25,6 +25,7 @@ export type SourceEditorDraft = {
   hasPassword: boolean
   hasPasskey: boolean
   autoRSSURL: string
+  legacyUsername?: string
 }
 
 export const TOP_LEVEL_FIELDS = new Set([
@@ -172,6 +173,9 @@ export function resolveSourceIconAsset(opts: {
   if (type === "dian115" || type === "nullbr") {
     return { src: "/source-icons/dian115.svg", frame: "full" }
   }
+  if (type === "hdhaven") {
+    return { src: "/source-icons/hdhaven.png", frame: "padded" }
+  }
   if (type === "anime") {
     const rawSite = (opts.animeSite || "").trim().toLowerCase()
     const site =
@@ -318,6 +322,9 @@ export function groupPluginConfigFields(plugin: PluginDescriptor | null) {
   const advanced: PluginConfigField[] = []
 
   allFields.forEach((f, idx) => {
+    if (f.type === "hidden" || f.hidden) {
+      return
+    }
     if (oauthChannelField && f.key === oauthChannelField) {
       return
     }
@@ -399,6 +406,7 @@ export function buildEditDraft(inst: PluginInstance, plugins: PluginDescriptor[]
     hasPassword: Boolean(inst.password),
     hasPasskey: Boolean(getExtraString(inst, "passkey")),
     autoRSSURL: getExtraString(inst, "auto_rss_url"),
+    legacyUsername: inst.username || "",
   }
 }
 

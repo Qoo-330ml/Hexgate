@@ -248,6 +248,8 @@ pub struct InstallBytesOptions {
     pub source_url: Option<String>,
     #[serde(default)]
     pub install_method: Option<String>,
+    #[serde(default)]
+    pub package_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -707,13 +709,22 @@ impl PluginInstaller {
         let slots = self.manager.discover_binary_slots();
         let records = self.load_installed_metadata().plugins;
 
+        let record_version = records
+            .get(&id)
+            .map(|r| r.version.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+
         if let Some(snap) = running {
-            let ver = snap
-                .manifest
-                .get("version")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| records.get(&id).map(|r| r.version.clone()))
+            let ver = record_version
+                .or_else(|| {
+                    snap.manifest
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                })
                 .unwrap_or_default();
             return Some((ver, snap.source));
         }
@@ -1000,8 +1011,9 @@ impl PluginInstaller {
         std::fs::create_dir_all(&staging_dir)?;
         let _staging_guard = DirCleanupGuard::new(staging_dir.clone());
 
-        let candidate_bin =
-            extract_or_resolve_binary(bytes, filename, &staging_dir.join("extracted"))?;
+        let extracted =
+            extract_or_resolve_binary_with_meta(bytes, filename, &staging_dir.join("extracted"))?;
+        let candidate_bin = extracted.binary_path;
 
         validate_binary_file_for_current_platform(&candidate_bin)?;
         ensure_executable(&candidate_bin)?;
@@ -1013,6 +1025,19 @@ impl PluginInstaller {
         } else {
             self.manager.probe_binary(&candidate_bin).await?
         };
+        let declared_version = opts
+            .package_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                extracted
+                    .manifest_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
 
         let plugin_id = normalize_plugin_id(&probed.id);
         if !is_valid_plugin_id(&plugin_id) {
@@ -1054,7 +1079,9 @@ impl PluginInstaller {
             return Err(InstallError::Conflict {
                 plugin_id,
                 existing_version: prev_version,
-                incoming_version: probed.version.clone(),
+                incoming_version: declared_version
+                    .clone()
+                    .unwrap_or_else(|| probed.version.clone()),
                 existing_source,
             });
         }
@@ -1157,6 +1184,18 @@ impl PluginInstaller {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| now_str.clone());
 
+        let effective_version = declared_version
+            .or_else(|| {
+                live_snapshot
+                    .manifest
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| probed.version.clone());
+
         let record = InstalledPluginRecord {
             id: plugin_id.clone(),
             category: live_snapshot.category.clone(),
@@ -1166,12 +1205,7 @@ impl PluginInstaller {
                 .and_then(Value::as_str)
                 .unwrap_or(&probed.display_name)
                 .to_owned(),
-            version: live_snapshot
-                .manifest
-                .get("version")
-                .and_then(Value::as_str)
-                .unwrap_or(&probed.version)
-                .to_owned(),
+            version: effective_version.clone(),
             api_version: live_snapshot
                 .manifest
                 .get("api_version")
@@ -1190,6 +1224,13 @@ impl PluginInstaller {
         meta.plugins.insert(plugin_id.clone(), record.clone());
         self.save_installed_metadata(meta)?;
 
+        let mut view_manifest = live_snapshot.manifest;
+        if !effective_version.is_empty()
+            && let Some(obj) = view_manifest.as_object_mut()
+        {
+            obj.insert("version".into(), Value::String(effective_version));
+        }
+
         let can_upgrade = install_method == "manifest_url" && !source_url.is_empty();
         let view = InstalledPluginView {
             id: live_snapshot.id,
@@ -1200,7 +1241,7 @@ impl PluginInstaller {
             source: live_snapshot.source,
             removable: live_snapshot.removable,
             has_builtin_fallback: live_snapshot.has_builtin_fallback,
-            manifest: live_snapshot.manifest,
+            manifest: view_manifest,
             install_meta: Some(record),
             can_upgrade,
         };
@@ -1255,8 +1296,14 @@ impl PluginInstaller {
                 })
                 .await?;
 
-            let (download_url, expected_sha256, expected_plugin_id, source_url, install_method) =
-                match inspected.kind.as_str() {
+            let (
+                download_url,
+                expected_sha256,
+                expected_plugin_id,
+                source_url,
+                install_method,
+                package_version,
+            ) = match inspected.kind.as_str() {
                     "registry" => {
                         let target_id = req
                             .plugin_id
@@ -1317,12 +1364,17 @@ impl PluginInstaller {
                         } else {
                             req.sha256.clone()
                         };
+                        let pkg_ver = {
+                            let v = mf.version.trim();
+                            (!v.is_empty()).then(|| v.to_owned())
+                        };
                         (
                             art.url,
                             sha,
                             Some(mf.id),
                             Some(inspected.url),
                             "manifest_url".to_owned(),
+                            pkg_ver,
                         )
                     }
                     _ => (
@@ -1331,6 +1383,7 @@ impl PluginInstaller {
                         req.plugin_id.clone(),
                         Some(inspected.url),
                         "url".to_owned(),
+                        None,
                     ),
                 };
 
@@ -1401,6 +1454,7 @@ impl PluginInstaller {
                     allow_overwrite: req.allow_overwrite,
                     source_url,
                     install_method: Some(install_method),
+                    package_version,
                 },
             )
             .await
@@ -1457,17 +1511,20 @@ impl PluginInstaller {
                 HexError::InvalidInput("来源链接不再返回有效的插件清单 JSON".into())
             })?;
 
-        let current_version = self
-            .manager
-            .get_running_plugin(&plugin_id)
-            .and_then(|s| {
-                s.manifest
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
+        let current_version = Some(rec.version.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.manager.get_running_plugin(&plugin_id).and_then(|s| {
+                    s.manifest
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                })
             })
-            .unwrap_or_else(|| rec.version.clone());
+            .unwrap_or_default();
 
         let latest_version = mf.version;
         let has_update = !latest_version.is_empty()
@@ -1601,11 +1658,26 @@ impl PluginInstaller {
 // Safe Archive Extraction & Binary Discovery
 // ============================================================================
 
+struct ExtractedPluginArtifact {
+    binary_path: PathBuf,
+    manifest_version: Option<String>,
+}
+
+#[cfg(test)]
 fn extract_or_resolve_binary(
     payload_bytes: &[u8],
     original_name: &str,
     extract_dir: &Path,
 ) -> Result<PathBuf> {
+    extract_or_resolve_binary_with_meta(payload_bytes, original_name, extract_dir)
+        .map(|extracted| extracted.binary_path)
+}
+
+fn extract_or_resolve_binary_with_meta(
+    payload_bytes: &[u8],
+    original_name: &str,
+    extract_dir: &Path,
+) -> Result<ExtractedPluginArtifact> {
     let lower_name = original_name.trim().to_ascii_lowercase();
     let is_gzip = payload_bytes.len() >= 2 && payload_bytes[0] == 0x1F && payload_bytes[1] == 0x8B;
     let is_zip = payload_bytes.len() >= 4
@@ -1616,21 +1688,37 @@ fn extract_or_resolve_binary(
 
     if is_gzip || lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
         extract_tar_gz_safe(payload_bytes, extract_dir)?;
-        return pick_extracted_plugin_binary(extract_dir);
+        let (entrypoint, manifest_version) = resolve_unified_zip_manifest(extract_dir)?;
+        let binary_path = match entrypoint {
+            Some(path) => path,
+            None => pick_extracted_plugin_binary(extract_dir)?,
+        };
+        return Ok(ExtractedPluginArtifact {
+            binary_path,
+            manifest_version,
+        });
     }
     if is_zip || lower_name.ends_with(".zip") {
         extract_zip_safe(payload_bytes, extract_dir)?;
-        if let Some(entrypoint) = resolve_unified_zip_manifest_entrypoint(extract_dir)? {
-            return Ok(entrypoint);
-        }
-        return pick_extracted_plugin_binary(extract_dir);
+        let (entrypoint, manifest_version) = resolve_unified_zip_manifest(extract_dir)?;
+        let binary_path = match entrypoint {
+            Some(path) => path,
+            None => pick_extracted_plugin_binary(extract_dir)?,
+        };
+        return Ok(ExtractedPluginArtifact {
+            binary_path,
+            manifest_version,
+        });
     }
 
     // Raw executable binary directly uploaded.
     std::fs::create_dir_all(extract_dir)?;
     let raw_path = extract_dir.join("payload.bin");
     std::fs::write(&raw_path, payload_bytes)?;
-    Ok(raw_path)
+    Ok(ExtractedPluginArtifact {
+        binary_path: raw_path,
+        manifest_version: None,
+    })
 }
 
 /// Safely extracts a `.tar.gz` / `.tgz` archive enforcing ZipSlip checks, symlink/hardlink
@@ -1969,14 +2057,20 @@ fn select_unified_package_for_host(
     None
 }
 
-fn resolve_unified_zip_manifest_entrypoint(extract_dir: &Path) -> Result<Option<PathBuf>> {
+fn resolve_unified_zip_manifest(extract_dir: &Path) -> Result<(Option<PathBuf>, Option<String>)> {
     let manifest_path = extract_dir.join("manifest.json");
     if !manifest_path.is_file() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let bytes = std::fs::read(&manifest_path)?;
     let val: Value = serde_json::from_slice(&bytes)
         .map_err(|e| HexError::InvalidInput(format!("解析插件包内 manifest.json 失败: {e}")))?;
+    let manifest_version = val
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     if let Some(files) = val.get("files").and_then(Value::as_array) {
         for file_entry in files {
@@ -2013,7 +2107,7 @@ fn resolve_unified_zip_manifest_entrypoint(extract_dir: &Path) -> Result<Option<
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Ok(None);
+        return Ok((None, manifest_version));
     };
     let rel = sanitize_archive_member_path(entrypoint_raw)?;
     let full = extract_dir.join(&rel);
@@ -2022,7 +2116,7 @@ fn resolve_unified_zip_manifest_entrypoint(extract_dir: &Path) -> Result<Option<
             "插件压缩包缺少 runtime.entrypoint 指定的可执行文件: {rel}"
         )));
     }
-    Ok(Some(full))
+    Ok((Some(full), manifest_version))
 }
 
 fn pick_extracted_plugin_binary(extract_dir: &Path) -> Result<PathBuf> {
@@ -3259,5 +3353,170 @@ mod tests {
         let err = extract_or_resolve_binary(&bad_zip, "bad.zip", &tmp.path().join("bad"))
             .expect_err("corrupted sha256 must fail");
         assert!(err.to_string().contains("SHA-256"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn package_version_overrides_hardcoded_binary_version_in_record_view_and_update_check() {
+        let dir = external_tempdir();
+        let installer = make_installer(dir.path(), &[]);
+        let plat = host_platform();
+        let bin_bytes = make_synthetic_binary(host_os(), host_arch());
+        let bin_sha = sha256_hex(&bin_bytes);
+
+        let zip_buf = {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("bin/hexgate-source-dian115", opts).unwrap();
+            zw.write_all(&bin_bytes).unwrap();
+            zw.start_file("manifest.json", opts).unwrap();
+            let mf = json!({
+                "formatVersion": 2,
+                "id": "org.hexgate.dian115",
+                "version": "0.2.2",
+                "apiVersion": 3,
+                "runtime": {
+                    "kind": "process",
+                    "transport": "uds-http",
+                    "entrypoint": "bin/hexgate-source-dian115"
+                },
+                "files": [
+                    { "path": "bin/hexgate-source-dian115", "sha256": bin_sha }
+                ]
+            });
+            zw.write_all(mf.to_string().as_bytes()).unwrap();
+            zw.finish().unwrap();
+            cursor.into_inner()
+        };
+
+        let hardcoded_probe = ProbedPluginInfo {
+            id: "dian115".into(),
+            category: "source".into(),
+            display_name: "颠影 115".into(),
+            version: "0.1.0".into(),
+            api_version: "vfs.v1".into(),
+            manifest: json!({
+                "id": "dian115",
+                "category": "source",
+                "display_name": "颠影 115",
+                "version": "0.1.0",
+                "api_version": "vfs.v1"
+            }),
+        };
+
+        // 1. Installing a unified zip without explicit package_version adopts zip manifest.json version.
+        let installed = installer
+            .install_from_bytes_inner(
+                "org.hexgate.dian115-0.2.2-linux-x86_64.zip",
+                &zip_buf,
+                InstallBytesOptions {
+                    expected_sha256: Some(sha256_hex(&zip_buf)),
+                    install_method: Some("upload".into()),
+                    ..Default::default()
+                },
+                Some(hardcoded_probe.clone()),
+            )
+            .await
+            .expect("install unified zip");
+        assert_eq!(installed.package.manifest["version"], "0.2.2");
+        assert_eq!(
+            installed.package.install_meta.as_ref().unwrap().version,
+            "0.2.2"
+        );
+        assert_eq!(
+            installer.list_installed_records()["dian115"].version,
+            "0.2.2"
+        );
+
+        // 2. Conflict reports manifest package versions rather than binary's hardcoded 0.1.0.
+        let conflict = installer
+            .install_from_bytes_inner(
+                "org.hexgate.dian115-0.2.3-linux-x86_64.zip",
+                &zip_buf,
+                InstallBytesOptions {
+                    allow_overwrite: false,
+                    package_version: Some("0.2.3".into()),
+                    ..Default::default()
+                },
+                Some(hardcoded_probe.clone()),
+            )
+            .await
+            .expect_err("conflict without overwrite");
+        match conflict {
+            InstallError::Conflict {
+                existing_version,
+                incoming_version,
+                ..
+            } => {
+                assert_eq!(existing_version, "0.2.2");
+                assert_eq!(incoming_version, "0.2.3");
+            }
+            other => panic!("expected InstallError::Conflict, got {other:?}"),
+        }
+
+        // 3. Overwrite with manifest_url + package_version 0.2.3 updates record & satisfies check_update.
+        let plat_clone = plat.clone();
+        let app = Router::new().route(
+            "/manifest.json",
+            get(move || {
+                let p = plat_clone.clone();
+                async move {
+                    Json(json!({
+                        "schema": PLUGIN_PACKAGE_SCHEMA_V1,
+                        "id": "dian115",
+                        "category": "source",
+                        "display_name": "颠影 115",
+                        "version": "0.2.3",
+                        "api_version": "vfs.v1",
+                        "artifacts": {
+                            p: {
+                                "url": "./dian115.zip",
+                                "sha256": "deadbeef",
+                                "size": 128
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let manifest_url = format!("http://{addr}/manifest.json");
+        let upgraded = installer
+            .install_from_bytes_inner(
+                "org.hexgate.dian115-0.2.3-linux-x86_64.zip",
+                &zip_buf,
+                InstallBytesOptions {
+                    allow_overwrite: true,
+                    install_method: Some("manifest_url".into()),
+                    source_url: Some(manifest_url),
+                    package_version: Some("0.2.3".into()),
+                    ..Default::default()
+                },
+                Some(hardcoded_probe),
+            )
+            .await
+            .expect("upgrade to 0.2.3");
+        assert!(upgraded.replaced);
+        assert_eq!(upgraded.previous_version, "0.2.2");
+        assert_eq!(upgraded.package.manifest["version"], "0.2.3");
+        assert_eq!(
+            installer.list_installed_records()["dian115"].version,
+            "0.2.3"
+        );
+
+        let chk = installer
+            .check_update_with_proxy("dian115", None, false, None)
+            .await
+            .expect("check update after upgrade");
+        assert_eq!(chk.current_version, "0.2.3");
+        assert_eq!(chk.latest_version, "0.2.3");
+        assert!(!chk.has_update);
+
+        server.abort();
     }
 }
