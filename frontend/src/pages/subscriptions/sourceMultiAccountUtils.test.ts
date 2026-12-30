@@ -129,7 +129,7 @@ test("normalizeAccountList maps dian115 entitlements cards with unlock & big pac
 test("buildEditDraft preserves legacyUsername when schema omits top-level username field", () => {
   const dian115Plugin: PluginDescriptor = {
     id: "dian115",
-    category: "source",
+    running: true,
     manifest: {
       id: "dian115",
       category: "source",
