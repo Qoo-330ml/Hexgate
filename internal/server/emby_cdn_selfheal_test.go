@@ -73,6 +73,18 @@ func TestClaimCDNSelfHealThrottles(t *testing.T) {
 }
 
 func TestMaybeSelfHealCDNCacheOnPlaybackStop(t *testing.T) {
+	prevDispatch := dispatchCDNSelfHealInvalidate
+	var dispatched []string
+	var dispatchedPorts []int
+	dispatchCDNSelfHealInvalidate = func(source string, port int) {
+		dispatched = append(dispatched, source)
+		dispatchedPorts = append(dispatchedPorts, port)
+	}
+	t.Cleanup(func() {
+		dispatchCDNSelfHealInvalidate = prevDispatch
+		cdnSelfHealCache.Delete("video/tv/ep02.mkv")
+	})
+
 	dir := t.TempDir()
 	cfg := newSelfHealTestConfig(t, "hexgate.local")
 	cfg.Emby.EmbyStrmPath = dir
@@ -91,8 +103,11 @@ func TestMaybeSelfHealCDNCacheOnPlaybackStop(t *testing.T) {
 	if _, ok := cdnSelfHealCache.Load("video/tv/ep02.mkv"); ok {
 		t.Fatal("normal stop should not invalidate CDN cache")
 	}
+	if len(dispatched) != 0 {
+		t.Fatalf("normal stop dispatched %v, want none", dispatched)
+	}
 
-	// 停在 0 秒：判定为开播失败，应触发一次失效（这里只校验节流占位，不真的发 HTTP）。
+	// 停在 0 秒：判定为开播失败，应触发一次失效（通过 stub 验证入参，不真的发 HTTP）。
 	stalled := map[string]any{
 		"Path":                  strmPath,
 		"PlaybackPositionTicks": int64(0),
@@ -102,7 +117,16 @@ func TestMaybeSelfHealCDNCacheOnPlaybackStop(t *testing.T) {
 	if _, ok := cdnSelfHealCache.Load("video/tv/ep02.mkv"); !ok {
 		t.Fatal("stalled playback should invalidate CDN cache")
 	}
+	if len(dispatched) != 1 || dispatched[0] != "video/tv/ep02.mkv" {
+		t.Fatalf("dispatched = %v, want [video/tv/ep02.mkv]", dispatched)
+	}
+	if wantPort := cfg.EffectivePlaybackPort(); dispatchedPorts[0] != wantPort {
+		t.Fatalf("dispatched port = %d, want %d", dispatchedPorts[0], wantPort)
+	}
 
 	// 非 stop 事件不处理。
 	maybeSelfHealCDNCacheOnPlaybackStop(cfg, "playback.start", stalled)
+	if len(dispatched) != 1 {
+		t.Fatalf("non-stop event dispatched %v, want single call", dispatched)
+	}
 }

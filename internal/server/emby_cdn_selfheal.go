@@ -30,6 +30,10 @@ const (
 
 var cdnSelfHealCache sync.Map
 
+var dispatchCDNSelfHealInvalidate = func(source string, port int) {
+	go requestCDNCacheInvalidate(source, port)
+}
+
 // cdnSelfHealLogf 是 nil 安全的日志出口：单测里 logger 未初始化，不能让自愈路径 panic。
 func cdnSelfHealLogf(level string, format string, args ...any) {
 	if logger == nil {
@@ -76,7 +80,7 @@ func maybeSelfHealCDNCacheOnPlaybackStop(cfg *gcfg.Config, eventName string, pay
 	if !claimCDNSelfHeal(source) {
 		return
 	}
-	go requestCDNCacheInvalidate(source)
+	dispatchCDNSelfHealInvalidate(source, cfg.EffectivePlaybackPort())
 }
 
 // cdnsourceFromSTRMFile 读取 .strm 内容并解析出 115 源（path= 或 pickcode=）。
@@ -125,7 +129,10 @@ func claimCDNSelfHeal(source string) bool {
 
 // requestCDNCacheInvalidate 调用 Caddy 侧 redir302 插件的缓存失效接口（与预热使用同一主播放端口）。
 // 失败只记日志：自愈是尽力而为，不影响播放主链路。
-func requestCDNCacheInvalidate(source string) {
+func requestCDNCacheInvalidate(source string, port int) {
+	if port <= 0 {
+		port = (&gcfg.Config{}).EffectivePlaybackPort()
+	}
 	body := map[string]string{}
 	if strings.HasPrefix(source, "pickcode:") {
 		body["pickcode"] = strings.TrimPrefix(source, "pickcode:")
@@ -138,7 +145,7 @@ func requestCDNCacheInvalidate(source string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cdnSelfHealTimeout)
 	defer cancel()
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/admin/cache/invalidate", localPlaybackPort())
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/admin/cache/invalidate", port)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
 		return
