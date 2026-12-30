@@ -1,15 +1,21 @@
 import { type ChangeEvent, type DragEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useNavigate, useSearchParams } from "react-router-dom"
 import {
   AlertTriangle,
   ArrowUpCircle,
   CheckCircle2,
   Download,
+  Globe,
   HardDrive,
   Link2,
   Loader2,
   Package,
+  Plus,
   RefreshCw,
+  Search,
+  Settings2,
   ShieldCheck,
+  Store,
   Trash2,
   Upload,
 } from "lucide-react"
@@ -56,12 +62,29 @@ type InstalledMeta = {
 
 type PluginPackageItem = {
   id: string
+  category?: string
+  display_name?: string
+  version?: string
+  description?: string
   running: boolean
+  ready?: boolean
+  installed?: boolean
+  enabled?: boolean
+  disabled?: boolean
+  configured?: boolean
+  instance_count?: number
+  active_instance_count?: number
+  core?: boolean
+  builtin?: boolean
+  embedded?: boolean
   socket_path?: string
   binary_path?: string
-  source?: "builtin" | "external" | "override" | "socket" | string
+  source?: "builtin" | "external" | "override" | "socket" | "catalog" | "store" | string
+  status?: "ready" | "unconfigured" | "disabled" | "stopped" | "not_installed" | string
   removable?: boolean
   has_builtin_fallback?: boolean
+  compatible_editions?: string[]
+  compatible?: boolean
   manifest: PluginManifest
   error?: string
   install_meta?: InstalledMeta
@@ -69,8 +92,60 @@ type PluginPackageItem = {
 }
 
 type PackageListPayload = {
+  edition?: string
   host: HostEnvInfo
+  store_urls?: string[]
+  default_store_url?: string
   packages: PluginPackageItem[]
+}
+
+type StorePluginItem = {
+  id: string
+  category: string
+  display_name: string
+  description?: string
+  version?: string
+  installed_version?: string
+  latest_version?: string
+  has_update?: boolean
+  installed: boolean
+  enabled: boolean
+  disabled?: boolean
+  configured?: boolean
+  instance_count?: number
+  active_instance_count?: number
+  core?: boolean
+  builtin?: boolean
+  embedded?: boolean
+  removable?: boolean
+  has_builtin_fallback?: boolean
+  source?: string
+  status?: string
+  compatible_editions?: string[]
+  compatible: boolean
+  platforms?: string[]
+  platform_supported?: boolean
+  remote_available?: boolean
+  manifest_url?: string
+  artifact_sha256?: string
+  registry_source?: string
+  can_upgrade?: boolean
+}
+
+type StoreListPayload = {
+  edition?: string
+  host?: HostEnvInfo
+  store_urls?: string[]
+  default_store_url?: string
+  errors?: Array<{ url: string; error: string }>
+  plugins: StorePluginItem[]
+}
+
+type StoreSourcesPayload = {
+  store_urls: string[]
+  effective_store_urls: string[]
+  default_store_url: string
+  max_sources?: number
 }
 
 type RegistryEntry = {
@@ -132,6 +207,18 @@ type Props = {
   onChanged?: () => void
 }
 
+type CategoryFilter = "all" | "storage" | "source" | "downloader"
+type LibraryView = "installed" | "store"
+
+function parseCategoryFilter(raw: string | null): CategoryFilter {
+  if (raw === "storage" || raw === "source" || raw === "downloader") return raw
+  return "all"
+}
+
+function parseLibraryView(raw: string | null): LibraryView {
+  return raw === "store" ? "store" : "installed"
+}
+
 function formatCategoryLabel(cat?: string): string {
   switch ((cat || "").toLowerCase()) {
     case "source":
@@ -139,11 +226,14 @@ function formatCategoryLabel(cat?: string): string {
     case "downloader":
       return "下载器"
     default:
-      return "存储驱动"
+      return "网盘存储"
   }
 }
 
-function formatSourceBadge(source?: string): { label: string; variant: "default" | "blue" | "outline" | "success" | "warning" } {
+function formatSourceBadge(
+  source?: string,
+  core?: boolean,
+): { label: string; variant: "default" | "blue" | "outline" | "success" | "warning" } {
   switch (source) {
     case "external":
       return { label: "外置安装", variant: "success" }
@@ -151,8 +241,12 @@ function formatSourceBadge(source?: string): { label: string; variant: "default"
       return { label: "外置覆盖", variant: "warning" }
     case "socket":
       return { label: "外部挂载", variant: "blue" }
+    case "catalog":
+      return { label: "官方目录", variant: "blue" }
+    case "builtin":
+      return { label: core ? "核心内置" : "内置", variant: "outline" }
     default:
-      return { label: "内置", variant: "outline" }
+      return { label: "插件商店", variant: "outline" }
   }
 }
 
@@ -176,14 +270,49 @@ function formatBytes(n?: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`
 }
 
+function configTargetForCategory(category?: string): string {
+  switch ((category || "").toLowerCase()) {
+    case "source":
+      return "/settings/extensions?tab=sources"
+    case "downloader":
+      return "/downloaders?tab=config"
+    default:
+      return "/storage"
+  }
+}
+
 export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }: Props) {
   const { toast } = useToast()
+  const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
+  const [viewMode, setViewMode] = useState<LibraryView>(() => parseLibraryView(searchParams.get("view")))
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>(() =>
+    parseCategoryFilter(searchParams.get("category")),
+  )
+  const [searchText, setSearchText] = useState("")
+
+  const [edition, setEdition] = useState("hexgate")
   const [host, setHost] = useState<HostEnvInfo | null>(null)
   const [packages, setPackages] = useState<PluginPackageItem[]>([])
   const [loading, setLoading] = useState(true)
-  const [categoryFilter, setCategoryFilter] = useState<"all" | "source" | "storage" | "downloader">("all")
+
+  // Plugin Store state
+  const [storePlugins, setStorePlugins] = useState<StorePluginItem[]>([])
+  const [storeErrors, setStoreErrors] = useState<Array<{ url: string; error: string }>>([])
+  const [storeLoading, setStoreLoading] = useState(false)
+  const [storeLoaded, setStoreLoaded] = useState(false)
+  const [installingStoreId, setInstallingStoreId] = useState("")
+  const [togglingId, setTogglingId] = useState("")
+
+  // Store Sources dialog state
+  const [sourcesOpen, setSourcesOpen] = useState(false)
+  const [sourcesLoading, setSourcesLoading] = useState(false)
+  const [sourcesSaving, setSourcesSaving] = useState(false)
+  const [storeSourceUrls, setStoreSourceUrls] = useState<string[]>([])
+  const [defaultStoreUrl, setDefaultStoreUrl] = useState("")
+  const [newSourceUrl, setNewSourceUrl] = useState("")
 
   // Upload dialog state
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -214,41 +343,261 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
   const [uninstallDeleteState, setUninstallDeleteState] = useState(false)
   const [uninstalling, setUninstalling] = useState(false)
 
+  useEffect(() => {
+    const paramView = searchParams.get("view")
+    if (paramView) setViewMode(parseLibraryView(paramView))
+    const paramCat = searchParams.get("category")
+    if (paramCat) setCategoryFilter(parseCategoryFilter(paramCat))
+  }, [searchParams])
+
+  const switchView = (next: LibraryView) => {
+    setViewMode(next)
+    const nextParams = new URLSearchParams(searchParams)
+    nextParams.set("tab", "packages")
+    if (next === "store") {
+      nextParams.set("view", "store")
+    } else {
+      nextParams.delete("view")
+    }
+    setSearchParams(nextParams, { replace: true })
+  }
+
   const loadPackages = useCallback(async () => {
     setLoading(true)
     try {
       const res = await apiFetch("/api/plugins/packages")
       const data = (await res.json().catch(() => ({}))) as Partial<PackageListPayload> & { error?: string }
       if (!res.ok) {
-        throw new Error(data.error || `加载插件包列表失败 (HTTP ${res.status})`)
+        throw new Error(data.error || `加载插件库失败 (HTTP ${res.status})`)
       }
       const list = Array.isArray(data.packages) ? data.packages : []
       setHost(data.host || null)
+      if (data.edition) setEdition(data.edition)
+      if (data.default_store_url) setDefaultStoreUrl(data.default_store_url)
       setPackages(list)
-      onCountChange?.(list.length)
+      const installedCount = list.filter(p => p.installed !== false).length
+      onCountChange?.(installedCount)
     } catch (err) {
-      toast({ variant: "error", text: getErrorMessage(err, "加载插件包列表失败") })
+      toast({ variant: "error", text: getErrorMessage(err, "加载插件库失败") })
     } finally {
       setLoading(false)
     }
   }, [onCountChange, toast])
 
+  const loadStore = useCallback(
+    async (refresh = false) => {
+      setStoreLoading(true)
+      try {
+        const qs = refresh ? "?refresh=1" : ""
+        const res = await apiFetch(`/api/plugins/store${qs}`)
+        const data = (await res.json().catch(() => ({}))) as Partial<StoreListPayload> & { error?: string }
+        if (!res.ok) {
+          throw new Error(data.error || `加载插件商店失败 (HTTP ${res.status})`)
+        }
+        setStorePlugins(Array.isArray(data.plugins) ? data.plugins : [])
+        setStoreErrors(Array.isArray(data.errors) ? data.errors : [])
+        if (data.edition) setEdition(data.edition)
+        if (data.default_store_url) setDefaultStoreUrl(data.default_store_url)
+        setStoreLoaded(true)
+      } catch (err) {
+        toast({ variant: "error", text: getErrorMessage(err, "加载插件商店失败") })
+      } finally {
+        setStoreLoading(false)
+      }
+    },
+    [toast],
+  )
+
   useEffect(() => {
     void loadPackages()
   }, [loadPackages])
 
-  const filteredPackages = useMemo(() => {
-    return packages.filter(pkg => {
-      if (categoryFilter === "all") return true
-      const cat = (pkg.manifest?.category || "storage").toLowerCase()
-      return cat === categoryFilter
-    })
-  }, [packages, categoryFilter])
+  useEffect(() => {
+    if (viewMode === "store" && !storeLoaded && !storeLoading) {
+      void loadStore(false)
+    }
+  }, [viewMode, storeLoaded, storeLoading, loadStore])
 
-  const externalCount = useMemo(
-    () => packages.filter(p => p.source === "external" || p.source === "override").length,
+  const installedPackages = useMemo(
+    () => packages.filter(p => p.installed !== false),
     [packages],
   )
+
+  const storeById = useMemo(() => {
+    const map = new Map<string, StorePluginItem>()
+    for (const item of storePlugins) map.set(item.id, item)
+    return map
+  }, [storePlugins])
+
+  const filteredInstalled = useMemo(() => {
+    const q = searchText.trim().toLowerCase()
+    return installedPackages.filter(pkg => {
+      const cat = (pkg.category || pkg.manifest?.category || "storage").toLowerCase()
+      if (categoryFilter !== "all" && cat !== categoryFilter) return false
+      if (!q) return true
+      const hay = `${pkg.id} ${pkg.display_name || pkg.manifest?.display_name || ""} ${pkg.description || pkg.manifest?.description || ""}`.toLowerCase()
+      return hay.includes(q)
+    })
+  }, [installedPackages, categoryFilter, searchText])
+
+  const filteredStore = useMemo(() => {
+    const q = searchText.trim().toLowerCase()
+    return storePlugins
+      .filter(item => {
+        const cat = (item.category || "storage").toLowerCase()
+        if (categoryFilter !== "all" && cat !== categoryFilter) return false
+        if (!q) return true
+        const hay = `${item.id} ${item.display_name || ""} ${item.description || ""}`.toLowerCase()
+        return hay.includes(q)
+      })
+      .sort((a, b) => {
+        // Show updatable first, then not-installed, then installed
+        const rank = (x: StorePluginItem) => {
+          if (x.has_update) return 0
+          if (!x.installed) return 1
+          return 2
+        }
+        return rank(a) - rank(b)
+      })
+  }, [storePlugins, categoryFilter, searchText])
+
+  const enabledCount = useMemo(
+    () => installedPackages.filter(p => p.enabled).length,
+    [installedPackages],
+  )
+
+  const updatableCount = useMemo(
+    () => storePlugins.filter(p => p.has_update).length,
+    [storePlugins],
+  )
+
+  const handleToggleEnabled = async (pkg: PluginPackageItem, nextEnabled: boolean) => {
+    if (nextEnabled && !pkg.configured) {
+      toast({
+        variant: "info",
+        text: `「${pkg.display_name || pkg.manifest?.display_name || pkg.id}」尚未配置，请先点击配置添加实例`,
+      })
+      return
+    }
+    setTogglingId(pkg.id)
+    try {
+      const res = await apiFetch(`/api/plugins/packages/${encodeURIComponent(pkg.id)}/enabled`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data.error || `切换插件状态失败 (HTTP ${res.status})`)
+      }
+      toast({
+        variant: "success",
+        text: nextEnabled
+          ? `已启用插件「${pkg.display_name || pkg.manifest?.display_name || pkg.id}」`
+          : `已停用插件「${pkg.display_name || pkg.manifest?.display_name || pkg.id}」`,
+      })
+      await loadPackages()
+      if (storeLoaded) void loadStore(false)
+      onChanged?.()
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "切换插件状态失败") })
+    } finally {
+      setTogglingId("")
+    }
+  }
+
+  const handleInstallFromStore = async (item: StorePluginItem) => {
+    setInstallingStoreId(item.id)
+    try {
+      const res = await apiFetch(`/api/plugins/packages/${encodeURIComponent(item.id)}/install`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          manifest_url: item.remote_available && item.manifest_url ? item.manifest_url : undefined,
+          sha256: item.artifact_sha256 || undefined,
+          allow_overwrite: item.installed,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data.error || `安装插件失败 (HTTP ${res.status})`)
+      }
+      const modeHint =
+        data.install_mode === "embedded_catalog"
+          ? data.fallback_reason
+            ? "（已自动启用内置目录驱动）"
+            : "（已启用官方目录驱动）"
+          : ""
+      toast({
+        variant: "success",
+        text: item.installed
+          ? `已升级插件「${item.display_name || item.id}」${modeHint}`
+          : `已安装插件「${item.display_name || item.id}」${modeHint}，配置后将自动启用`,
+      })
+      await Promise.all([loadPackages(), loadStore(false)])
+      onChanged?.()
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "安装插件失败") })
+    } finally {
+      setInstallingStoreId("")
+    }
+  }
+
+  const openSourcesDialog = async () => {
+    setSourcesOpen(true)
+    setSourcesLoading(true)
+    setNewSourceUrl("")
+    try {
+      const res = await apiFetch("/api/plugins/store/sources")
+      const data = (await res.json().catch(() => ({}))) as Partial<StoreSourcesPayload> & { error?: string }
+      if (!res.ok) {
+        throw new Error(data.error || `读取商店来源失败 (HTTP ${res.status})`)
+      }
+      setStoreSourceUrls(Array.isArray(data.store_urls) ? data.store_urls : [])
+      if (data.default_store_url) setDefaultStoreUrl(data.default_store_url)
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "读取商店来源失败") })
+    } finally {
+      setSourcesLoading(false)
+    }
+  }
+
+  const addSourceDraft = () => {
+    const trimmed = newSourceUrl.trim()
+    if (!trimmed) return
+    if (storeSourceUrls.includes(trimmed)) {
+      setNewSourceUrl("")
+      return
+    }
+    setStoreSourceUrls(prev => [...prev, trimmed])
+    setNewSourceUrl("")
+  }
+
+  const saveStoreSources = async (urlsToSave: string[]) => {
+    setSourcesSaving(true)
+    try {
+      const res = await apiFetch("/api/plugins/store/sources", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ urls: urlsToSave }),
+      })
+      const data = (await res.json().catch(() => ({}))) as Partial<StoreSourcesPayload> & { error?: string }
+      if (!res.ok) {
+        throw new Error(data.error || `保存商店来源失败 (HTTP ${res.status})`)
+      }
+      setStoreSourceUrls(Array.isArray(data.store_urls) ? data.store_urls : [])
+      toast({
+        variant: "success",
+        text: urlsToSave.length === 0 ? "已恢复默认官方插件商店来源" : "已保存插件商店来源",
+      })
+      setSourcesOpen(false)
+      await loadStore(true)
+    } catch (err) {
+      toast({ variant: "error", text: getErrorMessage(err, "保存商店来源失败") })
+    } finally {
+      setSourcesSaving(false)
+    }
+  }
 
   const resetUploadDialog = () => {
     setUploadFile(null)
@@ -296,6 +645,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
       setUploadOpen(false)
       resetUploadDialog()
       await loadPackages()
+      if (storeLoaded) void loadStore(false)
       onChanged?.()
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "上传安装失败") })
@@ -404,9 +754,9 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
         text: data.replaced ? `已覆盖升级「${installedName}」` : `已安装插件「${installedName}」`,
       })
       await loadPackages()
+      if (storeLoaded) void loadStore(false)
       onChanged?.()
       if (inspectResult?.kind === "registry") {
-        // Refresh registry view so user can continue installing other entries.
         await handleInspectURL()
       } else {
         setUrlOpen(false)
@@ -442,8 +792,8 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
       toast({
         variant: data.has_update ? "info" : "success",
         text: data.has_update
-          ? `「${pkg.manifest.display_name || pkg.id}」发现新版本 v${data.latest_version}`
-          : `「${pkg.manifest.display_name || pkg.id}」已是最新版本`,
+          ? `「${pkg.display_name || pkg.manifest.display_name || pkg.id}」发现新版本 v${data.latest_version}`
+          : `「${pkg.display_name || pkg.manifest.display_name || pkg.id}」已是最新版本`,
       })
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "检查更新失败") })
@@ -471,9 +821,10 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
       })
       toast({
         variant: "success",
-        text: `已升级「${pkg.manifest.display_name || pkg.id}」至 v${data.package?.manifest?.version || ""}`,
+        text: `已升级「${pkg.display_name || pkg.manifest.display_name || pkg.id}」至 v${data.package?.manifest?.version || ""}`,
       })
       await loadPackages()
+      if (storeLoaded) void loadStore(false)
       onChanged?.()
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "升级插件失败") })
@@ -500,13 +851,14 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
       toast({
         variant: "success",
         text: data.fallback_builtin
-          ? `已移除外置覆盖并回退内置版本「${uninstallTarget.id}」`
-          : `已卸载外置插件「${uninstallTarget.manifest.display_name || uninstallTarget.id}」`,
+          ? `已移除外置覆盖并回退核心内置「${uninstallTarget.id}」`
+          : `已卸载插件「${uninstallTarget.display_name || uninstallTarget.manifest.display_name || uninstallTarget.id}」`,
       })
       setUninstallTarget(null)
       setUninstallDeleteInstances(false)
       setUninstallDeleteState(false)
       await loadPackages()
+      if (storeLoaded) void loadStore(false)
       onChanged?.()
     } catch (err) {
       toast({ variant: "error", text: getErrorMessage(err, "卸载插件失败") })
@@ -528,16 +880,34 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
               {host.platform}
             </Badge>
           )}
+          <Badge variant="outline" className="font-mono text-[11px]">
+            {edition}
+          </Badge>
           <Button
             type="button"
             variant="outline"
             size="sm"
             className="h-8 gap-1.5 text-xs"
-            onClick={() => void loadPackages()}
-            disabled={loading}
+            onClick={() => {
+              void loadPackages()
+              if (viewMode === "store" || storeLoaded) {
+                void loadStore(true)
+              }
+            }}
+            disabled={loading || storeLoading}
           >
-            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+            <RefreshCw className={cn("h-3.5 w-3.5", (loading || storeLoading) && "animate-spin")} />
             刷新
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 gap-1.5 text-xs"
+            onClick={() => void openSourcesDialog()}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            商店来源
           </Button>
           <Button
             type="button"
@@ -572,194 +942,534 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
       {installDisabled && (
         <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          <span>当前运行环境已设置 HEXGATE_ALLOW_PLUGIN_INSTALL=false，已禁用在线上传、链接安装与卸载。</span>
+          <span>当前运行环境已设置 HEXGATE_ALLOW_PLUGIN_INSTALL=false，已禁用外置二进制上传与远程包下载（官方内置目录仍可按需启用）。</span>
         </div>
       )}
 
       <Card className="overflow-hidden">
         <CardHeader className="border-b border-border py-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-sm font-semibold">
-                <Package className="h-4 w-4 text-primary" />
-                已装载插件包
-                <Badge variant="default" className="text-[11px]">
-                  共 {packages.length} · 外置 {externalCount}
-                </Badge>
-              </CardTitle>
-              <CardDescription className="mt-0.5 text-xs">
-                支持手动上传单文件 / .tar.gz / .zip，或粘贴私有清单 JSON / 仓库索引链接免重启热安装
-              </CardDescription>
-            </div>
-            <div className="flex flex-wrap items-center gap-1">
-              {(
-                [
-                  { id: "all", label: "全部" },
-                  { id: "source", label: "资源源" },
-                  { id: "storage", label: "存储驱动" },
-                  { id: "downloader", label: "下载器" },
-                ] as const
-              ).map(opt => (
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="inline-flex rounded-xl border border-border bg-muted/40 p-0.5">
                 <button
-                  key={opt.id}
                   type="button"
-                  onClick={() => setCategoryFilter(opt.id)}
+                  onClick={() => switchView("installed")}
                   className={cn(
-                    "h-7 cursor-pointer rounded-lg border px-2.5 text-xs font-medium transition-colors",
-                    categoryFilter === opt.id
-                      ? "border-transparent bg-primary/12 text-primary"
-                      : "border-border bg-transparent text-muted-foreground hover:text-foreground",
+                    "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors",
+                    viewMode === "installed"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  {opt.label}
+                  <Package className="h-3.5 w-3.5" />
+                  已安装
+                  <Badge variant="default" className="h-4 px-1.5 text-[10px]">
+                    {installedPackages.length}
+                  </Badge>
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => switchView("store")}
+                  className={cn(
+                    "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-colors",
+                    viewMode === "store"
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <Store className="h-3.5 w-3.5" />
+                  插件商店
+                  {updatableCount > 0 && (
+                    <Badge variant="warning" className="h-4 px-1.5 text-[10px]">
+                      {updatableCount} 可更新
+                    </Badge>
+                  )}
+                </button>
+              </div>
+              <div className="hidden md:block">
+                <CardTitle className="text-xs font-medium text-foreground">
+                  {viewMode === "installed"
+                    ? `默认内置 115 / TG / qBittorrent，配置实例后自动启用 · 当前已启用 ${enabledCount}/${installedPackages.length}`
+                    : "从官方 Lux-plugins 统一插件库或自定义源按需安装网盘驱动、资源源与下载器"}
+                </CardTitle>
+                <CardDescription className="text-[11px]">
+                  {viewMode === "installed"
+                    ? "支持统一 lux-uds.v1 外置插件热安装、覆盖升级与独立启停"
+                    : "安装后默认处于待配置状态，前往对应模块添加实例后即自动激活"}
+                </CardDescription>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={searchText}
+                  onChange={e => setSearchText(e.target.value)}
+                  placeholder="搜索插件名称或 ID..."
+                  className="h-7 w-44 pl-8 text-xs"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    { id: "all", label: "全部" },
+                    { id: "storage", label: "网盘存储" },
+                    { id: "source", label: "资源源" },
+                    { id: "downloader", label: "下载器" },
+                  ] as const
+                ).map(opt => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setCategoryFilter(opt.id)}
+                    className={cn(
+                      "h-7 cursor-pointer rounded-lg border px-2.5 text-xs font-medium transition-colors",
+                      categoryFilter === opt.id
+                        ? "border-transparent bg-primary/12 text-primary"
+                        : "border-border bg-transparent text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </CardHeader>
 
         <CardContent className="p-0">
-          {loading && packages.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              正在扫描已安装的插件二进制...
-            </div>
-          ) : filteredPackages.length === 0 ? (
-            <div className="py-12 text-center text-xs text-muted-foreground">
-              当前分类下暂无已装载的插件包
-            </div>
-          ) : (
-            <div className="divide-y divide-border">
-              {filteredPackages.map(pkg => {
-                const srcBadge = formatSourceBadge(pkg.source)
-                const upd = updateMap[pkg.id]
-                const isChecking = checkingId === pkg.id
-                const isUpgrading = upgradingId === pkg.id
-                return (
-                  <div
-                    key={pkg.id}
-                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-muted/20"
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[13.5px] font-medium text-foreground">
-                          {pkg.manifest?.display_name || pkg.id}
-                        </span>
-                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                          {pkg.id}
-                        </code>
-                        {pkg.manifest?.version && (
-                          <Badge variant="outline" className="font-mono text-[11px]">
-                            v{pkg.manifest.version}
-                          </Badge>
-                        )}
-                        <Badge variant="default" className="text-[11px]">
-                          {formatCategoryLabel(pkg.manifest?.category)}
-                        </Badge>
-                        <Badge variant={srcBadge.variant} className="text-[11px]">
-                          {srcBadge.label}
-                        </Badge>
-                        {pkg.running ? (
-                          <Badge variant="success" className="gap-1 text-[11px]">
-                            <CheckCircle2 className="h-3 w-3" />
-                            运行中
-                          </Badge>
-                        ) : (
-                          <Badge variant="destructive" className="text-[11px]">
-                            未就绪
-                          </Badge>
-                        )}
-                        {upd?.hasUpdate && (
-                          <Badge variant="warning" className="gap-1 text-[11px]">
-                            <ArrowUpCircle className="h-3 w-3" />
-                            可升级 v{upd.latest}
-                          </Badge>
-                        )}
-                      </div>
+          {viewMode === "installed" ? (
+            loading && installedPackages.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                正在加载已安装插件...
+              </div>
+            ) : filteredInstalled.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-2.5 py-12 text-center text-xs text-muted-foreground">
+                <span>当前筛选条件下暂无已安装插件</span>
+                <Button type="button" variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={() => switchView("store")}>
+                  <Store className="h-3.5 w-3.5" />
+                  浏览插件商店
+                </Button>
+              </div>
+            ) : (
+              <div className="divide-y divide-border">
+                {filteredInstalled.map(pkg => {
+                  const srcBadge = formatSourceBadge(pkg.source, pkg.core)
+                  const storeItem = storeById.get(pkg.id)
+                  const upd = updateMap[pkg.id] || (storeItem?.has_update ? { latest: storeItem.latest_version || "", hasUpdate: true } : undefined)
+                  const isChecking = checkingId === pkg.id
+                  const isUpgrading = upgradingId === pkg.id
+                  const isToggling = togglingId === pkg.id
+                  const displayName = pkg.display_name || pkg.manifest?.display_name || pkg.id
+                  const description = pkg.description || pkg.manifest?.description || ""
+                  const category = pkg.category || pkg.manifest?.category || "storage"
+                  const version = pkg.version || pkg.manifest?.version || ""
+                  const instCount = pkg.instance_count ?? 0
 
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                        {pkg.install_meta ? (
-                          <>
-                            <span>来源：{formatMethodLabel(pkg.install_meta.install_method)}</span>
-                            {pkg.install_meta.size ? <span>体积：{formatBytes(pkg.install_meta.size)}</span> : null}
-                            {pkg.install_meta.sha256 && (
-                              <span className="font-mono">SHA256: {pkg.install_meta.sha256.slice(0, 12)}…</span>
-                            )}
-                            {pkg.install_meta.source_url && (
-                              <span className="max-w-[280px] truncate" title={pkg.install_meta.source_url}>
-                                {pkg.install_meta.source_url}
-                              </span>
-                            )}
-                          </>
-                        ) : (
-                          <span className="truncate font-mono" title={pkg.binary_path || ""}>
-                            {pkg.binary_path || "内置/外部挂载"}
-                          </span>
-                        )}
-                      </div>
-
-                      {pkg.error && (
-                        <div className="text-[11px] text-destructive">{pkg.error}</div>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {pkg.can_upgrade && !installDisabled && (
-                        <>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="h-7 px-2.5 text-xs"
-                            disabled={isChecking || isUpgrading}
-                            onClick={() => void handleCheckUpdate(pkg)}
-                          >
-                            {isChecking ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : null}
-                            检查更新
-                          </Button>
-                          {upd?.hasUpdate && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              className="h-7 gap-1 px-2.5 text-xs"
-                              disabled={isUpgrading}
-                              onClick={() => void handleUpgrade(pkg)}
-                            >
-                              {isUpgrading ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <ArrowUpCircle className="h-3 w-3" />
-                              )}
-                              升级
-                            </Button>
+                  return (
+                    <div
+                      key={pkg.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-muted/20"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[13.5px] font-medium text-foreground">{displayName}</span>
+                          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                            {pkg.id}
+                          </code>
+                          {version && (
+                            <Badge variant="outline" className="font-mono text-[11px]">
+                              v{version}
+                            </Badge>
                           )}
-                        </>
-                      )}
+                          <Badge variant="default" className="text-[11px]">
+                            {formatCategoryLabel(category)}
+                          </Badge>
+                          <Badge variant={srcBadge.variant} className="text-[11px]">
+                            {srcBadge.label}
+                          </Badge>
+                          {pkg.enabled ? (
+                            <Badge variant="success" className="gap-1 text-[11px]">
+                              <CheckCircle2 className="h-3 w-3" />
+                              已启用{instCount > 0 ? ` (${instCount})` : ""}
+                            </Badge>
+                          ) : pkg.configured ? (
+                            <Badge variant="outline" className="text-[11px] text-muted-foreground">
+                              已停用{instCount > 0 ? ` (${instCount} 实例)` : ""}
+                            </Badge>
+                          ) : (
+                            <Badge variant="warning" className="text-[11px]">
+                              待配置
+                            </Badge>
+                          )}
+                          {pkg.compatible === false && (
+                            <Badge variant="destructive" className="text-[11px]">
+                              版本不兼容
+                            </Badge>
+                          )}
+                          {upd?.hasUpdate && (
+                            <Badge variant="warning" className="gap-1 text-[11px]">
+                              <ArrowUpCircle className="h-3 w-3" />
+                              可升级 v{upd.latest}
+                            </Badge>
+                          )}
+                        </div>
 
-                      {pkg.removable && !installDisabled && (
+                        {description && (
+                          <div className="text-xs text-muted-foreground">{description}</div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                          {pkg.install_meta ? (
+                            <>
+                              <span>来源：{formatMethodLabel(pkg.install_meta.install_method)}</span>
+                              {pkg.install_meta.size ? <span>体积：{formatBytes(pkg.install_meta.size)}</span> : null}
+                              {pkg.install_meta.sha256 && (
+                                <span className="font-mono">SHA256: {pkg.install_meta.sha256.slice(0, 12)}…</span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="font-mono text-[10.5px]">
+                              {pkg.core ? "核心内置 · 随主程序提供" : "官方内置目录 · 可随时卸载"}
+                            </span>
+                          )}
+                        </div>
+
+                        {pkg.error && <div className="text-[11px] text-destructive">{pkg.error}</div>}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div
+                          className="flex items-center gap-1.5"
+                          title={pkg.configured ? (pkg.enabled ? "点击停用此插件" : "点击启用此插件") : "请先配置实例后再启用"}
+                        >
+                          <Switch
+                            checked={Boolean(pkg.enabled)}
+                            disabled={isToggling || (!pkg.enabled && !pkg.configured)}
+                            onCheckedChange={checked => void handleToggleEnabled(pkg, checked)}
+                          />
+                        </div>
+
                         <Button
                           type="button"
                           variant="outline"
                           size="sm"
-                          className="h-7 gap-1 px-2.5 text-xs text-destructive hover:text-destructive"
-                          onClick={() => {
-                            setUninstallTarget(pkg)
-                            setUninstallDeleteInstances(false)
-                            setUninstallDeleteState(false)
-                          }}
+                          className="h-7 gap-1 px-2.5 text-xs"
+                          onClick={() => navigate(configTargetForCategory(category))}
                         >
-                          <Trash2 className="h-3 w-3" />
-                          {pkg.has_builtin_fallback ? "回退内置" : "卸载"}
+                          <Settings2 className="h-3 w-3" />
+                          配置
                         </Button>
-                      )}
+
+                        {pkg.can_upgrade && !installDisabled && (
+                          <>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={isChecking || isUpgrading}
+                              onClick={() => void handleCheckUpdate(pkg)}
+                            >
+                              {isChecking ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : null}
+                              检查更新
+                            </Button>
+                            {upd?.hasUpdate && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                className="h-7 gap-1 px-2.5 text-xs"
+                                disabled={isUpgrading}
+                                onClick={() => void handleUpgrade(pkg)}
+                              >
+                                {isUpgrading ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <ArrowUpCircle className="h-3 w-3" />
+                                )}
+                                升级
+                              </Button>
+                            )}
+                          </>
+                        )}
+
+                        {pkg.removable && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 gap-1 px-2.5 text-xs text-destructive hover:text-destructive"
+                            onClick={() => {
+                              setUninstallTarget(pkg)
+                              setUninstallDeleteInstances(false)
+                              setUninstallDeleteState(false)
+                            }}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            {pkg.has_builtin_fallback ? "回退内置" : "卸载"}
+                          </Button>
+                        )}
+                      </div>
                     </div>
+                  )
+                })}
+              </div>
+            )
+          ) : (
+            <div>
+              {storeErrors.length > 0 && (
+                <div className="border-b border-amber-500/20 bg-amber-500/8 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    部分远程商店来源拉取失败（仍可安装官方内置目录插件）
                   </div>
-                )
-              })}
+                  <div className="mt-1 space-y-0.5 text-[11px] opacity-90">
+                    {storeErrors.map((e, i) => (
+                      <div key={`${e.url}-${i}`} className="truncate">
+                        {e.url ? `${e.url}: ` : ""}
+                        {e.error}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {storeLoading && storePlugins.length === 0 ? (
+                <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  正在拉取插件商店目录...
+                </div>
+              ) : filteredStore.length === 0 ? (
+                <div className="py-12 text-center text-xs text-muted-foreground">
+                  当前筛选条件下暂无可用插件
+                </div>
+              ) : (
+                <div className="grid gap-3 p-4 sm:grid-cols-2">
+                  {filteredStore.map(item => {
+                    const busy = installingStoreId === item.id
+                    const canInstall =
+                      item.compatible &&
+                      (item.embedded || (!installDisabled && item.remote_available && item.platform_supported !== false))
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-3.5 transition-colors hover:border-primary/40"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[13.5px] font-semibold text-foreground">
+                              {item.display_name || item.id}
+                            </span>
+                            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                              {item.id}
+                            </code>
+                            {item.latest_version && (
+                              <Badge variant="outline" className="font-mono text-[10.5px]">
+                                v{item.latest_version}
+                              </Badge>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge variant="default" className="text-[10.5px]">
+                              {formatCategoryLabel(item.category)}
+                            </Badge>
+                            {item.core ? (
+                              <Badge variant="outline" className="text-[10.5px]">
+                                核心内置
+                              </Badge>
+                            ) : item.remote_available ? (
+                              <Badge variant="blue" className="text-[10.5px]">
+                                插件商店
+                              </Badge>
+                            ) : (
+                              <Badge variant="outline" className="text-[10.5px]">
+                                官方目录
+                              </Badge>
+                            )}
+                            {!item.compatible ? (
+                              <Badge
+                                variant="destructive"
+                                className="text-[10.5px]"
+                                title={`要求版本: ${(item.compatible_editions || []).join(", ")}`}
+                              >
+                                版本不兼容
+                              </Badge>
+                            ) : item.installed ? (
+                              item.has_update ? (
+                                <Badge variant="warning" className="text-[10.5px]">
+                                  已装 v{item.installed_version || "?"} · 可更新
+                                </Badge>
+                              ) : (
+                                <Badge variant="success" className="text-[10.5px]">
+                                  已安装
+                                </Badge>
+                              )
+                            ) : null}
+                            {item.remote_available && !item.embedded && item.platform_supported === false && (
+                              <Badge variant="outline" className="text-[10.5px] text-muted-foreground">
+                                无当前架构包
+                              </Badge>
+                            )}
+                          </div>
+
+                          <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                            {item.description || "Hexgate 扩展插件"}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+                          <span className="truncate font-mono text-[10.5px] text-muted-foreground">
+                            {item.platforms && item.platforms.length > 0
+                              ? item.platforms.join(" · ")
+                              : item.embedded
+                                ? "全平台可用"
+                                : ""}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {item.installed && (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 gap-1 px-2.5 text-xs"
+                                onClick={() => navigate(configTargetForCategory(item.category))}
+                              >
+                                <Settings2 className="h-3 w-3" />
+                                去配置
+                              </Button>
+                            )}
+                            {!item.installed || item.has_update ? (
+                              <Button
+                                type="button"
+                                size="sm"
+                                className="h-7 gap-1 px-2.5 text-xs"
+                                disabled={!canInstall || busy || Boolean(installingStoreId)}
+                                onClick={() => void handleInstallFromStore(item)}
+                              >
+                                {busy ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : item.has_update ? (
+                                  <ArrowUpCircle className="h-3 w-3" />
+                                ) : (
+                                  <Download className="h-3 w-3" />
+                                )}
+                                {item.has_update ? "升级" : "安装"}
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           )}
         </CardContent>
       </Card>
+
+      {/* Store Sources Management Dialog */}
+      <Dialog open={sourcesOpen} onOpenChange={setSourcesOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <Globe className="h-4 w-4 text-primary" />
+              插件商店来源管理
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              默认接入官方 Lux-plugins 统一插件库；支持添加自定义仓库索引 JSON 或 GitHub 仓库地址（如 https://github.com/org/repo）。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 text-xs">
+            <div className="flex gap-2">
+              <Input
+                value={newSourceUrl}
+                onChange={e => setNewSourceUrl(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === "Enter") {
+                    e.preventDefault()
+                    addSourceDraft()
+                  }
+                }}
+                placeholder="https://github.com/Qoo-330ml/Lux-plugins 或 index.json 链接"
+                className="text-xs"
+              />
+              <Button type="button" variant="outline" size="sm" className="shrink-0 gap-1" onClick={addSourceDraft}>
+                <Plus className="h-3.5 w-3.5" />
+                添加
+              </Button>
+            </div>
+
+            {sourcesLoading ? (
+              <div className="flex items-center justify-center gap-2 py-6 text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                正在读取商店来源...
+              </div>
+            ) : storeSourceUrls.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-border bg-muted/20 p-3 text-[11px] text-muted-foreground">
+                <div>当前使用默认官方商店源：</div>
+                <code className="mt-1 block break-all font-mono text-foreground">
+                  {defaultStoreUrl || "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/index.json"}
+                </code>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {storeSourceUrls.map((url, idx) => (
+                  <div
+                    key={`${url}-${idx}`}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2"
+                  >
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={url}>
+                      {url}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-destructive hover:text-destructive"
+                      onClick={() => setStoreSourceUrls(prev => prev.filter((_, i) => i !== idx))}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <DialogFooter className="flex-wrap justify-between gap-2 sm:justify-between">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="text-xs text-muted-foreground"
+              disabled={sourcesSaving || storeSourceUrls.length === 0}
+              onClick={() => void saveStoreSources([])}
+            >
+              恢复官方默认
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setSourcesOpen(false)}>
+                取消
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={sourcesSaving}
+                onClick={() => void saveStoreSources(storeSourceUrls)}
+              >
+                {sourcesSaving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+                保存并刷新商店
+              </Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Local Upload Install Dialog */}
       <Dialog
@@ -776,7 +1486,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
               上传安装插件包
             </DialogTitle>
             <DialogDescription className="text-xs">
-              支持单个可执行二进制、.tar.gz 或 .zip 压缩包。安装前会自动校验本机架构（{host?.platform || "当前平台"}）并执行沙箱预检。
+              支持统一格式 .zip（含 manifest.json）、.tar.gz 或单个可执行二进制。安装前会自动校验本机架构（{host?.platform || "当前平台"}）并执行沙箱预检。
             </DialogDescription>
           </DialogHeader>
 
@@ -803,15 +1513,10 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
               ) : (
                 <div className="space-y-0.5">
                   <div className="font-medium text-foreground">点击选择或拖拽插件文件到此处</div>
-                  <div className="text-[11px] text-muted-foreground">最大支持 128 MB，自动识别插件 ID 与分类</div>
+                  <div className="text-[11px] text-muted-foreground">最大支持 128 MB，自动识别 lux-uds.v1 / vfs.v1 插件</div>
                 </div>
               )}
-              <input
-                ref={fileInputRef}
-                type="file"
-                className="hidden"
-                onChange={handleFileChange}
-              />
+              <input ref={fileInputRef} type="file" className="hidden" onChange={handleFileChange} />
             </div>
 
             <div className="space-y-1">
@@ -843,22 +1548,12 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
               取消
             </Button>
             {uploadConflict ? (
-              <Button
-                type="button"
-                size="sm"
-                disabled={uploading}
-                onClick={() => void submitUpload(true)}
-              >
+              <Button type="button" size="sm" disabled={uploading} onClick={() => void submitUpload(true)}>
                 {uploading && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
                 确认覆盖升级
               </Button>
             ) : (
-              <Button
-                type="button"
-                size="sm"
-                disabled={!uploadFile || uploading}
-                onClick={() => void submitUpload(false)}
-              >
+              <Button type="button" size="sm" disabled={!uploadFile || uploading} onClick={() => void submitUpload(false)}>
                 {uploading && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
                 校验并安装
               </Button>
@@ -882,7 +1577,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
               通过链接安装插件
             </DialogTitle>
             <DialogDescription className="text-xs">
-              支持插件清单 JSON（自动匹配 {host?.platform || "当前架构"} 并支持后续一键升级）、多插件仓库索引 JSON，或压缩包/二进制直链。
+              支持插件清单 JSON（自动匹配 {host?.platform || "当前架构"} 并支持后续一键升级）、Lux-plugins / Hexgate 仓库索引 JSON，或压缩包直链。
             </DialogDescription>
           </DialogHeader>
 
@@ -897,7 +1592,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
                     setInspectResult(null)
                     setUrlConflict(null)
                   }}
-                  placeholder="https://example.com/registry.json（支持 https://<token>@... 或 ?token=... 免填 Header）"
+                  placeholder="https://example.com/index.json（支持 https://<token>@... 或 ?token=... 免填 Header）"
                   className="text-xs"
                 />
                 <Button
@@ -938,7 +1633,7 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
 
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
               <Switch checked={remoteUseProxy} onCheckedChange={setRemoteUseProxy} />
-              <span>下载时使用系统代理（默认直连）</span>
+              <span>下载时使用系统代理</span>
             </label>
 
             {inspectResult && inspectResult.kind === "manifest" && inspectResult.manifest && (
@@ -1104,12 +1799,12 @@ export default function PluginPackagesPanel({ tabBar, onCountChange, onChanged }
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle className="text-base">
-              {uninstallTarget?.has_builtin_fallback ? "移除外置覆盖并回退内置" : "卸载外置插件"}
+              {uninstallTarget?.has_builtin_fallback ? "移除外置覆盖并回退内置" : "卸载插件"}
             </DialogTitle>
             <DialogDescription className="text-xs">
               {uninstallTarget?.has_builtin_fallback
-                ? `将删除「${uninstallTarget?.manifest.display_name || uninstallTarget?.id}」的外置安装包并自动切回内置版本。`
-                : `将停止并删除「${uninstallTarget?.manifest.display_name || uninstallTarget?.id}」的外部可执行文件。`}
+                ? `将删除「${uninstallTarget?.display_name || uninstallTarget?.manifest.display_name || uninstallTarget?.id}」的外置安装包并自动切回核心内置版本。`
+                : `将卸载「${uninstallTarget?.display_name || uninstallTarget?.manifest.display_name || uninstallTarget?.id}」并移回插件商店，之后可随时重新安装。`}
             </DialogDescription>
           </DialogHeader>
 

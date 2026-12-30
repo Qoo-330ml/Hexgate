@@ -19,8 +19,8 @@ use axum::{Json, Router};
 use chrono::Utc;
 use dashmap::DashMap;
 use hexgate_core::config::{
-    BULLET_SECRET_SENTINEL, CLEAR_SECRET_SENTINEL, PluginInstanceConfig, is_secret_mask_sentinel,
-    restore_secret_keep_empty,
+    BULLET_SECRET_SENTINEL, CLEAR_SECRET_SENTINEL, PluginInstanceConfig, is_core_builtin_plugin,
+    is_secret_mask_sentinel, normalize_plugin_id, restore_secret_keep_empty,
 };
 use hexgate_core::{HexError, HexgateConfig, StorageDriver};
 use hexgate_drivers::googledrive::{
@@ -71,7 +71,108 @@ const OAUTH_CALLBACK_RESULT_TTL: Duration = Duration::from_secs(15 * 60);
 const PLUGIN_UI_TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_UI_TICKETS: usize = 512;
 const PLUGIN_SECRET_MASK: &str = BULLET_SECRET_SENTINEL;
+const DEFAULT_HEXGATE_PLUGIN_REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/index.json";
+const HEXGATE_EDITION_TAG: &str = "hexgate";
+const MAX_PLUGIN_STORE_SOURCES: usize = 12;
+const PLUGIN_STORE_CACHE_TTL: Duration = Duration::from_secs(180);
 const PLUGIN_SANDBOX_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'";
+
+#[derive(Clone)]
+struct CachedStoreRegistry {
+    registry: crate::pluginhost::PluginRegistryIndex,
+    fetched_at: Instant,
+}
+
+static PLUGIN_STORE_CACHE: LazyLock<DashMap<String, CachedStoreRegistry>> =
+    LazyLock::new(DashMap::new);
+
+fn normalize_store_source_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("插件商店地址不能为空".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("插件商店地址包含非法控制字符".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "请输入有效的插件商店 URL".to_owned())?;
+    let scheme = parsed.scheme();
+    let is_local_http = scheme == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1")
+        );
+    if scheme != "https" && !is_local_http {
+        return Err("插件商店地址必须以 https:// 开头（本地调试允许 http://127.0.0.1）".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("插件商店地址不能包含内嵌账号或密码".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("插件商店地址不能包含 # 片段".into());
+    }
+    if parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com")) {
+        let segs: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if segs.len() == 2 {
+            let repo = segs[1].trim_end_matches(".git");
+            if !repo.is_empty() {
+                return Ok(format!(
+                    "https://raw.githubusercontent.com/{}/{}/main/index.json",
+                    segs[0], repo
+                ));
+            }
+        }
+    }
+    Ok(parsed.to_string())
+}
+
+fn default_env_store_urls() -> Vec<String> {
+    match std::env::var("HEXGATE_PLUGIN_REGISTRY_URL") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off" | "none" | "disabled"
+                )
+            {
+                Vec::new()
+            } else {
+                trimmed
+                    .split(',')
+                    .filter_map(|part| normalize_store_source_url(part).ok())
+                    .collect()
+            }
+        }
+        Err(_) => {
+            if cfg!(test) {
+                Vec::new()
+            } else {
+                vec![DEFAULT_HEXGATE_PLUGIN_REGISTRY_URL.to_owned()]
+            }
+        }
+    }
+}
+
+fn effective_store_urls(cfg: &HexgateConfig) -> Vec<String> {
+    if !cfg.plugins.store_urls.is_empty() {
+        return cfg.plugins.store_urls.clone();
+    }
+    default_env_store_urls()
+}
+
+fn is_edition_compatible(editions: &[String]) -> bool {
+    if editions.is_empty() {
+        return true;
+    }
+    editions.iter().any(|e| {
+        let norm = e.trim().to_ascii_lowercase();
+        norm == HEXGATE_EDITION_TAG || norm == "lux-hexgate" || norm == "*"
+    })
+}
 
 // =============================================================================
 // In-Memory Auth / OAuth / UI-Ticket Registries
@@ -209,7 +310,12 @@ pub fn routes() -> Router<AppState> {
             "/api/plugins/{id}/instances/{instance_id}/diagnose",
             post(diagnose_instance_typed),
         )
-        // Hot-installable UDS Plugin Packages & Sandbox UI assets / bridge endpoints
+        // Hot-installable UDS Plugin Packages, Plugin Store & Sandbox UI assets / bridge endpoints
+        .route("/api/plugins/store", get(get_plugin_store))
+        .route(
+            "/api/plugins/store/sources",
+            get(get_plugin_store_sources).put(update_plugin_store_sources),
+        )
         .route("/api/plugins/packages", get(list_plugin_packages))
         .route("/api/plugins/packages/inspect-url", post(inspect_package_url))
         .route(
@@ -218,6 +324,14 @@ pub fn routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 2 * 1024 * 1024)),
         )
         .route("/api/plugins/packages/install/url", post(install_package_url))
+        .route(
+            "/api/plugins/packages/{id}/install",
+            post(install_catalog_or_store_package),
+        )
+        .route(
+            "/api/plugins/packages/{id}/enabled",
+            put(set_plugin_package_enabled),
+        )
         .route(
             "/api/plugins/packages/{id}/check-update",
             post(check_package_update),
@@ -253,22 +367,7 @@ pub fn routes() -> Router<AppState> {
 // =============================================================================
 
 fn normalize_plugin_type(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "guangya" | "guangyapan" => "guangyapan".into(),
-        "gdrive" | "google_drive" | "google-drive" | "googledrive" => "googledrive".into(),
-        "aliyun" | "alipan" => "alipan".into(),
-        "pan123" | "123pan" => "123pan".into(),
-        "189" | "cloud189" => "cloud189".into(),
-        "alist" | "openlist" => "openlist".into(),
-        "localfs" | "local" => "local".into(),
-        "nullbr" | "dian115" => "dian115".into(),
-        "telegram" | "tg" => "tg".into(),
-        "rss" | "mikan" | "nyaa" | "dmhy" | "anime" => "anime".into(),
-        "torznab" | "pt" => "pt".into(),
-        "qb" | "qbittorrent" => "qbittorrent".into(),
-        "tr" | "transmission" => "transmission".into(),
-        other => other.to_owned(),
-    }
+    normalize_plugin_id(raw)
 }
 
 fn infer_plugin_category(plugin_type: &str) -> &'static str {
@@ -1639,6 +1738,60 @@ fn find_builtin_manifest(plugin_id: &str) -> Option<Value> {
 struct ListPluginsQuery {
     #[serde(default)]
     category: String,
+    #[serde(default)]
+    include_uninstalled: bool,
+}
+
+fn apply_plugin_descriptor_state(
+    desc: &mut Value,
+    cfg: &HexgateConfig,
+    has_external_pkg: bool,
+    external_running: Option<bool>,
+) {
+    let Some(id) = desc.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let is_core = is_core_builtin_plugin(&id);
+    let installed = cfg.is_plugin_installed(&id, has_external_pkg);
+    let disabled = cfg.plugins.is_plugin_disabled(&id);
+    let (configured_count, active_count) = cfg.count_plugin_configurations(&id);
+    let configured = configured_count > 0;
+    let enabled = installed && !disabled && active_count > 0;
+    let running = if has_external_pkg {
+        external_running.unwrap_or(false) && !disabled
+    } else {
+        installed && !disabled
+    };
+    let status = if !installed {
+        "not_installed"
+    } else if disabled {
+        "disabled"
+    } else if enabled {
+        if running { "ready" } else { "stopped" }
+    } else if configured {
+        "disabled"
+    } else {
+        "unconfigured"
+    };
+    if let Some(obj) = desc.as_object_mut() {
+        obj.insert("installed".into(), json!(installed));
+        obj.insert("builtin".into(), json!(is_core && !has_external_pkg));
+        obj.insert("embedded".into(), json!(is_core && !has_external_pkg));
+        obj.insert("enabled".into(), json!(enabled));
+        obj.insert("configured".into(), json!(configured));
+        obj.insert("instance_count".into(), json!(configured_count));
+        obj.insert("active_instance_count".into(), json!(active_count));
+        obj.insert("running".into(), json!(running));
+        obj.insert("ready".into(), json!(running));
+        obj.insert("status".into(), json!(status));
+        obj.insert(
+            "removable".into(),
+            json!(has_external_pkg || (installed && !is_core)),
+        );
+        if !has_external_pkg && !is_core {
+            obj.insert("source".into(), json!("catalog"));
+        }
+    }
 }
 
 async fn list_plugins(
@@ -1658,13 +1811,40 @@ async fn list_plugins(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
+    let existing_instance_types: HashSet<String> = raw_cfg
+        .plugins
+        .instances
+        .iter()
+        .map(|i| normalize_plugin_type(&i.plugin_type))
+        .collect();
     let catalog: Vec<Value> = merged_plugin_catalog(&state)
         .into_iter()
-        .filter(|p| {
-            !use_filter
-                || p.get("category")
+        .filter_map(|mut p| {
+            if use_filter
+                && !p
+                    .get("category")
                     .and_then(Value::as_str)
                     .is_some_and(|c| c == filter_cat)
+            {
+                return None;
+            }
+            let id = p.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let source = p
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("builtin");
+            let has_ext = source == "external" || source == "override";
+            let ext_running =
+                has_ext.then(|| p.get("running").and_then(Value::as_bool).unwrap_or(false));
+            apply_plugin_descriptor_state(&mut p, &raw_cfg, has_ext, ext_running);
+            let is_installed = p
+                .get("installed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !q.include_uninstalled && !is_installed && !existing_instance_types.contains(&id) {
+                return None;
+            }
+            Some(p)
         })
         .collect();
     let mut instances: Vec<PluginInstanceConfig> = raw_cfg
@@ -1872,8 +2052,15 @@ async fn create_plugin_instance(
         );
     }
     let created_id = inst.id.clone();
+    let created_type = inst.plugin_type.clone();
+    let created_enabled = inst.enabled;
     let created_is_pt = inst.plugin_type == "pt" && inst.enabled;
     next.plugins.instances.push(inst);
+    if created_enabled {
+        next.plugins.mark_plugin_activated(&created_type);
+    } else {
+        next.plugins.mark_plugin_installed(&created_type);
+    }
     match state.persist_config(None, next.clone()) {
         Ok(mut rev) => {
             state.after_config_saved(&old_cfg, &next).await;
@@ -1957,8 +2144,13 @@ async fn update_plugin_instance(
                 .insert("auto_rss_url".into(), serde_yaml_ng::Value::String(old_auto));
         }
     }
+    let updated_type = inst.plugin_type.clone();
+    let updated_enabled = inst.enabled;
     let updated_is_pt = inst.plugin_type == "pt" && inst.enabled;
     *slot = inst;
+    if updated_enabled {
+        next.plugins.mark_plugin_activated(&updated_type);
+    }
     // Preserve masked passwords/tokens/extra secrets from existing config
     next.merge_secrets_from(&existing);
 
@@ -8964,15 +9156,279 @@ fn resolve_package_proxy_opts(state: &AppState, use_proxy: Option<bool>) -> (boo
     }
 }
 
+#[derive(Deserialize, Default)]
+struct ListPackagesQuery {
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    installed_only: String,
+}
+
+#[derive(Deserialize, Default)]
+struct PluginStoreQuery {
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    refresh: String,
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateStoreSourcesBody {
+    #[serde(default)]
+    urls: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct InstallPackageByIdBody {
+    #[serde(default)]
+    manifest_url: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    use_proxy: Option<bool>,
+    #[serde(default)]
+    allow_overwrite: Option<bool>,
+    #[serde(default)]
+    prefer_embedded: bool,
+}
+
+#[derive(Deserialize)]
+struct SetPackageEnabledBody {
+    enabled: bool,
+}
+
+fn compare_semver_newer(remote: &str, current: &str) -> bool {
+    let r = remote.trim().trim_start_matches(['v', 'V']);
+    let c = current.trim().trim_start_matches(['v', 'V']);
+    if r.is_empty() {
+        return false;
+    }
+    if c.is_empty() {
+        return true;
+    }
+    if r == c {
+        return false;
+    }
+    let parse_nums = |s: &str| -> Vec<u64> {
+        s.split(['.', '-', '+'])
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let rn = parse_nums(r);
+    let cn = parse_nums(c);
+    if !rn.is_empty() && !cn.is_empty() {
+        let len = rn.len().max(cn.len());
+        for i in 0..len {
+            let rv = *rn.get(i).unwrap_or(&0);
+            let cv = *cn.get(i).unwrap_or(&0);
+            if rv != cv {
+                return rv > cv;
+            }
+        }
+        return false;
+    }
+    r != c
+}
+
+fn normalize_platform_token(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let Some((os, arch)) = trimmed.split_once('/') else {
+        return trimmed;
+    };
+    let norm_arch = match arch {
+        "x86_64" | "x64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{os}/{norm_arch}")
+}
+
+fn platform_matches_host(platforms: &[String], host_platform: &str) -> bool {
+    if platforms.is_empty() {
+        return true;
+    }
+    let host_norm = normalize_platform_token(host_platform);
+    platforms
+        .iter()
+        .any(|p| normalize_platform_token(p) == host_norm)
+}
+
+fn manifest_compatible_editions(manifest: &Value) -> Vec<String> {
+    manifest
+        .get("compatibleEditions")
+        .or_else(|| manifest.get("compatible_editions"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn persist_plugin_installed_marker(state: &AppState, plugin_id: &str) {
+    let norm = normalize_plugin_type(plugin_id);
+    if norm.is_empty() {
+        return;
+    }
+    let old_cfg = state.config.read().clone();
+    let needs_update = old_cfg.plugins.is_plugin_explicitly_uninstalled(&norm)
+        || (!is_core_builtin_plugin(&norm)
+            && !old_cfg.plugins.is_plugin_explicitly_installed(&norm));
+    if !needs_update {
+        return;
+    }
+    let mut next = old_cfg;
+    next.plugins.mark_plugin_installed(&norm);
+    let _ = state.save_config(next);
+}
+
+async fn fetch_store_registries(
+    state: &AppState,
+    cfg: &HexgateConfig,
+    refresh: bool,
+) -> (
+    Vec<String>,
+    Vec<(String, crate::pluginhost::PluginRegistryIndex)>,
+    Vec<Value>,
+) {
+    let urls = effective_store_urls(cfg);
+    if urls.is_empty() {
+        return (urls, Vec::new(), Vec::new());
+    }
+    if refresh {
+        for u in &urls {
+            PLUGIN_STORE_CACHE.remove(u);
+        }
+    }
+
+    let sys_proxy = cfg.system.proxy.trim().to_owned();
+    let use_proxy = !sys_proxy.is_empty();
+    let proxy_opt = use_proxy.then_some(sys_proxy);
+
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut cached_results: BTreeMap<usize, (String, crate::pluginhost::PluginRegistryIndex)> =
+        BTreeMap::new();
+
+    for (idx, url) in urls.iter().enumerate() {
+        if !refresh
+            && let Some(entry) = PLUGIN_STORE_CACHE.get(url)
+            && entry.fetched_at.elapsed() < PLUGIN_STORE_CACHE_TTL
+        {
+            cached_results.insert(idx, (url.clone(), entry.registry.clone()));
+            continue;
+        }
+        let installer = state.plugin_installer.clone();
+        let url_clone = url.clone();
+        let proxy_clone = proxy_opt.clone();
+        join_set.spawn(async move {
+            let res = installer
+                .inspect_url(InspectUrlRequest {
+                    url: url_clone.clone(),
+                    auth_header: None,
+                    use_proxy,
+                    proxy_url: proxy_clone,
+                })
+                .await;
+            (idx, url_clone, res)
+        });
+    }
+
+    let mut errors: Vec<Value> = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((idx, url, Ok(inspected))) => {
+                if inspected.kind == "registry"
+                    && let Some(reg) = inspected.registry
+                {
+                    PLUGIN_STORE_CACHE.insert(
+                        url.clone(),
+                        CachedStoreRegistry {
+                            registry: reg.clone(),
+                            fetched_at: Instant::now(),
+                        },
+                    );
+                    cached_results.insert(idx, (url, reg));
+                } else if inspected.kind == "manifest"
+                    && let Some(man) = inspected.manifest
+                {
+                    let platforms: Vec<String> = man.artifacts.keys().cloned().collect();
+                    let reg = crate::pluginhost::PluginRegistryIndex {
+                        schema: crate::pluginhost::PLUGIN_REGISTRY_SCHEMA_V1.to_owned(),
+                        name: if man.display_name.is_empty() {
+                            man.id.clone()
+                        } else {
+                            man.display_name.clone()
+                        },
+                        updated_at: man.released_at.clone(),
+                        plugins: vec![crate::pluginhost::PluginRegistryEntry {
+                            id: man.id.clone(),
+                            category: man.category.clone(),
+                            display_name: man.display_name.clone(),
+                            version: man.version.clone(),
+                            description: man.description.clone(),
+                            compatible_editions: man.compatible_editions.clone(),
+                            manifest_url: url.clone(),
+                            artifact_sha256: inspected
+                                .matched_artifact
+                                .as_ref()
+                                .map(|a| a.sha256.clone())
+                                .unwrap_or_default(),
+                            platforms,
+                            installed: inspected.existing,
+                            installed_version: inspected.existing_version,
+                            installed_source: inspected.existing_source,
+                            has_update: inspected.has_update,
+                        }],
+                    };
+                    PLUGIN_STORE_CACHE.insert(
+                        url.clone(),
+                        CachedStoreRegistry {
+                            registry: reg.clone(),
+                            fetched_at: Instant::now(),
+                        },
+                    );
+                    cached_results.insert(idx, (url, reg));
+                } else {
+                    errors.push(json!({
+                        "url": url,
+                        "error": format!("不支持的商店索引格式: {}", inspected.kind),
+                    }));
+                }
+            }
+            Ok((_idx, url, Err(err))) => {
+                errors.push(json!({
+                    "url": url,
+                    "error": err.to_string(),
+                }));
+            }
+            Err(join_err) => {
+                errors.push(json!({
+                    "url": "",
+                    "error": format!("拉取商店索引任务异常: {join_err}"),
+                }));
+            }
+        }
+    }
+
+    let registries = cached_results.into_values().collect();
+    (urls, registries, errors)
+}
+
 async fn list_plugin_packages(
     _auth: AdminAuth,
     State(state): State<AppState>,
-    Query(q): Query<ListPluginsQuery>,
+    Query(q): Query<ListPackagesQuery>,
 ) -> Response {
     let filter_cat = q.category.trim().to_ascii_lowercase();
     let use_filter = !filter_cat.is_empty() && filter_cat != "all";
+    let installed_only = parse_loose_bool(&q.installed_only);
     let ver = env!("CARGO_PKG_VERSION");
 
+    let cfg = state.config.read().clone();
     let host_info = state.plugin_installer.host_info();
     let mode = if host_info.install_enabled {
         "hybrid_uds"
@@ -9035,6 +9491,31 @@ async fn list_plugin_packages(
             .unwrap_or("vfs.v1")
             .to_owned();
 
+        let is_core = is_core_builtin_plugin(&id);
+        let installed = cfg.is_plugin_installed(&id, false);
+        let disabled = cfg.plugins.is_plugin_disabled(&id);
+        let (instance_count, active_instance_count) = cfg.count_plugin_configurations(&id);
+        let configured = instance_count > 0;
+        let enabled = cfg.is_plugin_enabled(&id, false);
+        let status = if !installed {
+            "not_installed"
+        } else if disabled {
+            "disabled"
+        } else if enabled {
+            "ready"
+        } else if configured {
+            "disabled"
+        } else {
+            "unconfigured"
+        };
+        let source = if is_core {
+            "builtin"
+        } else if installed {
+            "catalog"
+        } else {
+            "store"
+        };
+
         pkg_map.insert(
             id.clone(),
             json!({
@@ -9045,25 +9526,33 @@ async fn list_plugin_packages(
                 "version": ver,
                 "api_version": api_version,
                 "description": description,
-                "source": "builtin",
+                "source": source,
                 "host": mode,
                 "mode": mode,
-                "running": true,
-                "ready": true,
-                "installed": true,
-                "builtin": true,
+                "running": installed && !disabled,
+                "ready": installed && !disabled,
+                "installed": installed,
+                "enabled": enabled,
+                "disabled": disabled,
+                "configured": configured,
+                "instance_count": instance_count,
+                "active_instance_count": active_instance_count,
+                "core": is_core,
+                "builtin": is_core,
                 "embedded": true,
-                "removable": false,
+                "removable": installed && !is_core,
                 "has_builtin_fallback": false,
                 "can_upgrade": false,
-                "install_method": "builtin",
+                "compatible_editions": [HEXGATE_EDITION_TAG, "lux-hexgate"],
+                "compatible": true,
+                "install_method": if is_core { "builtin" } else if installed { "embedded_catalog" } else { "" },
                 "source_url": "",
                 "sha256": "",
                 "installed_at": "",
                 "updated_at": "",
-                "binary_path": "builtin_static",
+                "binary_path": if is_core { "builtin_static" } else { "embedded_catalog" },
                 "socket_path": "",
-                "status": "ready",
+                "status": status,
                 "manifest": manifest,
             }),
         );
@@ -9075,40 +9564,30 @@ async fn list_plugin_packages(
     ext_ids.extend(records.keys().cloned());
 
     for id in ext_ids {
-        let has_builtin = builtin_ids.contains(&id) || state.plugin_host.has_builtin(&id);
+        let is_core = is_core_builtin_plugin(&id);
+        let has_catalog = builtin_ids.contains(&id);
         let snap = running_map.get(&id);
         let slot = slots.get(&id);
         let rec = records.get(&id);
         let existing_builtin = pkg_map.get(&id).cloned();
 
-        let source = if let Some(s) = snap {
-            if s.source == "external" && has_builtin {
-                "override".to_owned()
-            } else {
-                s.source.clone()
-            }
-        } else if let Some(sl) = slot {
-            sl.source.clone()
-        } else if rec.is_some() {
-            if has_builtin {
-                "override".to_owned()
-            } else {
-                "external".to_owned()
-            }
+        let source = if snap.is_some_and(|s| s.source == "socket") {
+            "socket".to_owned()
+        } else if is_core {
+            "override".to_owned()
         } else {
-            "builtin".to_owned()
+            "external".to_owned()
         };
 
-        let running = snap.map(|s| s.running).unwrap_or(source == "builtin");
+        let disabled = cfg.plugins.is_plugin_disabled(&id);
+        let (instance_count, active_instance_count) = cfg.count_plugin_configurations(&id);
+        let configured = instance_count > 0;
+        let enabled = cfg.is_plugin_enabled(&id, true);
+        let ext_running = snap.map(|s| s.running).unwrap_or(false);
+        let running = ext_running && !disabled;
         let ready = running;
-        let removable = snap
-            .map(|s| s.removable)
-            .or_else(|| slot.map(|s| s.removable))
-            .unwrap_or(rec.is_some() && source != "builtin");
-        let has_builtin_fallback = snap
-            .map(|s| s.has_builtin_fallback)
-            .or_else(|| slot.map(|s| s.has_builtin_fallback))
-            .unwrap_or(has_builtin && source != "builtin");
+        let removable = snap.map(|s| s.removable).unwrap_or(true);
+        let has_builtin_fallback = is_core;
 
         let category = snap
             .and_then(|s| s.manifest.get("category").and_then(Value::as_str))
@@ -9198,6 +9677,8 @@ async fn list_plugin_packages(
                     "description": description,
                 })
             });
+        let compatible_editions = manifest_compatible_editions(&manifest);
+        let compatible = is_edition_compatible(&compatible_editions);
 
         let install_method = rec
             .map(|r| r.install_method.clone())
@@ -9207,6 +9688,15 @@ async fn list_plugin_packages(
         let installed_at = rec.map(|r| r.installed_at.clone()).unwrap_or_default();
         let updated_at = rec.map(|r| r.updated_at.clone()).unwrap_or_default();
         let can_upgrade = install_method == "manifest_url" && !source_url.trim().is_empty();
+        let status = if disabled {
+            "disabled"
+        } else if !configured {
+            "unconfigured"
+        } else if enabled {
+            if ext_running { "ready" } else { "stopped" }
+        } else {
+            "disabled"
+        };
 
         let mut pkg_val = json!({
             "id": id,
@@ -9222,11 +9712,19 @@ async fn list_plugin_packages(
             "running": running,
             "ready": ready,
             "installed": true,
-            "builtin": source == "builtin",
-            "embedded": source == "builtin",
+            "enabled": enabled,
+            "disabled": disabled,
+            "configured": configured,
+            "instance_count": instance_count,
+            "active_instance_count": active_instance_count,
+            "core": is_core,
+            "builtin": false,
+            "embedded": has_catalog,
             "removable": removable,
             "has_builtin_fallback": has_builtin_fallback,
             "can_upgrade": can_upgrade,
+            "compatible_editions": compatible_editions,
+            "compatible": compatible,
             "install_method": install_method,
             "source_url": source_url,
             "sha256": sha256,
@@ -9234,7 +9732,7 @@ async fn list_plugin_packages(
             "updated_at": updated_at,
             "binary_path": binary_path,
             "socket_path": socket_path,
-            "status": if running { "ready" } else { "stopped" },
+            "status": status,
             "manifest": manifest,
         });
         if let Some(record) = rec
@@ -9253,19 +9751,573 @@ async fn list_plugin_packages(
         .into_iter()
         .filter_map(|id| pkg_map.remove(&id))
         .filter(|p| {
-            !use_filter
+            let cat_ok = !use_filter
                 || p.get("category")
                     .and_then(Value::as_str)
-                    .is_some_and(|c| c == filter_cat)
+                    .is_some_and(|c| c == filter_cat);
+            let inst_ok = !installed_only
+                || p.get("installed").and_then(Value::as_bool).unwrap_or(false);
+            cat_ok && inst_ok
         })
         .collect();
 
     api_ok(json!({
+        "edition": HEXGATE_EDITION_TAG,
         "host": host,
         "mode": mode,
         "supports_external_install": host_info.install_enabled,
+        "store_urls": effective_store_urls(&cfg),
+        "default_store_url": DEFAULT_HEXGATE_PLUGIN_REGISTRY_URL,
         "packages": packages,
         "data": packages,
+    }))
+}
+
+async fn get_plugin_store(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<PluginStoreQuery>,
+) -> Response {
+    let filter_cat = q.category.trim().to_ascii_lowercase();
+    let use_filter = !filter_cat.is_empty() && filter_cat != "all";
+    let search_q = q.q.trim().to_ascii_lowercase();
+    let refresh = parse_loose_bool(&q.refresh);
+    let ver = env!("CARGO_PKG_VERSION");
+
+    let cfg = state.config.read().clone();
+    let host_info = state.plugin_installer.host_info();
+    let mode = if host_info.install_enabled {
+        "hybrid_uds"
+    } else {
+        "builtin_static"
+    };
+    let host = json!({
+        "mode": mode,
+        "kind": mode,
+        "os": host_info.os,
+        "arch": host_info.arch,
+        "platform": host_info.platform,
+        "install_enabled": host_info.install_enabled,
+        "install_root": host_info.install_root,
+    });
+
+    let (store_urls, registries, errors) = fetch_store_registries(&state, &cfg, refresh).await;
+
+    let slots = state.plugin_host.discover_binary_slots();
+    let running_map: BTreeMap<String, ExternalPluginSnapshot> = state
+        .plugin_host
+        .list_running_plugins()
+        .into_iter()
+        .map(|snap| (snap.id.clone(), snap))
+        .collect();
+    let records = state.plugin_installer.list_installed_records();
+
+    let mut catalog_map: BTreeMap<String, Value> = BTreeMap::new();
+    let mut catalog_order: Vec<String> = Vec::new();
+    for desc in builtin_plugin_catalog() {
+        let id = desc
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !id.is_empty() {
+            catalog_order.push(id.clone());
+            catalog_map.insert(id, desc);
+        }
+    }
+
+    let mut remote_map: BTreeMap<String, (String, crate::pluginhost::PluginRegistryEntry)> =
+        BTreeMap::new();
+    let mut ordered_ids: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for (reg_url, reg) in registries {
+        for entry in reg.plugins {
+            let norm_id = normalize_plugin_id(&entry.id);
+            if norm_id.is_empty() {
+                continue;
+            }
+            if seen_ids.insert(norm_id.clone()) {
+                ordered_ids.push(norm_id.clone());
+                remote_map.insert(norm_id, (reg_url.clone(), entry));
+            }
+        }
+    }
+    for id in catalog_order {
+        if seen_ids.insert(id.clone()) {
+            ordered_ids.push(id);
+        }
+    }
+
+    let mut items: Vec<Value> = Vec::new();
+    for id in ordered_ids {
+        let remote = remote_map.get(&id);
+        let catalog = catalog_map.get(&id);
+        let snap = running_map.get(&id);
+        let slot = slots.get(&id);
+        let rec = records.get(&id);
+
+        let is_core = is_core_builtin_plugin(&id);
+        let has_catalog = catalog.is_some();
+        let has_ext = snap.is_some() || slot.is_some() || rec.is_some();
+        let installed = cfg.is_plugin_installed(&id, has_ext);
+        let disabled = cfg.plugins.is_plugin_disabled(&id);
+        let (instance_count, active_instance_count) = cfg.count_plugin_configurations(&id);
+        let configured = instance_count > 0;
+        let enabled = cfg.is_plugin_enabled(&id, has_ext);
+
+        let category = remote
+            .map(|(_, e)| e.category.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                catalog
+                    .and_then(|c| c.get("category").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| rec.map(|r| r.category.as_str()).filter(|s| !s.is_empty()))
+            .unwrap_or("storage")
+            .to_ascii_lowercase();
+
+        let display_name = remote
+            .map(|(_, e)| e.display_name.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                catalog
+                    .and_then(|c| c.get("display_name").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                rec.map(|r| r.display_name.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(&id)
+            .to_owned();
+
+        let description = remote
+            .map(|(_, e)| e.description.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                catalog
+                    .and_then(|c| c.get("description").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("")
+            .to_owned();
+
+        let latest_version = remote
+            .map(|(_, e)| e.version.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| ver.to_owned());
+
+        let installed_version = if has_ext {
+            snap.and_then(|s| s.manifest.get("version").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| rec.map(|r| r.version.as_str()).filter(|s| !s.trim().is_empty()))
+                .unwrap_or("")
+                .to_owned()
+        } else if installed {
+            ver.to_owned()
+        } else {
+            String::new()
+        };
+
+        let compatible_editions = remote
+            .map(|(_, e)| e.compatible_editions.clone())
+            .unwrap_or_else(|| vec![HEXGATE_EDITION_TAG.to_owned(), "lux-hexgate".to_owned()]);
+        let compatible = is_edition_compatible(&compatible_editions);
+        let platforms = remote
+            .map(|(_, e)| e.platforms.clone())
+            .unwrap_or_default();
+        let platform_supported =
+            has_catalog || platform_matches_host(&platforms, &host_info.platform);
+        let manifest_url = remote
+            .map(|(_, e)| e.manifest_url.clone())
+            .unwrap_or_default();
+        let artifact_sha256 = remote
+            .map(|(_, e)| e.artifact_sha256.clone())
+            .unwrap_or_default();
+        let registry_source = remote.map(|(u, _)| u.clone()).unwrap_or_default();
+        let remote_available = remote.is_some() && !manifest_url.trim().is_empty();
+        let has_update = has_ext
+            && remote_available
+            && compare_semver_newer(&latest_version, &installed_version);
+
+        let source = if has_ext {
+            if is_core { "override" } else { "external" }
+        } else if is_core {
+            "builtin"
+        } else if installed {
+            "catalog"
+        } else {
+            "store"
+        };
+        let status = if !installed {
+            "not_installed"
+        } else if disabled {
+            "disabled"
+        } else if enabled {
+            "ready"
+        } else if configured {
+            "disabled"
+        } else {
+            "unconfigured"
+        };
+
+        if use_filter && category != filter_cat {
+            continue;
+        }
+        if !search_q.is_empty() {
+            let haystack = format!(
+                "{} {} {} {}",
+                id.to_ascii_lowercase(),
+                display_name.to_ascii_lowercase(),
+                description.to_ascii_lowercase(),
+                category
+            );
+            if !haystack.contains(&search_q) {
+                continue;
+            }
+        }
+
+        items.push(json!({
+            "id": id,
+            "category": category,
+            "display_name": display_name,
+            "name": display_name,
+            "description": description,
+            "version": if installed && !installed_version.is_empty() { &installed_version } else { &latest_version },
+            "installed_version": installed_version,
+            "latest_version": latest_version,
+            "has_update": has_update,
+            "installed": installed,
+            "enabled": enabled,
+            "disabled": disabled,
+            "configured": configured,
+            "instance_count": instance_count,
+            "active_instance_count": active_instance_count,
+            "core": is_core,
+            "builtin": is_core && !has_ext,
+            "embedded": has_catalog,
+            "removable": has_ext || (installed && !is_core),
+            "has_builtin_fallback": has_ext && is_core,
+            "source": source,
+            "status": status,
+            "compatible_editions": compatible_editions,
+            "compatible": compatible,
+            "platforms": platforms,
+            "platform_supported": platform_supported,
+            "remote_available": remote_available,
+            "manifest_url": manifest_url,
+            "artifact_sha256": artifact_sha256,
+            "registry_source": registry_source,
+            "can_upgrade": has_update || (rec.is_some_and(|r| r.install_method == "manifest_url" && !r.source_url.trim().is_empty())),
+        }));
+    }
+
+    api_ok(json!({
+        "edition": HEXGATE_EDITION_TAG,
+        "host": host,
+        "store_urls": store_urls,
+        "default_store_url": DEFAULT_HEXGATE_PLUGIN_REGISTRY_URL,
+        "errors": errors,
+        "plugins": items,
+        "data": items,
+    }))
+}
+
+async fn get_plugin_store_sources(_auth: AdminAuth, State(state): State<AppState>) -> Response {
+    let cfg = state.config.read().clone();
+    api_ok(json!({
+        "store_urls": cfg.plugins.store_urls,
+        "effective_store_urls": effective_store_urls(&cfg),
+        "default_store_url": DEFAULT_HEXGATE_PLUGIN_REGISTRY_URL,
+        "max_sources": MAX_PLUGIN_STORE_SOURCES,
+    }))
+}
+
+async fn update_plugin_store_sources(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(body): Json<UpdateStoreSourcesBody>,
+) -> Response {
+    let mut normalized: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in body.urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = match normalize_store_source_url(trimmed) {
+            Ok(u) => u,
+            Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
+        };
+        if seen.insert(norm.clone()) {
+            normalized.push(norm);
+        }
+    }
+    if normalized.len() > MAX_PLUGIN_STORE_SOURCES {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("插件商店来源数量不能超过 {MAX_PLUGIN_STORE_SOURCES} 个"),
+        );
+    }
+
+    let mut next = state.config.read().clone();
+    next.plugins.store_urls = normalized.clone();
+    if let Err(e) = state.save_config(next.clone()) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    PLUGIN_STORE_CACHE.clear();
+    state.emit_topic_event(
+        "plugins",
+        json!({
+            "scope": "plugin_store_sources",
+            "action": "updated",
+        }),
+    );
+
+    api_ok(json!({
+        "ok": true,
+        "store_urls": next.plugins.store_urls,
+        "effective_store_urls": effective_store_urls(&next),
+        "default_store_url": DEFAULT_HEXGATE_PLUGIN_REGISTRY_URL,
+    }))
+}
+
+async fn install_catalog_or_store_package(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<InstallPackageByIdBody>>,
+) -> Response {
+    let plugin_id = normalize_plugin_type(&id);
+    if plugin_id.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let cfg = state.config.read().clone();
+    let host_info = state.plugin_installer.host_info();
+    let has_catalog = find_builtin_manifest(&plugin_id).is_some();
+
+    let explicit_url = req
+        .manifest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if is_core_builtin_plugin(&plugin_id) && explicit_url.is_none() {
+        persist_plugin_installed_marker(&state, &plugin_id);
+        let _ = state.sync_runtime_from_config();
+        return api_ok(json!({
+            "ok": true,
+            "id": plugin_id,
+            "install_mode": "builtin",
+            "installed": true,
+        }));
+    }
+
+    let mut target_url = explicit_url.clone();
+    let mut target_sha256 = req
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if target_url.is_none() && !req.prefer_embedded && host_info.install_enabled {
+        let (_urls, registries, _errors) = fetch_store_registries(&state, &cfg, false).await;
+        'outer: for (_reg_url, reg) in registries {
+            for entry in reg.plugins {
+                if normalize_plugin_id(&entry.id) == plugin_id {
+                    if !is_edition_compatible(&entry.compatible_editions) {
+                        return api_err(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "插件「{plugin_id}」不兼容当前 Hexgate 版本（要求：{}）",
+                                entry.compatible_editions.join(", ")
+                            ),
+                        );
+                    }
+                    if !entry.manifest_url.trim().is_empty() {
+                        target_url = Some(entry.manifest_url.clone());
+                        if target_sha256.is_none() && !entry.artifact_sha256.trim().is_empty() {
+                            target_sha256 = Some(entry.artifact_sha256.clone());
+                        }
+                    }
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    if let Some(url) = target_url
+        && host_info.install_enabled
+    {
+        let sys_proxy = cfg.system.proxy.trim().to_owned();
+        let (use_proxy, proxy_url) = match req.use_proxy {
+            Some(v) => resolve_package_proxy_opts(&state, Some(v)),
+            None => (!sys_proxy.is_empty(), (!sys_proxy.is_empty()).then_some(sys_proxy)),
+        };
+        match state
+            .plugin_installer
+            .install_from_url(InstallUrlRequest {
+                url,
+                plugin_id: Some(plugin_id.clone()),
+                sha256: target_sha256,
+                auth_header: None,
+                use_proxy,
+                proxy_url,
+                allow_overwrite: req.allow_overwrite.unwrap_or(true),
+            })
+            .await
+        {
+            Ok(res) => {
+                persist_plugin_installed_marker(&state, &res.package.id);
+                let _ = state.sync_runtime_from_config();
+                state.emit_topic_event(
+                    "plugins",
+                    json!({
+                        "scope": "plugin_packages",
+                        "plugin_id": res.package.id,
+                        "action": "installed",
+                    }),
+                );
+                return api_ok(json!({
+                    "ok": true,
+                    "id": res.package.id,
+                    "install_mode": "external",
+                    "installed": true,
+                    "replaced": res.replaced,
+                    "started": res.package.running,
+                    "previous_version": res.previous_version,
+                    "package": res.package,
+                }));
+            }
+            Err(err) => {
+                if has_catalog && explicit_url.is_none() {
+                    persist_plugin_installed_marker(&state, &plugin_id);
+                    let _ = state.sync_runtime_from_config();
+                    state.emit_topic_event(
+                        "plugins",
+                        json!({
+                            "scope": "plugin_packages",
+                            "plugin_id": plugin_id,
+                            "action": "installed",
+                        }),
+                    );
+                    return api_ok(json!({
+                        "ok": true,
+                        "id": plugin_id,
+                        "install_mode": "embedded_catalog",
+                        "installed": true,
+                        "fallback_reason": err.to_string(),
+                    }));
+                }
+                return map_install_error_response(err);
+            }
+        }
+    }
+
+    if has_catalog {
+        persist_plugin_installed_marker(&state, &plugin_id);
+        let _ = state.sync_runtime_from_config();
+        state.emit_topic_event(
+            "plugins",
+            json!({
+                "scope": "plugin_packages",
+                "plugin_id": plugin_id,
+                "action": "installed",
+            }),
+        );
+        return api_ok(json!({
+            "ok": true,
+            "id": plugin_id,
+            "install_mode": "embedded_catalog",
+            "installed": true,
+        }));
+    }
+
+    api_err(
+        StatusCode::NOT_FOUND,
+        format!("未在插件商店或内置目录中找到插件: {plugin_id}"),
+    )
+}
+
+async fn set_plugin_package_enabled(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SetPackageEnabledBody>,
+) -> Response {
+    let plugin_id = normalize_plugin_type(&id);
+    if plugin_id.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "插件 ID 不能为空");
+    }
+
+    let slots = state.plugin_host.discover_binary_slots();
+    let records = state.plugin_installer.list_installed_records();
+    let has_ext = slots.contains_key(&plugin_id)
+        || records.contains_key(&plugin_id)
+        || state.plugin_host.get_running_plugin(&plugin_id).is_some();
+    let has_catalog = find_builtin_manifest(&plugin_id).is_some();
+    if !has_ext && !has_catalog {
+        return api_err(StatusCode::NOT_FOUND, format!("未找到插件: {plugin_id}"));
+    }
+
+    let old_cfg = state.config.read().clone();
+    if !old_cfg.is_plugin_installed(&plugin_id, has_ext) {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("插件「{plugin_id}」尚未安装，请先在插件商店安装"),
+        );
+    }
+
+    let (total_count, active_count) = old_cfg.count_plugin_configurations(&plugin_id);
+    if body.enabled && total_count == 0 {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("插件「{plugin_id}」尚未完成配置，请先添加实例并保存配置后再启用"),
+        );
+    }
+
+    let mut next = old_cfg.clone();
+    next.plugins.set_plugin_disabled(&plugin_id, !body.enabled);
+    if body.enabled && plugin_id != "115" && active_count == 0 {
+        for inst in &mut next.plugins.instances {
+            if normalize_plugin_type(&inst.plugin_type) == plugin_id {
+                inst.enabled = true;
+            }
+        }
+    }
+
+    if let Err(e) = state.save_config(next.clone()) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    if !body.enabled && has_ext {
+        let _ = state.plugin_host.stop_plugin(&plugin_id).await;
+    }
+    state.after_config_saved(&old_cfg, &next).await;
+    let _ = state.sync_runtime_from_config();
+
+    let (new_total, new_active) = next.count_plugin_configurations(&plugin_id);
+    let effective_enabled = next.is_plugin_enabled(&plugin_id, has_ext);
+    state.emit_topic_event(
+        "plugins",
+        json!({
+            "scope": "plugin_packages",
+            "plugin_id": plugin_id,
+            "action": if effective_enabled { "enabled" } else { "disabled" },
+        }),
+    );
+
+    api_ok(json!({
+        "ok": true,
+        "id": plugin_id,
+        "enabled": effective_enabled,
+        "configured": new_total > 0,
+        "instance_count": new_total,
+        "active_instance_count": new_active,
     }))
 }
 
@@ -9407,6 +10459,7 @@ async fn install_package_upload(
         .await
     {
         Ok(res) => {
+            persist_plugin_installed_marker(&state, &res.package.id);
             let _ = state.sync_runtime_from_config();
             state.emit_topic_event(
                 "plugins",
@@ -9458,6 +10511,7 @@ async fn install_package_url(
         .await
     {
         Ok(res) => {
+            persist_plugin_installed_marker(&state, &res.package.id);
             let _ = state.sync_runtime_from_config();
             state.emit_topic_event(
                 "plugins",
@@ -9567,19 +10621,67 @@ async fn uninstall_package(
     let delete_instances = parse_loose_bool(&q.delete_instances);
     let delete_state = parse_loose_bool(&q.delete_state);
 
-    let res = match state
-        .plugin_installer
-        .uninstall_plugin(&plugin_id, delete_state)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return map_hex_error_response(e),
-    };
+    let is_core = is_core_builtin_plugin(&plugin_id);
+    let slots = state.plugin_host.discover_binary_slots();
+    let records = state.plugin_installer.list_installed_records();
+    let has_ext = slots.get(&plugin_id).is_some_and(|s| s.removable)
+        || records.contains_key(&plugin_id);
+    let has_catalog = find_builtin_manifest(&plugin_id).is_some();
+
+    if is_core && !has_ext {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("核心内置插件「{plugin_id}」不可卸载"),
+        );
+    }
+
+    let mut fallback_builtin = false;
+    let mut removed_state = false;
+
+    if has_ext {
+        match state
+            .plugin_installer
+            .uninstall_plugin(&plugin_id, delete_state)
+            .await
+        {
+            Ok(r) => {
+                fallback_builtin = is_core;
+                removed_state = r.removed_state;
+            }
+            Err(e) => return map_hex_error_response(e),
+        }
+    } else if !has_catalog {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            format!("未找到可卸载的插件「{plugin_id}」"),
+        );
+    } else {
+        let cfg_now = state.config.read().clone();
+        if !cfg_now.is_plugin_installed(&plugin_id, false) {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("插件「{plugin_id}」尚未安装"),
+            );
+        }
+        if delete_state {
+            let state_target = state.plugin_host.state_dir().join(&plugin_id);
+            if state_target.exists() && std::fs::remove_dir_all(&state_target).is_ok() {
+                removed_state = true;
+            }
+        }
+    }
 
     let mut deleted_instance_count = 0usize;
+    let old_cfg = state.config.read().clone();
+    let mut next = old_cfg.clone();
+    let mut config_changed = false;
+
+    if !is_core {
+        next.plugins.mark_plugin_uninstalled(&plugin_id);
+        config_changed = true;
+    }
+
     if delete_instances {
-        let old_cfg = state.config.read().clone();
-        let mut next = old_cfg.clone();
         let mut removed_ids: Vec<String> = Vec::new();
         next.plugins.instances.retain(|inst| {
             if normalize_plugin_type(&inst.plugin_type) == plugin_id {
@@ -9594,10 +10696,12 @@ async fn uninstall_package(
             next.subscription
                 .source_order
                 .retain(|sid| !removed_ids.iter().any(|r| r.eq_ignore_ascii_case(sid)));
-            if state.save_config(next.clone()).is_ok() {
-                state.after_config_saved(&old_cfg, &next).await;
-            }
+            config_changed = true;
         }
+    }
+
+    if config_changed && state.save_config(next.clone()).is_ok() {
+        state.after_config_saved(&old_cfg, &next).await;
     }
 
     let _ = state.sync_runtime_from_config();
@@ -9611,10 +10715,10 @@ async fn uninstall_package(
     );
 
     api_ok(json!({
-        "ok": res.ok,
-        "deleted_id": res.deleted_id,
-        "fallback_builtin": res.fallback_builtin,
-        "removed_state": res.removed_state,
+        "ok": true,
+        "deleted_id": plugin_id,
+        "fallback_builtin": fallback_builtin,
+        "removed_state": removed_state,
         "deleted_instance_count": deleted_instance_count,
     }))
 }
@@ -11103,7 +12207,8 @@ mod tests {
     async fn packages_readiness_and_action_parity_for_tg_pt_115_and_dian115() {
         let (_dir, state, app, tok) = test_app_and_token().await;
 
-        // 1. Plugin packages readiness: all built-in plugins ready & running with real host mode
+        // 1. Plugin packages readiness: 3 core built-ins installed by default (enabled on config),
+        //    remaining catalog plugins available on demand via Plugin Store.
         let (st_pkg, _, body_pkg) = send_req(&app, "GET", "/api/plugins/packages", Some(&tok), None).await;
         assert_eq!(st_pkg, StatusCode::OK);
         let pkg_json: Value = serde_json::from_str(&body_pkg).unwrap();
@@ -11112,15 +12217,39 @@ mod tests {
         } else {
             "builtin_static"
         };
+        assert_eq!(pkg_json["edition"], "hexgate");
         assert_eq!(pkg_json["host"]["mode"], expected_mode);
         let pkgs = pkg_json["packages"].as_array().unwrap();
-        assert!(pkgs.len() >= 14, "expected >= 14 builtin packages, got {}", pkgs.len());
+        assert!(pkgs.len() >= 14, "expected >= 14 catalog packages, got {}", pkgs.len());
+        let installed_core_ids: Vec<&str> = pkgs
+            .iter()
+            .filter(|p| p["installed"] == true)
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(installed_core_ids.len(), 3, "only 3 core built-ins should be installed by default: {installed_core_ids:?}");
+        for expected_core in ["115", "tg", "qbittorrent"] {
+            assert!(
+                installed_core_ids.contains(&expected_core),
+                "missing default core builtin {expected_core} in {installed_core_ids:?}"
+            );
+        }
         for p in pkgs {
             assert_eq!(p["host"], expected_mode);
-            assert_eq!(p["source"], "builtin");
-            assert_eq!(p["running"], true);
-            assert_eq!(p["ready"], true);
-            assert_eq!(p["installed"], true);
+            let id = p["id"].as_str().unwrap_or("");
+            if matches!(id, "115" | "tg" | "qbittorrent") {
+                assert_eq!(p["source"], "builtin");
+                assert_eq!(p["core"], true);
+                assert_eq!(p["builtin"], true);
+                assert_eq!(p["installed"], true);
+                assert_eq!(p["enabled"], false);
+                assert_eq!(p["status"], "unconfigured");
+            } else {
+                assert_eq!(p["source"], "store");
+                assert_eq!(p["core"], false);
+                assert_eq!(p["builtin"], false);
+                assert_eq!(p["installed"], false);
+                assert_eq!(p["status"], "not_installed");
+            }
             assert!(!p["version"].as_str().unwrap_or("").is_empty());
             assert!(!p["category"].as_str().unwrap_or("").is_empty());
             assert!(p["manifest"].is_object());
@@ -11390,7 +12519,14 @@ mod tests {
     async fn tg_manifest_exposes_all_go_fields_presets_and_omits_settings_schema() {
         let (_dir, _state, app, tok) = test_app_and_token().await;
 
-        let (st, _, body) = send_req(&app, "GET", "/api/plugins", Some(&tok), None).await;
+        let (st, _, body) = send_req(
+            &app,
+            "GET",
+            "/api/plugins?include_uninstalled=true",
+            Some(&tok),
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "body={body}");
         let val: Value = serde_json::from_str(&body).unwrap();
         let plugins = val["plugins"].as_array().unwrap();
@@ -16808,5 +17944,244 @@ srv.serve_forever()
         );
 
         state.plugin_host.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn plugin_library_lifecycle_store_and_sources() {
+        let (_dir, _state, app, tok) = test_app_and_token().await;
+
+        // 1. Default GET /api/plugins returns only the 3 core built-in plugins
+        let (st_list, _, body_list) = send_req(&app, "GET", "/api/plugins", Some(&tok), None).await;
+        assert_eq!(st_list, StatusCode::OK, "body={body_list}");
+        let list_json: Value = serde_json::from_str(&body_list).unwrap();
+        let listed_ids: Vec<&str> = list_json["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(listed_ids.len(), 3, "listed_ids={listed_ids:?}");
+        for core_id in ["115", "tg", "qbittorrent"] {
+            assert!(listed_ids.contains(&core_id));
+        }
+
+        // include_uninstalled=true exposes full catalog
+        let (st_all, _, body_all) = send_req(
+            &app,
+            "GET",
+            "/api/plugins?include_uninstalled=true",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_all, StatusCode::OK);
+        let all_json: Value = serde_json::from_str(&body_all).unwrap();
+        assert!(all_json["plugins"].as_array().unwrap().len() >= 14);
+
+        // 2. Core built-ins cannot be uninstalled
+        let (st_del_core, _, body_del_core) = send_req(
+            &app,
+            "DELETE",
+            "/api/plugins/packages/115",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_del_core, StatusCode::BAD_REQUEST, "body={body_del_core}");
+
+        // 3. Install optional catalog plugin (webdav) -> installed but unconfigured (enabled=false)
+        let (st_inst, _, body_inst) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/packages/webdav/install",
+            Some(&tok),
+            Some(json!({ "prefer_embedded": true })),
+        )
+        .await;
+        assert_eq!(st_inst, StatusCode::OK, "body={body_inst}");
+        let inst_json: Value = serde_json::from_str(&body_inst).unwrap();
+        assert_eq!(inst_json["installed"], true);
+        assert_eq!(inst_json["install_mode"], "embedded_catalog");
+
+        // Enabling before configuring must be rejected
+        let (st_en_fail, _, body_en_fail) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/packages/webdav/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st_en_fail, StatusCode::BAD_REQUEST, "body={body_en_fail}");
+
+        // Adding a configured webdav instance automatically activates it
+        let (st_add, _, body_add) = send_req(
+            &app,
+            "POST",
+            "/api/plugins/webdav/instances",
+            Some(&tok),
+            Some(json!({
+                "id": "wd-1",
+                "name": "My WebDAV",
+                "category": "storage",
+                "plugin_type": "webdav",
+                "enabled": true,
+                "base_url": "https://dav.example.com"
+            })),
+        )
+        .await;
+        assert_eq!(st_add, StatusCode::OK, "body={body_add}");
+
+        // Disable webdav via package toggle
+        let (st_dis, _, body_dis) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/packages/webdav/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+        assert_eq!(st_dis, StatusCode::OK, "body={body_dis}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body_dis).unwrap()["enabled"],
+            false
+        );
+
+        // Re-enable webdav via package toggle
+        let (st_en_ok, _, body_en_ok) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/packages/webdav/enabled",
+            Some(&tok),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+        assert_eq!(st_en_ok, StatusCode::OK, "body={body_en_ok}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body_en_ok).unwrap()["enabled"],
+            true
+        );
+
+        // Uninstall optional webdav plugin (preserving dormant instance) moves it back to store
+        let (st_uninst, _, body_uninst) = send_req(
+            &app,
+            "DELETE",
+            "/api/plugins/packages/webdav?delete_instances=true",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_uninst, StatusCode::OK, "body={body_uninst}");
+        let uninst_json: Value = serde_json::from_str(&body_uninst).unwrap();
+        assert_eq!(uninst_json["ok"], true);
+        assert_eq!(uninst_json["fallback_builtin"], false);
+        assert_eq!(uninst_json["deleted_instance_count"], 1);
+
+        // 4. Store sources normalization & remote Lux-plugins unified index integration
+        let (mock_base, _) = spawn_mock_http(|_m, path, _b| {
+            if path == "/index.json" {
+                let body = json!({
+                    "formatVersion": 2,
+                    "name": "Mock Lux-plugins",
+                    "plugins": [
+                        {
+                            "id": "org.hexgate.hdhaven",
+                            "name": "HDHaven 资源源",
+                            "type": "vfs_source",
+                            "version": "1.2.3",
+                            "description": "HDHaven 插件源",
+                            "compatibleEditions": ["lux-hexgate"],
+                            "manifestUrl": "/hexgate/hdhaven/manifest.json",
+                            "packages": [
+                                { "os": "linux", "arch": "x86_64", "url": "/hdhaven-amd64.zip", "sha256": "abc" }
+                            ]
+                        },
+                        {
+                            "id": "org.hexgate.pro_only",
+                            "name": "Pro Only Source",
+                            "type": "vfs_source",
+                            "version": "0.1.0",
+                            "description": "Not for standard hexgate",
+                            "compatibleEditions": ["lux-enterprise-only"],
+                            "manifestUrl": "/hexgate/pro_only/manifest.json"
+                        },
+                        {
+                            "id": "org.lux.danmu",
+                            "name": "Lux Danmu",
+                            "type": "danmu",
+                            "version": "2.0.0",
+                            "description": "Non-VFS Lux plugin"
+                        }
+                    ]
+                });
+                (200, "application/json", body.to_string())
+            } else {
+                (404, "text/plain", "not found".into())
+            }
+        })
+        .await;
+
+        // Invalid HTTP remote URL rejected; local 127.0.0.1 accepted
+        let (st_bad_src, _, _) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/store/sources",
+            Some(&tok),
+            Some(json!({ "urls": ["http://example.com/index.json"] })),
+        )
+        .await;
+        assert_eq!(st_bad_src, StatusCode::BAD_REQUEST);
+
+        let mock_index_url = format!("{mock_base}/index.json");
+        let (st_set_src, _, body_set_src) = send_req(
+            &app,
+            "PUT",
+            "/api/plugins/store/sources",
+            Some(&tok),
+            Some(json!({ "urls": [mock_index_url] })),
+        )
+        .await;
+        assert_eq!(st_set_src, StatusCode::OK, "body={body_set_src}");
+
+        let (st_store, _, body_store) = send_req(
+            &app,
+            "GET",
+            "/api/plugins/store?refresh=1",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(st_store, StatusCode::OK, "body={body_store}");
+        let store_json: Value = serde_json::from_str(&body_store).unwrap();
+        assert_eq!(store_json["edition"], "hexgate");
+        assert!(store_json["errors"].as_array().unwrap().is_empty());
+        let store_plugins = store_json["plugins"].as_array().unwrap();
+
+        let hdhaven = store_plugins
+            .iter()
+            .find(|p| p["id"] == "hdhaven")
+            .expect("hdhaven should be present from unified Lux-plugins index");
+        assert_eq!(hdhaven["category"], "source");
+        assert_eq!(hdhaven["compatible"], true);
+        assert_eq!(hdhaven["remote_available"], true);
+        assert_eq!(hdhaven["installed"], false);
+
+        let pro_only = store_plugins
+            .iter()
+            .find(|p| p["id"] == "pro_only")
+            .expect("pro_only should be listed with compatible=false");
+        assert_eq!(pro_only["compatible"], false);
+
+        // Non-VFS Lux plugin (org.lux.danmu) must be filtered out
+        assert!(
+            !store_plugins.iter().any(|p| p["id"] == "org.lux.danmu" || p["id"] == "danmu"),
+            "non-VFS Lux plugins should not appear in Hexgate store"
+        );
+
+        // GitHub shorthand normalization check
+        assert_eq!(
+            normalize_store_source_url("https://github.com/Qoo-330ml/Lux-plugins").unwrap(),
+            "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/index.json"
+        );
     }
 }

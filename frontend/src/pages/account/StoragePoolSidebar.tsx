@@ -1,4 +1,5 @@
-import { Loader2, Plus } from "lucide-react"
+import { Loader2, Plus, Store } from "lucide-react"
+import { useNavigate } from "react-router-dom"
 import { Button } from "@/components/ui/button"
 import { normalizePluginType, type PluginDescriptor, type PluginInstance, type PluginManifest } from "@/lib/config"
 import { getDriverBadgeColor, getDriverShort } from "./storagePoolUtils"
@@ -22,6 +23,7 @@ export default function StoragePoolSidebar({
   runningDrivers,
   onAddInstance,
 }: StoragePoolSidebarProps) {
+  const navigate = useNavigate()
   const enabledInstances = instances.filter(i => i.enabled)
   const lbCount = enabledInstances.filter(i => Boolean(i.host_policy?.load_balance_enabled)).length
   const rateLimitedCount = enabledInstances.filter(
@@ -95,7 +97,7 @@ export default function StoragePoolSidebar({
         </div>
         {availablePlugins.length === 0 ? (
           <p className="py-3 text-center text-xs text-muted-foreground">
-            {loadingPlugins ? "正在扫描存储插件..." : "暂无可用外部存储插件"}
+            {loadingPlugins ? "正在扫描存储插件..." : "暂未安装扩展网盘存储驱动，可前往插件商店按需安装"}
           </p>
         ) : (
           <div className="space-y-1.5">
@@ -137,6 +139,16 @@ export default function StoragePoolSidebar({
             })}
           </div>
         )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mt-2.5 h-7 w-full gap-1.5 text-xs"
+          onClick={() => navigate("/settings/extensions?tab=packages&view=store&category=storage")}
+        >
+          <Store className="h-3.5 w-3.5" />
+          前往插件商店安装更多网盘
+        </Button>
       </div>
     </aside>
   )

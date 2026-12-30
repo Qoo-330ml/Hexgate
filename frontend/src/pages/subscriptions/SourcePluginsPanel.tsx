@@ -1,5 +1,6 @@
 import { type ReactNode, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { ChevronRight, HeartPulse, Plus, SlidersHorizontal } from "lucide-react"
+import { useNavigate } from "react-router-dom"
+import { ChevronRight, HeartPulse, Plus, SlidersHorizontal, Store } from "lucide-react"
 import { apiFetch } from "@/lib/utils"
 import { getErrorMessage } from "@/lib/config"
 import { useToast } from "@/lib/toast"
@@ -88,6 +89,7 @@ export default function SourcePluginsPanel({
   onChanged,
   onTotalCountChange,
 }: Props) {
+  const navigate = useNavigate()
   const { toast } = useToast()
   const [plugins, setPlugins] = useState<PluginDescriptor[]>(() => sourcePanelCache.plugins)
   const [instances, setInstances] = useState<PluginInstance[]>(() => sourcePanelCache.instances)
@@ -790,93 +792,114 @@ export default function SourcePluginsPanel({
             </div>
 
             {/* Group 3: BT 与 PT 站点 */}
-            <div className="space-y-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                BT 与 PT 站点
-              </div>
-              <div className="grid gap-2.5 sm:grid-cols-2">
-                {animePlugin && (
-                  <button
-                    type="button"
-                    onClick={() => openCreateModal(animePlugin)}
-                    className="group flex items-start gap-3 rounded-xl border border-border bg-card p-3.5 text-left transition-all hover:border-primary hover:bg-primary/5 cursor-pointer"
-                  >
-                    <SourceIcon type="anime" lowPriority />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-[13px] font-semibold text-foreground">
-                          {sourceTypeMeta("anime").label}
-                        </span>
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
+            {(animePlugin || ptPlugin) && (
+              <div className="space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  BT 与 PT 站点
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {animePlugin && (
+                    <button
+                      type="button"
+                      onClick={() => openCreateModal(animePlugin)}
+                      className="group flex items-start gap-3 rounded-xl border border-border bg-card p-3.5 text-left transition-all hover:border-primary hover:bg-primary/5 cursor-pointer"
+                    >
+                      <SourceIcon type="anime" lowPriority />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-[13px] font-semibold text-foreground">
+                            {sourceTypeMeta("anime").label}
+                          </span>
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
+                        </div>
+                        <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">
+                          {sourceTypeMeta("anime").desc}
+                        </p>
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <span className={`h-1.5 w-1.5 rounded-full ${animePlugin.running ? "bg-emerald-500" : "bg-amber-500"}`} />
+                          <span className="text-[10px] text-muted-foreground">
+                            {animePlugin.running ? `v${animePlugin.manifest.version || "1.0.0"}` : "待配置"}
+                          </span>
+                        </div>
                       </div>
-                      <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">
-                        {sourceTypeMeta("anime").desc}
-                      </p>
-                      <div className="mt-2 flex items-center gap-1.5">
-                        <span className={`h-1.5 w-1.5 rounded-full ${animePlugin.running ? "bg-emerald-500" : "bg-amber-500"}`} />
-                        <span className="text-[10px] text-muted-foreground">
-                          {animePlugin.running ? `v${animePlugin.manifest.version || "1.0.0"}` : "待启动"}
-                        </span>
-                      </div>
-                    </div>
-                  </button>
-                )}
+                    </button>
+                  )}
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAddPickerOpen(false)
-                    setPtCatalogOpen(true)
-                  }}
-                  className="group flex items-start gap-3 rounded-xl border border-border bg-card p-3.5 text-left transition-all hover:border-primary hover:bg-primary/5 cursor-pointer"
-                >
-                  <SourceIcon type="pt" lowPriority />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[13px] font-semibold text-foreground">{ptMeta.label}</span>
-                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">
-                      {ptMeta.desc}
-                    </p>
-                    <div className="mt-2 flex items-center gap-1.5">
-                      <span className={`h-1.5 w-1.5 rounded-full ${ptPlugin?.running ? "bg-emerald-500" : "bg-indigo-500/70"}`} />
-                      <span className="text-[10px] text-muted-foreground">
-                        内置 {ptState.sites.length || 28} 站 · 已接入 {ptInstances.length} 站
-                      </span>
-                    </div>
-                  </div>
-                </button>
+                  {ptPlugin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddPickerOpen(false)
+                        setPtCatalogOpen(true)
+                      }}
+                      className="group flex items-start gap-3 rounded-xl border border-border bg-card p-3.5 text-left transition-all hover:border-primary hover:bg-primary/5 cursor-pointer"
+                    >
+                      <SourceIcon type="pt" lowPriority />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-[13px] font-semibold text-foreground">{ptMeta.label}</span>
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
+                        </div>
+                        <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">
+                          {ptMeta.desc}
+                        </p>
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <span className={`h-1.5 w-1.5 rounded-full ${ptPlugin?.running ? "bg-emerald-500" : "bg-indigo-500/70"}`} />
+                          <span className="text-[10px] text-muted-foreground">
+                            内置 {ptState.sites.length || 28} 站 · 已接入 {ptInstances.length} 站
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           <DialogFooter className="flex-wrap items-center justify-between gap-2 sm:justify-between">
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
-                variant="ghost"
+                variant="outline"
                 size="sm"
-                className="h-8 text-xs text-muted-foreground hover:text-foreground"
+                className="h-8 gap-1 text-xs"
                 onClick={() => {
                   setAddPickerOpen(false)
-                  openPTPolicyDrawer("cookiecloud")
+                  navigate("/settings/extensions?tab=packages&view=store&category=source")
                 }}
               >
-                CookieCloud 批量同步
+                <Store className="h-3.5 w-3.5" />
+                从插件商店安装更多源
               </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-8 text-xs text-muted-foreground hover:text-foreground"
-                onClick={() => {
-                  setAddPickerOpen(false)
-                  setCustomAdapterOpen(true)
-                }}
-              >
-                自定义 PT 脚本
-              </Button>
+              {ptPlugin && (
+                <>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 text-xs text-muted-foreground hover:text-foreground"
+                    onClick={() => {
+                      setAddPickerOpen(false)
+                      openPTPolicyDrawer("cookiecloud")
+                    }}
+                  >
+                    CookieCloud 批量同步
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 text-xs text-muted-foreground hover:text-foreground"
+                    onClick={() => {
+                      setAddPickerOpen(false)
+                      setCustomAdapterOpen(true)
+                    }}
+                  >
+                    自定义 PT 脚本
+                  </Button>
+                </>
+              )}
             </div>
             <Button variant="outline" onClick={() => setAddPickerOpen(false)}>取消</Button>
           </DialogFooter>

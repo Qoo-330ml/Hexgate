@@ -193,6 +193,8 @@ export interface PluginManifest {
   display_name: string
   version: string
   api_version: string
+  description?: string
+  compatible_editions?: string[]
   capabilities: string[]
   config_schema?: { fields: PluginSchemaField[] }
   settings_schema?: PluginSettingsSchema
@@ -206,6 +208,10 @@ export interface PluginManifest {
 export interface PluginDescriptor {
   id: string
   running: boolean
+  installed?: boolean
+  enabled?: boolean
+  configured?: boolean
+  status?: string
   socket_path?: string
   binary_path?: string
   source?: string

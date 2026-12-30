@@ -129,10 +129,10 @@ const CATEGORIES: SettingsCategory[] = [
   },
   {
     id: "extensions",
-    label: "订阅源与插件",
-    subtitle: "导航模块显隐、资源源顺位、HexPool 与外置插件包",
+    label: "订阅源与插件库",
+    subtitle: "导航模块显隐、资源源顺位、HexPool 与插件库/商店",
     icon: Puzzle,
-    keywords: "source plugin pansou tg pt anime mikan nyaa dmhy 动漫 hexpool 协作 插件 订阅源 模块 排序 优先级 上传 链接 安装",
+    keywords: "source plugin store pansou tg pt anime mikan nyaa dmhy 动漫 hexpool 协作 插件 插件库 插件商店 订阅源 模块 排序 优先级 上传 链接 安装",
   },
 ]
 
@@ -151,7 +151,7 @@ const SEARCH_SHORTCUTS: SettingsSearchShortcut[] = [
   { label: "下载器实例与硬链规则（qB / TR）", desc: "下载器 · 实例与硬链", icon: Download, targetPath: "/downloaders?tab=config", keywords: "downloader qbittorrent transmission 下载器 硬链 实例" },
   { label: "Bark / 企微 / SMTP / Webhook 通知", desc: "全局系统 · 通知通道", icon: Bell, targetPath: "/settings/notify", keywords: "notify bark wechat 企微 smtp 邮件 serverchan webhook 推送" },
   { label: "资源订阅源与 HexPool 协作", desc: "全局系统 · 订阅源与插件", icon: Puzzle, targetPath: "/settings/extensions?tab=sources", keywords: "source pansou tg pt anime mikan nyaa hexpool 订阅源 协作 秒传" },
-  { label: "外置插件包上传与链接安装", desc: "全局系统 · 订阅源与插件", icon: Puzzle, targetPath: "/settings/extensions?tab=packages", keywords: "plugin package 插件 外置 上传 安装" },
+  { label: "插件库、插件商店与外置包安装", desc: "全局系统 · 订阅源与插件库", icon: Puzzle, targetPath: "/settings/extensions?tab=packages", keywords: "plugin package store 插件 插件库 插件商店 外置 上传 安装" },
 ]
 
 function resolveSectionId(raw?: string): { id: SettingsSectionId; explicit: boolean; openHexPool?: boolean } {
@@ -232,8 +232,8 @@ function ExtensionsSettingsCombined({ initialOpenHexPool = false }: { initialOpe
           value: "packages",
           label: (
             <>
-              <span className="sm:hidden">插件包{packageCount !== null ? ` (${packageCount})` : ""}</span>
-              <span className="hidden sm:inline">{packageCount !== null ? `插件包管理 (${packageCount})` : "插件包管理"}</span>
+              <span className="sm:hidden">插件库{packageCount !== null ? ` (${packageCount})` : ""}</span>
+              <span className="hidden sm:inline">{packageCount !== null ? `插件库 (${packageCount})` : "插件库"}</span>
             </>
           ),
         },

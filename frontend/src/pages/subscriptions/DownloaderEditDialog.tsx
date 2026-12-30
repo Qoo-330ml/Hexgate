@@ -1,4 +1,5 @@
-import { FolderSearch } from "lucide-react"
+import { FolderSearch, Store } from "lucide-react"
+import { useNavigate } from "react-router-dom"
 import PluginSchemaForm from "@/components/PluginSchemaForm"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -27,6 +28,7 @@ export function DownloaderPickerDialog({
   onOpenChange: (open: boolean) => void
   onSelectPlugin: (desc: PluginDescriptor) => void
 }) {
+  const navigate = useNavigate()
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">
@@ -69,7 +71,20 @@ export function DownloaderPickerDialog({
             )
           })}
         </div>
-        <DialogFooter>
+        <DialogFooter className="flex-wrap items-center justify-between gap-2 sm:justify-between">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="gap-1.5 text-xs"
+            onClick={() => {
+              onOpenChange(false)
+              navigate("/settings/extensions?tab=packages&view=store&category=downloader")
+            }}
+          >
+            <Store className="h-3.5 w-3.5" />
+            从插件商店安装更多下载器
+          </Button>
           <Button variant="outline" onClick={() => onOpenChange(false)}>取消</Button>
         </DialogFooter>
       </DialogContent>
