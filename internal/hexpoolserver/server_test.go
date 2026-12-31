@@ -214,6 +214,16 @@ func TestGatewayWSChallengeFailoverPruningAndNoLeak(t *testing.T) {
 			t.Fatalf("upsert failed: %d %s", resp.StatusCode, string(data))
 		}
 	}
+	// Requester must have at least 1 uploaded resource to be eligible for challenge assistance.
+	if resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{{
+			SHA1:     "9999999999999999999999999999999999999999",
+			FileSize: 65536,
+			FileName: "Requester-Seed.mkv",
+		}},
+	}, map[string]string{"Authorization": "Bearer " + nodeC.NodeToken}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("requester seed upsert failed: %d %s", resp.StatusCode, string(data))
+	}
 
 	// Connect WS for nodeA (returns HOLDER_FILE_MISSING) and nodeB (returns valid sign_val)
 	wsA := dialWS(t, ts.URL, nodeA.NodeToken)
@@ -393,6 +403,13 @@ func TestGatewayWebhookHMACFallback(t *testing.T) {
 			FileName: "Sample.mkv",
 		}},
 	}, map[string]string{"Authorization": "Bearer " + holder.NodeToken})
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{{
+			SHA1:     "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+			FileSize: 65536,
+			FileName: "Requester-Contribution.mkv",
+		}},
+	}, map[string]string{"Authorization": "Bearer " + reqNode.NodeToken})
 
 	// Holder has NO WS connection, so gateway falls back to HMAC-signed Webhook callback.
 	_, chData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
@@ -443,11 +460,17 @@ func TestGatewayChallengePrunesOrphanResource(t *testing.T) {
 	requester := register("Requester")
 
 	shaOrphan := "1111111111111111111111111111111111111111"
+	shaSeed := "2222222222222222222222222222222222222222"
 	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
 		Items: []hexpoolproto.ResourceMetadata{
 			{SHA1: shaOrphan, FileSize: 1000, FileName: "Deleted.mkv"},
 		},
 	}, map[string]string{"Authorization": "Bearer " + holder.NodeToken})
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{
+			{SHA1: shaSeed, FileSize: 2000, FileName: "Requester-Seed.mkv"},
+		},
+	}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
 
 	ws := dialWS(t, ts.URL, holder.NodeToken)
 	defer ws.Close()
@@ -482,13 +505,18 @@ func TestGatewayChallengePrunesOrphanResource(t *testing.T) {
 	}
 
 	// Resource with zero remaining holders must be completely removed from gateway index.
-	_, listData := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/v1/resources?page=1&page_size=20", nil, map[string]string{
+	_, listData := doJSONReq(t, http.MethodGet, ts.URL+"/hexpool/v1/resources?q=Deleted.mkv&page=1&page_size=20", nil, map[string]string{
 		"Authorization": "Bearer " + requester.NodeToken,
 	})
 	var listResp hexpoolproto.ResourceListResponse
 	_ = json.Unmarshal(listData, &listResp)
 	if listResp.Total != 0 || len(listResp.Items) != 0 {
 		t.Fatalf("expected orphan resource to be pruned completely, got %+v", listResp)
+	}
+	var orphanCnt int64
+	gw.db.Model(&GatewayResource{}).Where("sha1 = ?", shaOrphan).Count(&orphanCnt)
+	if orphanCnt != 0 {
+		t.Fatalf("expected orphan resource row deleted, got %d", orphanCnt)
 	}
 }
 
@@ -606,6 +634,13 @@ func TestGatewayCrossFileNodeLevelLoadBalancing(t *testing.T) {
 			t.Fatalf("upsert failed: %d %s", resp.StatusCode, string(data))
 		}
 	}
+	if resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{
+			{SHA1: "9999999999999999999999999999999999999999", FileSize: 65536, FileName: "Requester-Seed.mkv"},
+		},
+	}, map[string]string{"Authorization": "Bearer " + requester.NodeToken}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("requester seed upsert failed: %d %s", resp.StatusCode, string(data))
+	}
 
 	var mu sync.Mutex
 	hitsByNode := map[string]int{}
@@ -708,6 +743,11 @@ func TestGatewayRateLimitedNodeDemotedAcrossFiles(t *testing.T) {
 			},
 		}, map[string]string{"Authorization": "Bearer " + h.NodeToken})
 	}
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{
+			{SHA1: "9999999999999999999999999999999999999999", FileSize: 65536, FileName: "Requester-Seed.mkv"},
+		},
+	}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
 
 	wsBusy := dialWS(t, ts.URL, nodeBusy.NodeToken)
 	defer wsBusy.Close()
@@ -1143,6 +1183,13 @@ func TestGatewayAdminNodeDetailAssistsAndRequests(t *testing.T) {
 			TMDBYear:  2014,
 		}},
 	}, map[string]string{"Authorization": "Bearer " + nodeOffline.NodeToken})
+	doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+		Items: []hexpoolproto.ResourceMetadata{{
+			SHA1:     "9999999999999999999999999999999999999999",
+			FileSize: 65536,
+			FileName: "NodeB-Seed.mkv",
+		}},
+	}, map[string]string{"Authorization": "Bearer " + nodeB.NodeToken})
 
 	wsA := dialWS(t, ts.URL, nodeA.NodeToken)
 	defer wsA.Close()
@@ -1509,4 +1556,317 @@ func TestAdminDeleteNodeAndOrphanCleanup(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 deleting already deleted node, got %d", resp.StatusCode)
 	}
+}
+
+func TestGatewayChallengeRequiresUploadedResources(t *testing.T) {
+	t.Run("default requires at least one uploaded resource", func(t *testing.T) {
+		gw, err := NewServer(Options{
+			DBPath:             ":memory:",
+			AdminToken:         "admin-upload-gate",
+			PerHolderTimeout:   2 * time.Second,
+			TotalChallengeTime: 5 * time.Second,
+			ChallengeCooldown:  5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new server: %v", err)
+		}
+		defer gw.Close()
+		ts := httptest.NewServer(gw.Handler())
+		defer ts.Close()
+
+		adminHdr := map[string]string{"X-Admin-Token": "admin-upload-gate"}
+		_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 5}, adminHdr)
+		var inv GatewayInviteCode
+		_ = json.Unmarshal(invData, &inv)
+
+		register := func(name string) hexpoolproto.RegisterNodeResponse {
+			resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+				InviteCode: inv.Code,
+				NodeName:   name,
+			}, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("register %s failed: %d %s", name, resp.StatusCode, string(data))
+			}
+			var out hexpoolproto.RegisterNodeResponse
+			_ = json.Unmarshal(data, &out)
+			return out
+		}
+
+		holder := register("Holder-Node")
+		requester := register("ZeroUpload-Requester")
+
+		shaTarget := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+		shaContrib := "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+		expectedSign := "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
+		doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+			Items: []hexpoolproto.ResourceMetadata{{
+				SHA1:      shaTarget,
+				FileSize:  2048000,
+				FileName:  "Dune.2021.2160p.mkv",
+				MediaType: "movie",
+				TMDBID:    438631,
+				TMDBTitle: "沙丘",
+				TMDBYear:  2021,
+			}},
+		}, map[string]string{"Authorization": "Bearer " + holder.NodeToken})
+
+		ws := dialWS(t, ts.URL, holder.NodeToken)
+		defer ws.Close()
+		var holderHits int
+		var holderMu sync.Mutex
+		go func() {
+			for {
+				var msg hexpoolproto.WSMessage
+				if err := websocket.JSON.Receive(ws, &msg); err != nil {
+					return
+				}
+				if msg.Type == hexpoolproto.WSTypeChallengeReq {
+					holderMu.Lock()
+					holderHits++
+					holderMu.Unlock()
+					_ = websocket.JSON.Send(ws, hexpoolproto.WSMessage{
+						Type:      hexpoolproto.WSTypeChallengeResp,
+						RequestID: msg.RequestID,
+						OK:        true,
+						SignVal:   expectedSign,
+					})
+				}
+			}
+		}()
+		time.Sleep(60 * time.Millisecond)
+
+		// 1. Node with zero uploaded resources is rejected with 403 UPLOAD_REQUIRED and holder is never contacted.
+		resp, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+			RequestID: "req_zero_1",
+			SHA1:      shaTarget,
+			SignCheck: "0-65535",
+		}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for zero-upload requester, got %d %s", resp.StatusCode, string(data))
+		}
+		var chResp hexpoolproto.ChallengeResponse
+		_ = json.Unmarshal(data, &chResp)
+		if chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeUploadRequired || chResp.ErrorMsg == "" {
+			t.Fatalf("expected UPLOAD_REQUIRED response, got %+v", chResp)
+		}
+		holderMu.Lock()
+		hitsAfterFirst := holderHits
+		holderMu.Unlock()
+		if hitsAfterFirst != 0 {
+			t.Fatalf("expected holder not to be contacted for zero-upload requester, got %d hits", hitsAfterFirst)
+		}
+
+		// 2. Immediate retry still returns 403 UPLOAD_REQUIRED (not 429 RATE_LIMITED) since cooldown is not polluted.
+		resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+			RequestID: "req_zero_2",
+			SHA1:      shaTarget,
+			SignCheck: "0-65535",
+		}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected retry to stay 403 UPLOAD_REQUIRED, got %d %s", resp.StatusCode, string(data))
+		}
+
+		// 3. Audit log & admin node detail record the rejected request with file metadata.
+		var audit GatewayChallengeAudit
+		if err := gw.db.Where("request_id = ?", "req_zero_1").First(&audit).Error; err != nil {
+			t.Fatalf("expected audit row for rejected request: %v", err)
+		}
+		if audit.Status != "failed" || audit.ErrorCode != hexpoolproto.ErrCodeUploadRequired || audit.FileName != "Dune.2021.2160p.mkv" || audit.TMDBTitle != "沙丘" {
+			t.Fatalf("unexpected audit row: %+v", audit)
+		}
+
+		// 4. After uploading 1 resource, requester can immediately receive challenge assistance.
+		resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+			Items: []hexpoolproto.ResourceMetadata{{
+				SHA1:     shaContrib,
+				FileSize: 512000,
+				FileName: "MyContribution.mkv",
+			}},
+		}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("requester upsert failed: %d %s", resp.StatusCode, string(data))
+		}
+
+		resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+			RequestID: "req_after_upload",
+			SHA1:      shaTarget,
+			SignCheck: "0-65535",
+		}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 after uploading resource, got %d %s", resp.StatusCode, string(data))
+		}
+		chResp = hexpoolproto.ChallengeResponse{}
+		_ = json.Unmarshal(data, &chResp)
+		if !chResp.OK || chResp.SignVal != expectedSign {
+			t.Fatalf("expected challenge success after upload, got %+v", chResp)
+		}
+		holderMu.Lock()
+		hitsAfterUpload := holderHits
+		holderMu.Unlock()
+		if hitsAfterUpload != 1 {
+			t.Fatalf("expected 1 holder hit after upload, got %d", hitsAfterUpload)
+		}
+
+		// 5. If requester deletes all uploaded resources, assistance is blocked again.
+		resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-delete", hexpoolproto.BatchDeleteRequest{
+			SHA1s: []string{shaContrib},
+		}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("requester delete failed: %d %s", resp.StatusCode, string(data))
+		}
+
+		resp, data = doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+			RequestID: "req_after_delete",
+			SHA1:      shaTarget,
+			SignCheck: "0-65535",
+		}, map[string]string{"Authorization": "Bearer " + requester.NodeToken})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 after deleting all uploaded resources, got %d %s", resp.StatusCode, string(data))
+		}
+		chResp = hexpoolproto.ChallengeResponse{}
+		_ = json.Unmarshal(data, &chResp)
+		if chResp.OK || chResp.ErrorCode != hexpoolproto.ErrCodeUploadRequired {
+			t.Fatalf("expected UPLOAD_REQUIRED after deleting uploads, got %+v", chResp)
+		}
+		holderMu.Lock()
+		hitsAfterDelete := holderHits
+		holderMu.Unlock()
+		if hitsAfterDelete != 1 {
+			t.Fatalf("expected holder hits to remain 1 after delete block, got %d", hitsAfterDelete)
+		}
+	})
+
+	t.Run("configurable minimum threshold and disable option", func(t *testing.T) {
+		runThresholdCase := func(minOpt int) (*httptest.Server, *Server, hexpoolproto.RegisterNodeResponse, hexpoolproto.RegisterNodeResponse, func()) {
+			gw, err := NewServer(Options{
+				DBPath:               ":memory:",
+				AdminToken:           "admin-threshold",
+				PerHolderTimeout:     2 * time.Second,
+				TotalChallengeTime:   5 * time.Second,
+				ChallengeCooldown:    10 * time.Millisecond,
+				MinUploadedResources: minOpt,
+			})
+			if err != nil {
+				t.Fatalf("new server: %v", err)
+			}
+			ts := httptest.NewServer(gw.Handler())
+			adminHdr := map[string]string{"X-Admin-Token": "admin-threshold"}
+			_, invData := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/admin/api/invites", map[string]any{"max_uses": 5}, adminHdr)
+			var inv GatewayInviteCode
+			_ = json.Unmarshal(invData, &inv)
+
+			register := func(name string) hexpoolproto.RegisterNodeResponse {
+				_, data := doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/nodes/register", hexpoolproto.RegisterNodeRequest{
+					InviteCode: inv.Code,
+					NodeName:   name,
+				}, nil)
+				var out hexpoolproto.RegisterNodeResponse
+				_ = json.Unmarshal(data, &out)
+				return out
+			}
+			holder := register("Holder")
+			requester := register("Requester")
+
+			doJSONReq(t, http.MethodPost, ts.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+				Items: []hexpoolproto.ResourceMetadata{{
+					SHA1:     "1111111111111111111111111111111111111111",
+					FileSize: 102400,
+					FileName: "Target.mkv",
+				}},
+			}, map[string]string{"Authorization": "Bearer " + holder.NodeToken})
+
+			ws := dialWS(t, ts.URL, holder.NodeToken)
+			go func() {
+				for {
+					var msg hexpoolproto.WSMessage
+					if err := websocket.JSON.Receive(ws, &msg); err != nil {
+						return
+					}
+					if msg.Type == hexpoolproto.WSTypeChallengeReq {
+						_ = websocket.JSON.Send(ws, hexpoolproto.WSMessage{
+							Type:      hexpoolproto.WSTypeChallengeResp,
+							RequestID: msg.RequestID,
+							OK:        true,
+							SignVal:   "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+						})
+					}
+				}
+			}()
+			time.Sleep(60 * time.Millisecond)
+
+			cleanup := func() {
+				ws.Close()
+				ts.Close()
+				_ = gw.Close()
+			}
+			return ts, gw, holder, requester, cleanup
+		}
+
+		// Threshold = 2: 1 upload is rejected, 2 uploads succeed.
+		ts2, _, _, req2, cleanup2 := runThresholdCase(2)
+		defer cleanup2()
+
+		doJSONReq(t, http.MethodPost, ts2.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+			Items: []hexpoolproto.ResourceMetadata{{
+				SHA1:     "2222222222222222222222222222222222222222",
+				FileSize: 1024,
+				FileName: "One.mkv",
+			}},
+		}, map[string]string{"Authorization": "Bearer " + req2.NodeToken})
+
+		resp, data := doJSONReq(t, http.MethodPost, ts2.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+			RequestID: "req_t2_one",
+			SHA1:      "1111111111111111111111111111111111111111",
+			SignCheck: "0-4095",
+		}, map[string]string{"Authorization": "Bearer " + req2.NodeToken})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 with 1/2 uploads, got %d %s", resp.StatusCode, string(data))
+		}
+		var chResp hexpoolproto.ChallengeResponse
+		_ = json.Unmarshal(data, &chResp)
+		if chResp.ErrorCode != hexpoolproto.ErrCodeUploadRequired || !strings.Contains(chResp.ErrorMsg, "2") {
+			t.Fatalf("expected UPLOAD_REQUIRED mentioning threshold 2, got %+v", chResp)
+		}
+
+		doJSONReq(t, http.MethodPost, ts2.URL+"/hexpool/v1/resources/batch-upsert", hexpoolproto.BatchUpsertRequest{
+			Items: []hexpoolproto.ResourceMetadata{{
+				SHA1:     "3333333333333333333333333333333333333333",
+				FileSize: 1024,
+				FileName: "Two.mkv",
+			}},
+		}, map[string]string{"Authorization": "Bearer " + req2.NodeToken})
+
+		resp, data = doJSONReq(t, http.MethodPost, ts2.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+			RequestID: "req_t2_two",
+			SHA1:      "1111111111111111111111111111111111111111",
+			SignCheck: "0-4095",
+		}, map[string]string{"Authorization": "Bearer " + req2.NodeToken})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 with 2/2 uploads, got %d %s", resp.StatusCode, string(data))
+		}
+		chResp = hexpoolproto.ChallengeResponse{}
+		_ = json.Unmarshal(data, &chResp)
+		if !chResp.OK {
+			t.Fatalf("expected challenge OK with 2/2 uploads, got %+v", chResp)
+		}
+
+		// Threshold = -1 (disabled): 0 uploads succeed.
+		tsOff, _, _, reqOff, cleanupOff := runThresholdCase(-1)
+		defer cleanupOff()
+
+		resp, data = doJSONReq(t, http.MethodPost, tsOff.URL+"/hexpool/v1/challenge", hexpoolproto.ChallengeRequest{
+			RequestID: "req_off_zero",
+			SHA1:      "1111111111111111111111111111111111111111",
+			SignCheck: "0-4095",
+		}, map[string]string{"Authorization": "Bearer " + reqOff.NodeToken})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 when upload requirement disabled, got %d %s", resp.StatusCode, string(data))
+		}
+		chResp = hexpoolproto.ChallengeResponse{}
+		_ = json.Unmarshal(data, &chResp)
+		if !chResp.OK {
+			t.Fatalf("expected challenge OK when disabled, got %+v", chResp)
+		}
+	})
 }

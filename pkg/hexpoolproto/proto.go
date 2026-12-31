@@ -31,6 +31,7 @@ const (
 	ErrCodeDeadlineExceeded  = "DEADLINE_EXCEEDED"
 	ErrCodeAssistDisabled    = "ASSIST_DISABLED"
 	ErrCodeDuplicateRequest  = "DUPLICATE_REQUEST"
+	ErrCodeUploadRequired    = "UPLOAD_REQUIRED"
 	ErrCodeInternal          = "INTERNAL_ERROR"
 )
 

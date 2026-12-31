@@ -32,8 +32,9 @@ import (
 )
 
 const (
-	DefaultNodeCheckInterval = 30 * time.Minute
-	DefaultNodeProbeTimeout  = 8 * time.Second
+	DefaultNodeCheckInterval    = 30 * time.Minute
+	DefaultNodeProbeTimeout     = 8 * time.Second
+	DefaultMinUploadedResources = 1
 )
 
 type Options struct {
@@ -51,6 +52,7 @@ type Options struct {
 	ChallengeCooldown     time.Duration
 	NodeCheckInterval     time.Duration
 	NodeProbeTimeout      time.Duration
+	MinUploadedResources  int // 0 defaults to DefaultMinUploadedResources (1); < 0 disables the requirement
 	WebhookHTTPClient     *http.Client
 	AllowPrivateCallbacks bool
 	TMDBAPIKey            string
@@ -83,6 +85,7 @@ type Server struct {
 	challengeCooldown      time.Duration
 	nodeCheckInterval      time.Duration
 	nodeProbeTimeout       time.Duration
+	minUploadedResources   int
 	webhookClient          *http.Client
 	allowPrivateCallbacks  bool
 
@@ -155,6 +158,12 @@ func NewServer(opts Options) (*Server, error) {
 	if probeTimeout <= 0 {
 		probeTimeout = DefaultNodeProbeTimeout
 	}
+	minUploadedResources := opts.MinUploadedResources
+	if minUploadedResources < 0 {
+		minUploadedResources = 0
+	} else if minUploadedResources == 0 {
+		minUploadedResources = DefaultMinUploadedResources
+	}
 	cli := opts.WebhookHTTPClient
 	if cli == nil {
 		cli = newWebhookHTTPClient(perHolder, opts.AllowPrivateCallbacks)
@@ -194,6 +203,7 @@ func NewServer(opts Options) (*Server, error) {
 		challengeCooldown:     cooldown,
 		nodeCheckInterval:     checkInterval,
 		nodeProbeTimeout:      probeTimeout,
+		minUploadedResources:  minUploadedResources,
 		webhookClient:         cli,
 		allowPrivateCallbacks: opts.AllowPrivateCallbacks,
 		cooldowns:             make(map[string]time.Time),
@@ -1023,6 +1033,21 @@ func (s *Server) checkCooldown(requesterNodeID, sha1 string) bool {
 	return true
 }
 
+func (s *Server) nodeHasMinimumUploads(nodeID string) (bool, error) {
+	if s.minUploadedResources <= 0 {
+		return true, nil
+	}
+	var ids []uint
+	if err := s.db.Model(&GatewayResourceHolder{}).
+		Select("id").
+		Where("node_id = ?", nodeID).
+		Limit(s.minUploadedResources).
+		Pluck("id", &ids).Error; err != nil {
+		return false, err
+	}
+	return len(ids) >= s.minUploadedResources, nil
+}
+
 func (s *Server) handleChallenge(c *gin.Context) {
 	requester := currentNode(c)
 	startTime := time.Now()
@@ -1084,6 +1109,35 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		return
 	}
 
+	var auditRes GatewayResource
+	_ = s.db.Select("file_name, tmdb_title").Where("sha1 = ?", sha1Norm).First(&auditRes).Error
+
+	// Require requester node to have contributed shared resources before receiving assistance.
+	hasMinUploads, err := s.nodeHasMinimumUploads(requester.NodeID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, hexpoolproto.ChallengeResponse{
+			RequestID: reqID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeInternal,
+			ErrorMsg:  "failed to verify requester uploaded resources",
+		})
+		return
+	}
+	if !hasMinUploads {
+		errMsg := "当前节点尚未上传任何共享资源，请先配置 115 STRM 任务并同步资源后再请求协助"
+		if s.minUploadedResources > 1 {
+			errMsg = fmt.Sprintf("当前节点已上传共享资源不足 %d 个，请先同步更多资源后再请求协助", s.minUploadedResources)
+		}
+		s.recordAudit(reqID, requester.NodeID, "", sha1Norm, auditRes.FileName, auditRes.TMDBTitle, "failed", hexpoolproto.ErrCodeUploadRequired, time.Since(startTime))
+		c.JSON(http.StatusForbidden, hexpoolproto.ChallengeResponse{
+			RequestID: reqID,
+			OK:        false,
+			ErrorCode: hexpoolproto.ErrCodeUploadRequired,
+			ErrorMsg:  errMsg,
+		})
+		return
+	}
+
 	// Per-(requester, sha1) anti-probe cooldown.
 	if !s.checkCooldown(requester.NodeID, sha1Norm) {
 		c.JSON(http.StatusTooManyRequests, hexpoolproto.ChallengeResponse{
@@ -1094,9 +1148,6 @@ func (s *Server) handleChallenge(c *gin.Context) {
 		})
 		return
 	}
-
-	var auditRes GatewayResource
-	_ = s.db.Select("file_name, tmdb_title").Where("sha1 = ?", sha1Norm).First(&auditRes).Error
 
 	var holders []GatewayResourceHolder
 	_ = s.db.Where("sha1 = ? AND node_id <> ?", sha1Norm, requester.NodeID).Find(&holders).Error

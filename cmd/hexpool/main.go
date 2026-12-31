@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,17 +20,18 @@ import (
 
 func main() {
 	var (
-		addr          = flag.String("addr", envOrDefault("HEXPOOL_ADDR", ":8484"), "HTTP listen address")
-		dbPath        = flag.String("db", envOrDefault("HEXPOOL_DB", "/data/hexpool.db"), "SQLite database file path")
-		adminToken    = flag.String("admin-token", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_TOKEN")), "Optional API Admin Token (header X-Admin-Token / Bearer)")
-		adminUser     = flag.String("admin-user", envOrDefault("HEXPOOL_ADMIN_USER", "admin"), "Admin console username")
-		adminPass     = flag.String("admin-pass", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_PASS")), "Initial admin console password (auto-generated on first boot if empty)")
-		resetPass     = flag.Bool("reset-admin-pass", envBool("HEXPOOL_RESET_ADMIN_PASS"), "Reset stored admin password from --admin-pass / HEXPOOL_ADMIN_PASS")
-		checkInterval = flag.Duration("node-check-interval", envDuration("HEXPOOL_NODE_CHECK_INTERVAL", hexpoolserver.DefaultNodeCheckInterval), "Periodic node online check interval (e.g. 30m)")
-		tmdbAPIKey    = flag.String("tmdb-api-key", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_KEY")), "Optional TMDB API key or Read Access Token for admin poster wall")
-		tmdbAPIBase   = flag.String("tmdb-api-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_BASE")), "Optional TMDB API base URL (default https://api.themoviedb.org/3)")
-		tmdbImageBase = flag.String("tmdb-image-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_IMAGE_BASE")), "Optional TMDB image base URL or proxy (default https://image.tmdb.org/t/p/w342)")
-		tmdbProxy     = flag.String("tmdb-proxy", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_PROXY")), "Optional HTTP/SOCKS5 proxy URL for TMDB metadata fetches")
+		addr               = flag.String("addr", envOrDefault("HEXPOOL_ADDR", ":8484"), "HTTP listen address")
+		dbPath             = flag.String("db", envOrDefault("HEXPOOL_DB", "/data/hexpool.db"), "SQLite database file path")
+		adminToken         = flag.String("admin-token", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_TOKEN")), "Optional API Admin Token (header X-Admin-Token / Bearer)")
+		adminUser          = flag.String("admin-user", envOrDefault("HEXPOOL_ADMIN_USER", "admin"), "Admin console username")
+		adminPass          = flag.String("admin-pass", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_PASS")), "Initial admin console password (auto-generated on first boot if empty)")
+		resetPass          = flag.Bool("reset-admin-pass", envBool("HEXPOOL_RESET_ADMIN_PASS"), "Reset stored admin password from --admin-pass / HEXPOOL_ADMIN_PASS")
+		checkInterval      = flag.Duration("node-check-interval", envDuration("HEXPOOL_NODE_CHECK_INTERVAL", hexpoolserver.DefaultNodeCheckInterval), "Periodic node online check interval (e.g. 30m)")
+		minUploadResources = flag.Int("min-upload-resources", envInt("HEXPOOL_MIN_UPLOAD_RESOURCES", hexpoolserver.DefaultMinUploadedResources), "Minimum uploaded resources required to request challenge assistance (<= 0 disables)")
+		tmdbAPIKey         = flag.String("tmdb-api-key", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_KEY")), "Optional TMDB API key or Read Access Token for admin poster wall")
+		tmdbAPIBase        = flag.String("tmdb-api-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_BASE")), "Optional TMDB API base URL (default https://api.themoviedb.org/3)")
+		tmdbImageBase      = flag.String("tmdb-image-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_IMAGE_BASE")), "Optional TMDB image base URL or proxy (default https://image.tmdb.org/t/p/w342)")
+		tmdbProxy          = flag.String("tmdb-proxy", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_PROXY")), "Optional HTTP/SOCKS5 proxy URL for TMDB metadata fetches")
 	)
 	flag.Parse()
 
@@ -41,17 +43,23 @@ func main() {
 		log.Printf("[HexPool] HEXPOOL_ADMIN_TOKEN 未设置，已生成本次运行临时 API Token: %s", token)
 	}
 
+	minUploadsOpt := *minUploadResources
+	if minUploadsOpt <= 0 {
+		minUploadsOpt = -1
+	}
+
 	gw, err := hexpoolserver.NewServer(hexpoolserver.Options{
-		DBPath:             *dbPath,
-		AdminToken:         token,
-		AdminUsername:      *adminUser,
-		AdminPassword:      *adminPass,
-		ResetAdminPassword: *resetPass,
-		NodeCheckInterval:  *checkInterval,
-		TMDBAPIKey:         *tmdbAPIKey,
-		TMDBAPIBase:        *tmdbAPIBase,
-		TMDBImageBase:      *tmdbImageBase,
-		TMDBProxy:          *tmdbProxy,
+		DBPath:               *dbPath,
+		AdminToken:           token,
+		AdminUsername:        *adminUser,
+		AdminPassword:        *adminPass,
+		ResetAdminPassword:   *resetPass,
+		NodeCheckInterval:    *checkInterval,
+		MinUploadedResources: minUploadsOpt,
+		TMDBAPIKey:           *tmdbAPIKey,
+		TMDBAPIBase:          *tmdbAPIBase,
+		TMDBImageBase:        *tmdbImageBase,
+		TMDBProxy:            *tmdbProxy,
 	})
 	if err != nil {
 		log.Fatalf("[HexPool] 初始化网关失败: %v", err)
@@ -78,7 +86,11 @@ func main() {
 		_ = srv.Shutdown(ctx)
 	}()
 
-	log.Printf("[HexPool] 私密网关已启动在 %s (DB: %s，节点在线检测周期: %s，根路径隐藏，管理登录入口: /admin)", *addr, *dbPath, *checkInterval)
+	minUploadsDesc := strconv.Itoa(*minUploadResources)
+	if *minUploadResources <= 0 {
+		minUploadsDesc = "关闭"
+	}
+	log.Printf("[HexPool] 私密网关已启动在 %s (DB: %s，节点在线检测周期: %s，请求协助最低上传门槛: %s，根路径隐藏，管理登录入口: /admin)", *addr, *dbPath, *checkInterval, minUploadsDesc)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("[HexPool] 启动失败: %v", err)
 	}
@@ -102,6 +114,19 @@ func envDuration(key string, def time.Duration) time.Duration {
 		return def
 	}
 	return d
+}
+
+func envInt(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		log.Printf("[HexPool] 环境变量 %s=%q 解析失败，使用默认值 %d", key, v, def)
+		return def
+	}
+	return n
 }
 
 func envBool(key string) bool {
