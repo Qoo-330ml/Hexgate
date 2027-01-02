@@ -1,6 +1,7 @@
 //! High-performance async SQLite repositories with batch transactions.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
@@ -23,6 +24,16 @@ pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
+pub(crate) fn normalize_utc_rfc3339(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    crate::parse_compat_timestamp(trimmed)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
 fn escape_sql_like(raw: &str) -> String {
     raw.replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -38,6 +49,7 @@ fn task_scoped_life_event_like_pattern(account_key: &str) -> String {
 pub struct Store {
     pool: SqlitePool,
     log_flusher: Arc<RwLock<Option<crate::LogFlusher>>>,
+    candidates_fts_enabled: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -45,7 +57,17 @@ impl Store {
         Self {
             pool,
             log_flusher: Arc::new(RwLock::new(None)),
+            candidates_fts_enabled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn set_candidates_fts_enabled(&self, enabled: bool) {
+        self.candidates_fts_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn candidates_fts_enabled(&self) -> bool {
+        self.candidates_fts_enabled.load(Ordering::Relaxed)
     }
 
     pub(crate) fn attach_log_flusher(&self, flusher: crate::LogFlusher) {
@@ -523,6 +545,59 @@ impl Store {
         .await
     }
 
+    /// Clear historical processed-event dedupe records and incremental baselines for
+    /// `account_key` and advance any ALREADY-EXISTING `strm_life_event_state` row to
+    /// `generation` without inserting phantom rows for virtual scopes (`115:global`,
+    /// `strm:task:*`, etc.).
+    pub async fn invalidate_existing_cursor_for_generation(
+        &self,
+        account_key: &str,
+        generation: i64,
+    ) -> Result<()> {
+        let account_key = account_key.trim();
+        if account_key.is_empty() {
+            return Ok(());
+        }
+        let task_like = task_scoped_life_event_like_pattern(account_key);
+        let effective_gen = generation.max(1);
+        let now = now_iso();
+        crate::with_busy_retry(|| async {
+            let mut tx = self.begin_immediate().await?;
+            sqlx::query(
+                "DELETE FROM strm_life_event_processed WHERE account_key = ? OR account_key LIKE ? ESCAPE '\\'",
+            )
+            .bind(account_key)
+            .bind(&task_like)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query("DELETE FROM strm_incremental_baselines WHERE account_key = ?")
+                .bind(account_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            sqlx::query(
+                r#"UPDATE strm_life_event_state
+                   SET binding_generation = ?,
+                       cursor = '',
+                       init_mode = 'latest',
+                       last_error = '',
+                       consecutive_failures = 0,
+                       updated_at = ?
+                   WHERE account_key = ?"#,
+            )
+            .bind(effective_gen)
+            .bind(&now)
+            .bind(account_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn upsert_life_event_state(
         &self,
         account_key: &str,
@@ -743,6 +818,7 @@ impl Store {
 
     pub async fn enqueue_pending_deletion(&self, row: &PendingDeletionRow) -> Result<i64> {
         let now = now_iso();
+        let purge_after = normalize_utc_rfc3339(&row.purge_after);
         let res = sqlx::query(
             r#"INSERT INTO pending_deletions
                (source, driver_name, remote_file_id, remote_path, local_path, size_bytes,
@@ -756,7 +832,7 @@ impl Store {
         .bind(&row.local_path)
         .bind(row.size_bytes)
         .bind(&row.reason)
-        .bind(&row.purge_after)
+        .bind(&purge_after)
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -776,9 +852,8 @@ impl Store {
             r#"SELECT * FROM pending_deletions
                WHERE status = 'pending'
                  AND purge_after <> ''
-                 AND datetime(purge_after) IS NOT NULL
-                 AND datetime(purge_after) <= datetime(?)
-               ORDER BY datetime(purge_after) ASC, id ASC
+                 AND purge_after <= ?
+               ORDER BY purge_after ASC, id ASC
                LIMIT ?"#,
         )
         .bind(&now)
@@ -796,8 +871,7 @@ impl Store {
             r#"SELECT COUNT(*) FROM pending_deletions
                WHERE status = 'pending'
                  AND purge_after <> ''
-                 AND datetime(purge_after) IS NOT NULL
-                 AND datetime(purge_after) <= datetime(?)"#,
+                 AND purge_after <= ?"#,
         )
         .bind(&now)
         .fetch_one(&self.pool)
@@ -817,8 +891,7 @@ impl Store {
                FROM pending_deletions
                WHERE status = 'pending'
                  AND purge_after <> ''
-                 AND datetime(purge_after) IS NOT NULL
-                 AND datetime(purge_after) <= datetime(?)"#,
+                 AND purge_after <= ?"#,
         )
         .bind(&now)
         .fetch_one(&self.pool)
@@ -1046,6 +1119,133 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// Load cached classification metadata (`genre_ids`, `origin_countries`, `original_language`)
+    /// from `media_items` and (if present) subscription L1 identity preferences so organizer
+    /// category matching stays accurate even when live TMDB `get_by_id` transiently fails.
+    pub async fn get_media_item_category_meta(
+        &self,
+        kind: &str,
+        tmdb_id: i64,
+        subscription_id: i64,
+    ) -> Result<Option<MediaItemCategoryMeta>> {
+        #[derive(sqlx::FromRow)]
+        struct MediaItemCategoryRow {
+            id: i64,
+            tmdb_id: i64,
+            imdb_id: String,
+            title: String,
+            original_title: String,
+            year: i64,
+            original_language: String,
+            origin_countries_json: String,
+            genre_ids_json: String,
+        }
+
+        #[derive(serde::Deserialize, Default)]
+        struct StoredIdentityPref {
+            #[serde(default)]
+            imdb_id: String,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            original_title: String,
+            #[serde(default)]
+            year: i32,
+            #[serde(default)]
+            original_language: String,
+            #[serde(default)]
+            origin_countries: Vec<String>,
+            #[serde(default)]
+            genre_ids: Vec<i32>,
+        }
+
+        let norm_kind = kind.trim();
+        let mut row: Option<MediaItemCategoryRow> = if !norm_kind.is_empty() && tmdb_id > 0 {
+            sqlx::query_as(
+                "SELECT id, tmdb_id, imdb_id, title, original_title, year, \
+                 original_language, origin_countries_json, genre_ids_json \
+                 FROM media_items WHERE kind = ? AND tmdb_id = ? LIMIT 1",
+            )
+            .bind(norm_kind)
+            .bind(tmdb_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+        } else {
+            None
+        };
+
+        if row.is_none() && subscription_id > 0 {
+            row = sqlx::query_as(
+                "SELECT m.id, m.tmdb_id, m.imdb_id, m.title, m.original_title, m.year, \
+                 m.original_language, m.origin_countries_json, m.genre_ids_json \
+                 FROM media_items m \
+                 INNER JOIN subscriptions s ON s.media_item_id = m.id \
+                 WHERE s.id = ? LIMIT 1",
+            )
+            .bind(subscription_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        }
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let mut meta = MediaItemCategoryMeta {
+            media_item_id: row.id,
+            tmdb_id: row.tmdb_id,
+            imdb_id: row.imdb_id,
+            title: row.title,
+            original_title: row.original_title,
+            year: (row.year > 0).then_some(row.year as i32),
+            original_language: row.original_language,
+            origin_countries: serde_json::from_str(&row.origin_countries_json).unwrap_or_default(),
+            genre_ids: serde_json::from_str(&row.genre_ids_json).unwrap_or_default(),
+        };
+
+        // Backfill from subscription L1 identity preference (`__subscription_meta__` / `media:{id}:meta`)
+        // where `save_media_identity_meta` persists `genre_ids`, `origin_countries`, and `original_language`.
+        let pref_key = format!("media:{}:meta", row.id);
+        let pref_json: Option<String> = sqlx::query_scalar(
+            "SELECT value_json FROM user_preferences WHERE user_key = '__subscription_meta__' AND pref_key = ? LIMIT 1",
+        )
+        .bind(&pref_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        if let Some(raw) = pref_json
+            && let Ok(pref) = serde_json::from_str::<StoredIdentityPref>(&raw)
+        {
+            if meta.genre_ids.is_empty() && !pref.genre_ids.is_empty() {
+                meta.genre_ids = pref.genre_ids;
+            }
+            if meta.origin_countries.is_empty() && !pref.origin_countries.is_empty() {
+                meta.origin_countries = pref.origin_countries;
+            }
+            if meta.original_language.trim().is_empty() && !pref.original_language.trim().is_empty()
+            {
+                meta.original_language = pref.original_language;
+            }
+            if meta.imdb_id.trim().is_empty() && !pref.imdb_id.trim().is_empty() {
+                meta.imdb_id = pref.imdb_id;
+            }
+            if meta.title.trim().is_empty() && !pref.title.trim().is_empty() {
+                meta.title = pref.title;
+            }
+            if meta.original_title.trim().is_empty() && !pref.original_title.trim().is_empty() {
+                meta.original_title = pref.original_title;
+            }
+            if meta.year.is_none() && pref.year > 0 {
+                meta.year = Some(pref.year);
+            }
+        }
+
+        Ok(Some(meta))
+    }
+
     pub async fn list_media_items_by_ids(&self, ids: &[i64]) -> Result<HashMap<i64, MediaItemRow>> {
         let mut out = HashMap::new();
         if ids.is_empty() {
@@ -1162,9 +1362,10 @@ impl Store {
         expires_at: Option<&str>,
     ) -> Result<bool> {
         let now = now_iso();
+        let norm_expires = expires_at.map(normalize_utc_rfc3339);
         // Clean up expired active claims for this (scope_key, episode) first.
         sqlx::query(
-            "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND datetime(expires_at) <= datetime(?)",
+            "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
         )
         .bind(scope_key)
         .bind(episode)
@@ -1184,7 +1385,7 @@ impl Store {
         .bind(task_id)
         .bind(source_type)
         .bind(owner)
-        .bind(expires_at)
+        .bind(norm_expires.as_deref())
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -1216,7 +1417,7 @@ impl Store {
             async move {
                 let mut tx = self.begin_immediate().await?;
                 sqlx::query(
-                    "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND datetime(expires_at) <= datetime(?)",
+                    "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
                 )
                 .bind(scope_key)
                 .bind(episode_i64)
@@ -1349,8 +1550,9 @@ impl Store {
 
     pub async fn record_playback_daily_stat(&self, date: &str, dedupe_key: &str, ttl_iso: &str) -> Result<bool> {
         let now = now_iso();
+        let norm_ttl = normalize_utc_rfc3339(ttl_iso);
         let mut tx = self.begin_immediate().await?;
-        sqlx::query("DELETE FROM playback_stat_dedupes WHERE datetime(expires_at) <= datetime(?)")
+        sqlx::query("DELETE FROM playback_stat_dedupes WHERE expires_at <= ?")
             .bind(&now)
             .execute(&mut *tx)
             .await
@@ -1359,7 +1561,7 @@ impl Store {
             "INSERT OR IGNORE INTO playback_stat_dedupes (dedupe_key, expires_at) VALUES (?, ?)",
         )
         .bind(dedupe_key)
-        .bind(ttl_iso)
+        .bind(&norm_ttl)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?
@@ -1547,11 +1749,12 @@ impl Store {
         let now = now_iso();
         let mut tx = self.begin_immediate().await?;
         for e in entries {
+            let category = e.category.trim().to_ascii_lowercase();
             sqlx::query(
                 "INSERT INTO system_logs (level, category, message, metadata, created_at) VALUES (?, ?, ?, ?, ?)",
             )
             .bind(&e.level)
-            .bind(&e.category)
+            .bind(&category)
             .bind(&e.message)
             .bind(&e.metadata)
             .bind(&now)
@@ -2820,5 +3023,48 @@ mod tests {
             .try_claim_episode_for_wanted("tmdb:42:s1", 3, 20, Some(101), None, 3600)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn invalidate_existing_cursor_for_generation_does_not_insert_phantom_rows() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // Real account already has a life-event state row
+        store
+            .upsert_life_event_state("uid:12345", 1, "id:500", 3, "")
+            .await
+            .unwrap();
+        store
+            .mark_life_event_processed("uid:12345", "500", "2", "f1", "a.mkv")
+            .await
+            .unwrap();
+
+        // Invalidating virtual scopes must NOT insert phantom rows into strm_life_event_state
+        store
+            .invalidate_existing_cursor_for_generation("115:global", 2)
+            .await
+            .unwrap();
+        store
+            .invalidate_existing_cursor_for_generation("strm:task:0", 2)
+            .await
+            .unwrap();
+        store
+            .invalidate_existing_cursor_for_generation("uid:12345", 2)
+            .await
+            .unwrap();
+
+        let states = store.list_life_event_states().await.unwrap();
+        assert_eq!(states.len(), 1, "virtual scopes must not create phantom state rows");
+        assert_eq!(states[0].account_key, "uid:12345");
+        assert_eq!(states[0].binding_generation, 2);
+        assert!(states[0].cursor.is_empty());
+        assert!(
+            !store
+                .is_life_event_processed("uid:12345", "500")
+                .await
+                .unwrap(),
+            "processed dedupe events must be cleared"
+        );
     }
 }

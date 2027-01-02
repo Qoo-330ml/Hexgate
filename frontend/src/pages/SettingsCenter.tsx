@@ -7,6 +7,7 @@ import {
   Cloud,
   CreditCard,
   Download,
+  FolderTree,
   Globe,
   Pin,
   Puzzle,
@@ -88,6 +89,13 @@ const OPS_ENTRIES: OpsEntry[] = [
     subtitle: "STRM 生成 · 识别整理 · 上传监控",
     icon: Workflow,
     keywords: "pipeline strm 生成 识别 整理 上传 监控 刮削",
+  },
+  {
+    to: "/rules",
+    label: "分类与命名",
+    subtitle: "电影/剧集地区分类 · 多级目录 · 重命名规则与模板预览",
+    icon: FolderTree,
+    keywords: "rules 分类 命名 重命名 文件夹 模板 国产剧 港台剧 美剧 英剧 日番 国漫 4k tmdb",
   },
   {
     to: "/downloaders",
@@ -352,7 +360,7 @@ export default function SettingsCenter({ forcedSection }: { forcedSection?: Sett
           <section className="space-y-2.5">
             <div className="flex items-baseline justify-between px-1">
               <h2 className="text-[13px] font-semibold text-muted-foreground">运维与资料库</h2>
-              <span className="text-[12px] text-muted-foreground/80">6 个工作台 · 也可随时按 ⌘K 直达</span>
+              <span className="text-[12px] text-muted-foreground/80">{OPS_ENTRIES.length} 个工作台 · 也可随时按 ⌘K 直达</span>
             </div>
             <div className="grid grid-cols-2 gap-3">
               {OPS_ENTRIES.map(entry => {

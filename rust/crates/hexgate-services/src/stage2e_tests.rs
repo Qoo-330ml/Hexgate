@@ -2047,7 +2047,7 @@ async fn notification_serverchan3_redaction_bark_post_webhook_tpl_wecom_coalesce
     assert!(recorded.iter().any(|r| {
         r.method == "POST"
             && r.path.starts_with("/cgi-bin/message/send")
-            && r.body.contains("\"msgtype\":\"textcard\"")
+            && r.body.contains("\"msgtype\":\"news\"")
             && r.body.contains("\"touser\":\"u1|u2\"")
     }));
 
@@ -2094,7 +2094,8 @@ async fn notification_serverchan3_redaction_bark_post_webhook_tpl_wecom_coalesce
     {
         let msgs = emitted.lock().unwrap();
         assert_eq!(msgs.len(), 1);
-        assert!(msgs[0].content.contains("S02E01、S02E02"));
+        assert_eq!(msgs[0].title, "📺 新剧入库 · 人生切割术（+2 集）");
+        assert!(msgs[0].content.contains("S02E01–E02"));
     }
     // > 20 distinct titles -> single summary message
     let many: Vec<ArrivalItem> = (1..=25)

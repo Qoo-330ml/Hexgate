@@ -6,37 +6,35 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hexgate_core::{
-    CategoryPolicyConfig, EventBus, HexError, OrganizerTaskConfig, Result,
+    CategoryPolicyConfig, EventBus, HexError, NamingPolicyConfig, OrganizerTaskConfig, Result,
 };
-use hexgate_db::{normalize_organizer_correction_title, OrganizerRecordRow, Store};
+use hexgate_db::{OrganizerRecordRow, Store, normalize_organizer_correction_title};
 use serde::{Deserialize, Serialize};
 
 use crate::confidence::{
-    assess_match_confidence_with_tmdb_configured, CONFIDENCE_CORRECTION,
-    CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED,
+    CONFIDENCE_CORRECTION, CONFIDENCE_DOUBAN_FALLBACK, CONFIDENCE_LOCKED,
+    assess_match_confidence_with_tmdb_configured,
 };
 use crate::douban::DoubanClient;
 use crate::engine::{ManualReorganizeRequest, ReorganizeResult};
-use crate::episode_plan::{mark_episode_plan_status, EpisodePlanIndex};
-use crate::media_context::{MediaHint, MEDIA_ERROR_IDENTITY, MEDIA_ERROR_SNAPSHOT_MISSING};
+use crate::episode_plan::{EpisodePlanIndex, mark_episode_plan_status};
+use crate::media_context::{MEDIA_ERROR_IDENTITY, MEDIA_ERROR_SNAPSHOT_MISSING, MediaHint};
 use crate::metadata::MetadataScraper;
-use crate::naming::{
-    category_dest_path, format_episode_filename_with_fields, format_extra_filename_with_fields,
-    format_movie_filename_with_fields, movie_base_name, season_dir_name,
-};
+use crate::naming::resolve_task_target_path_with_naming;
 use crate::parser::{
-    contains_cjk, has_explicit_season_marker, is_episode_name, is_extra_or_sample_video,
+    DEFAULT_SUBTITLE_EXTS, DEFAULT_VIDEO_EXTS, MediaKind, ParsedMedia, contains_cjk,
+    has_explicit_season_marker, is_episode_name, is_extra_or_sample_video,
     is_generic_container_dir, is_hard_sample_or_trailer, is_parsed_episode,
     is_season_directory_name, is_sidecar_file_with_subtitle_exts, is_video_file,
     is_video_file_with_exts, normalize_extension_set, parse_media_filename,
     parse_media_with_context, should_archive_to_extras, should_ignore_local_entry_name,
-    should_skip_episode, MediaKind, ParsedMedia, DEFAULT_SUBTITLE_EXTS, DEFAULT_VIDEO_EXTS,
+    should_skip_episode,
 };
-use crate::tmdb::{normalized_tmdb_title, TmdbClient, TmdbMatch};
+use crate::tmdb::{TmdbClient, TmdbMatch, normalized_tmdb_title};
 use crate::variety::normalize_episode_sequence_for_match;
 
 static COPY_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -275,12 +273,16 @@ pub struct LocalSkipIndex {
 
 impl LocalSkipIndex {
     pub async fn load(store: &Store, task_index: i64) -> Result<Self> {
-        let rows = store.list_succeeded_organizer_records_by_task(task_index).await?;
+        let rows = store
+            .list_succeeded_organizer_records_by_task(task_index)
+            .await?;
         let mut records = HashMap::with_capacity(rows.len());
         for row in rows {
             let orig = clean_local_path(&row.original_path);
             if !orig.is_empty() && !row.target_path.trim().is_empty() {
-                records.entry(orig).or_insert_with(|| row.target_path.clone());
+                records
+                    .entry(orig)
+                    .or_insert_with(|| row.target_path.clone());
             }
         }
         Ok(Self {
@@ -305,17 +307,20 @@ impl LocalSkipIndex {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             return path.exists();
         };
-        let entries = self.dir_entries.entry(dir.to_path_buf()).or_insert_with(|| {
-            let mut set = HashSet::new();
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                for entry in rd.flatten() {
-                    if let Some(n) = entry.file_name().to_str() {
-                        set.insert(n.to_owned());
+        let entries = self
+            .dir_entries
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| {
+                let mut set = HashSet::new();
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for entry in rd.flatten() {
+                        if let Some(n) = entry.file_name().to_str() {
+                            set.insert(n.to_owned());
+                        }
                     }
                 }
-            }
-            set
-        });
+                set
+            });
         entries.contains(name)
     }
 }
@@ -326,6 +331,7 @@ pub struct LocalOrganizer {
     tmdb: Arc<TmdbClient>,
     douban: Arc<DoubanClient>,
     scraper: MetadataScraper,
+    naming_policy: NamingPolicyConfig,
 }
 
 impl LocalOrganizer {
@@ -342,7 +348,13 @@ impl LocalOrganizer {
             tmdb,
             douban,
             scraper,
+            naming_policy: NamingPolicyConfig::default(),
         }
+    }
+
+    pub fn with_naming_policy(mut self, naming_policy: NamingPolicyConfig) -> Self {
+        self.naming_policy = naming_policy;
+        self
     }
 
     /// Execute a local organizer task (`move` / `hardlink` / `copy`).
@@ -357,7 +369,11 @@ impl LocalOrganizer {
     ) -> Result<LocalOrganizeReport> {
         let mode = LocalTransferMode::parse(&task.local_mode)?;
         let src_root = PathBuf::from(task.source_path.trim());
-        if !src_root.is_dir() {
+        let src_root_check = src_root.clone();
+        let src_is_dir = tokio::task::spawn_blocking(move || src_root_check.is_dir())
+            .await
+            .map_err(|e| HexError::Other(format!("local dir check join error: {e}")))?;
+        if !src_is_dir {
             return Err(HexError::NotFound(format!(
                 "来源路径不是有效目录: {}",
                 task.source_path
@@ -396,10 +412,8 @@ impl LocalOrganizer {
         let has_explicit_local_path_scope = norm_only_paths.as_ref().is_some_and(|paths| {
             !paths.is_empty() && paths.iter().all(|p| p != "/" && p != &norm_src_root)
         });
-        let has_explicit_local_id_scope =
-            norm_only_ids.as_ref().is_some_and(|ids| !ids.is_empty());
-        let has_explicit_local_scope =
-            has_explicit_local_path_scope || has_explicit_local_id_scope;
+        let has_explicit_local_id_scope = norm_only_ids.as_ref().is_some_and(|ids| !ids.is_empty());
+        let has_explicit_local_scope = has_explicit_local_path_scope || has_explicit_local_id_scope;
 
         let pipeline_job_id = hint.map(|h| h.pipeline_job_id).unwrap_or(0);
         let ep_plan_index = self
@@ -465,18 +479,48 @@ impl LocalOrganizer {
         let mut skip_index = if effective_overwrite {
             None
         } else {
-            LocalSkipIndex::load(&self.store, task_index as i64).await.ok()
+            LocalSkipIndex::load(&self.store, task_index as i64)
+                .await
+                .ok()
         };
 
         let mut claimed_targets: HashSet<String> = HashSet::new();
-        let mut discovered_videos = Vec::new();
-        let scan_cancelled = collect_local_videos(
-            &src_root,
-            task.min_video_size_mb,
-            &custom_video_ext_set,
-            cancel_ref,
-            &mut discovered_videos,
-        )?;
+        let scan_root = src_root.clone();
+        let min_video_size_mb = task.min_video_size_mb;
+        let scan_video_exts = custom_video_ext_set.clone();
+        let scan_cancel = opts.cancel.clone();
+        let scan_snapshot_entries = snapshot_boundary_entries.clone();
+        let scan_only_paths = norm_only_paths.clone();
+        let scan_only_ids = norm_only_ids.clone();
+        let (scan_cancelled, mut discovered_videos) = tokio::task::spawn_blocking(move || {
+            let mut found: Vec<(PathBuf, i64)> = Vec::new();
+            let cancelled = collect_local_videos(
+                &scan_root,
+                min_video_size_mb,
+                &scan_video_exts,
+                scan_cancel.as_ref(),
+                &mut found,
+            )?;
+            if !cancelled {
+                if !scan_snapshot_entries.is_empty() {
+                    found.retain(|(path, _)| {
+                        matches_local_snapshot_boundary(&scan_root, path, &scan_snapshot_entries)
+                    });
+                }
+                if scan_only_paths.is_some() || scan_only_ids.is_some() {
+                    found.retain(|(path, _)| {
+                        matches_local_source_filter(
+                            path,
+                            scan_only_paths.as_ref(),
+                            scan_only_ids.as_ref(),
+                        )
+                    });
+                }
+            }
+            Result::Ok((cancelled, found))
+        })
+        .await
+        .map_err(|e| HexError::Other(format!("local video scan join error: {e}")))??;
         if scan_cancelled || is_local_cancelled(cancel_ref) {
             report.cancelled = true;
             self.events.publish(
@@ -484,18 +528,6 @@ impl LocalOrganizer {
                 serde_json::json!({ "task_name": task.name, "mode": mode.label(), "succeeded": 0 }),
             );
             return Ok(report);
-        }
-
-        if !snapshot_boundary_entries.is_empty() {
-            discovered_videos.retain(|(path, _)| {
-                matches_local_snapshot_boundary(&src_root, path, &snapshot_boundary_entries)
-            });
-        }
-
-        if selective_mode {
-            discovered_videos.retain(|(path, _)| {
-                matches_local_source_filter(path, norm_only_paths.as_ref(), norm_only_ids.as_ref())
-            });
         }
 
         if require_episode_plan_match {
@@ -769,28 +801,20 @@ impl LocalOrganizer {
                 continue;
             }
 
-            let title = tmdb_match
-                .as_ref()
-                .map(|m| m.title.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&parsed.title);
-            let year = tmdb_match.as_ref().and_then(|m| m.year).or(parsed.year);
-            let ext = video_path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| format!(".{s}"))
-                .unwrap_or_else(|| parsed.ext.clone());
-            let new_name = format_movie_filename_with_fields(
-                title,
-                year,
+            let plan = resolve_task_target_path_with_naming(
+                task,
+                &self.naming_policy,
+                movie_policy,
+                tv_policy,
+                "movie",
                 &parsed,
-                &ext,
-                &task.movie_naming_fields,
-            );
-            let cat_dir =
-                category_dest_path(&task.movie_dest_path, tmdb_match.as_ref(), movie_policy);
-            let dest_dir = PathBuf::from(cat_dir).join(movie_base_name(title, year));
-            let dest_path = dest_dir.join(&new_name);
+                tmdb_match.as_ref(),
+                &file_name,
+            )?;
+            let new_name = plan.target_name;
+            let dest_root = PathBuf::from(task.movie_dest_path.trim());
+            let dest_path = PathBuf::from(&plan.target_path);
+            verify_local_dest_within_root(&dest_root, &dest_path)?;
             let dest_claim_key = normalize_local_target_claim_key(&dest_path);
 
             if claimed_targets.contains(&dest_claim_key) {
@@ -904,6 +928,7 @@ impl LocalOrganizer {
             match transfer_local_file_and_sidecars_async(
                 video_path.clone(),
                 dest_path.clone(),
+                dest_root.clone(),
                 mode,
                 opts.cross_device_policy,
                 opts.follow_sidecars,
@@ -917,7 +942,9 @@ impl LocalOrganizer {
                     report.succeeded += 1;
                     report.movie_count += 1;
                     report.sidecars_followed += sidecars;
-                    report.strm_paths.push(dest_path.to_string_lossy().into_owned());
+                    report
+                        .strm_paths
+                        .push(dest_path.to_string_lossy().into_owned());
 
                     let rec_id = self
                         .record_local_result(
@@ -1201,42 +1228,20 @@ impl LocalOrganizer {
                     continue;
                 }
 
-                let title = tmdb_match
-                    .as_ref()
-                    .map(|m| m.title.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&ep.title);
-                let year = tmdb_match.as_ref().and_then(|m| m.year).or(ep.year);
-                let ext = video_path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| format!(".{s}"))
-                    .unwrap_or_else(|| ep.ext.clone());
-                let cat_dir =
-                    category_dest_path(&task.tv_dest_path, tmdb_match.as_ref(), tv_policy);
-                let show_dir = PathBuf::from(cat_dir).join(movie_base_name(title, year));
-                let (dest_dir, new_name) = if archive_extra {
-                    (
-                        show_dir.join("extras"),
-                        format_extra_filename_with_fields(
-                            title,
-                            &ep,
-                            &ext,
-                            &task.tv_naming_fields,
-                        ),
-                    )
-                } else {
-                    (
-                        show_dir.join(season_dir_name(ep.season.unwrap_or(1))),
-                        format_episode_filename_with_fields(
-                            title,
-                            &ep,
-                            &ext,
-                            &task.tv_naming_fields,
-                        ),
-                    )
-                };
-                let dest_path = dest_dir.join(&new_name);
+                let plan = resolve_task_target_path_with_naming(
+                    task,
+                    &self.naming_policy,
+                    movie_policy,
+                    tv_policy,
+                    "tv",
+                    &ep,
+                    tmdb_match.as_ref(),
+                    &file_name,
+                )?;
+                let new_name = plan.target_name;
+                let dest_root = PathBuf::from(task.tv_dest_path.trim());
+                let dest_path = PathBuf::from(&plan.target_path);
+                verify_local_dest_within_root(&dest_root, &dest_path)?;
                 let dest_claim_key = normalize_local_target_claim_key(&dest_path);
 
                 if claimed_targets.contains(&dest_claim_key) {
@@ -1350,6 +1355,7 @@ impl LocalOrganizer {
                 match transfer_local_file_and_sidecars_async(
                     video_path.clone(),
                     dest_path.clone(),
+                    dest_root.clone(),
                     mode,
                     opts.cross_device_policy,
                     opts.follow_sidecars,
@@ -1363,7 +1369,9 @@ impl LocalOrganizer {
                         report.succeeded += 1;
                         any_tv_ok = true;
                         report.sidecars_followed += sidecars;
-                        report.strm_paths.push(dest_path.to_string_lossy().into_owned());
+                        report
+                            .strm_paths
+                            .push(dest_path.to_string_lossy().into_owned());
 
                         let rec_id = self
                             .record_local_result(
@@ -1464,32 +1472,42 @@ impl LocalOrganizer {
             && opts.clean_empty_source_dirs
             && mode == LocalTransferMode::Move
         {
-            if selective_mode {
-                if let Some(ref paths) = norm_only_paths {
-                    for p_str in paths {
-                        let p = Path::new(p_str);
-                        if p.is_dir() && p != src_root {
-                            report.empty_dirs_removed += cleanup_empty_subdirs(p);
+            let clean_src_root = src_root.clone();
+            let clean_only_paths = norm_only_paths.clone();
+            let clean_snapshot_entries = snapshot_boundary_entries.clone();
+            let removed = tokio::task::spawn_blocking(move || {
+                let mut count = 0usize;
+                if selective_mode {
+                    if let Some(ref paths) = clean_only_paths {
+                        for p_str in paths {
+                            let p = Path::new(p_str);
+                            if p.is_dir() && p != clean_src_root {
+                                count += cleanup_empty_subdirs(p);
+                            }
                         }
                     }
-                }
-            } else if !snapshot_boundary_entries.is_empty() {
-                for entry in &snapshot_boundary_entries {
-                    let candidate = if Path::new(entry).is_absolute() {
-                        PathBuf::from(entry)
-                    } else {
-                        src_root.join(entry)
-                    };
-                    if candidate.is_dir() && candidate != src_root {
-                        report.empty_dirs_removed += cleanup_empty_subdirs(&candidate);
-                        if std::fs::remove_dir(&candidate).is_ok() {
-                            report.empty_dirs_removed += 1;
+                } else if !clean_snapshot_entries.is_empty() {
+                    for entry in &clean_snapshot_entries {
+                        let candidate = if Path::new(entry).is_absolute() {
+                            PathBuf::from(entry)
+                        } else {
+                            clean_src_root.join(entry)
+                        };
+                        if candidate.is_dir() && candidate != clean_src_root {
+                            count += cleanup_empty_subdirs(&candidate);
+                            if std::fs::remove_dir(&candidate).is_ok() {
+                                count += 1;
+                            }
                         }
                     }
+                } else {
+                    count = cleanup_empty_subdirs(&clean_src_root);
                 }
-            } else {
-                report.empty_dirs_removed = cleanup_empty_subdirs(&src_root);
-            }
+                count
+            })
+            .await
+            .unwrap_or(0);
+            report.empty_dirs_removed += removed;
         }
 
         if active_snapshot_id > 0 && !report.cancelled && !task.dry_run {
@@ -1650,50 +1668,35 @@ impl LocalOrganizer {
             parsed.title.as_str()
         };
         let year = tmdb_match.year.or(parsed.year);
-        let ext = src_path
-            .extension()
+        let src_name_for_ext = src_path
+            .file_name()
             .and_then(|s| s.to_str())
-            .map(|s| format!(".{s}"))
-            .unwrap_or_else(|| parsed.ext.clone());
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&rec.original_name);
 
-        let (dest_path, new_name) = if media_type == "movie" {
-            if task.movie_dest_path.trim().is_empty() {
-                return Err(HexError::Config("整理任务未配置电影目标目录".into()));
-            }
-            let name = format_movie_filename_with_fields(
-                title,
-                year,
-                &parsed,
-                &ext,
-                &task.movie_naming_fields,
-            );
-            let cat_dir =
-                category_dest_path(&task.movie_dest_path, Some(&tmdb_match), movie_policy);
-            (
-                PathBuf::from(cat_dir)
-                    .join(movie_base_name(title, year))
-                    .join(&name),
-                name,
-            )
+        if media_type == "movie" && task.movie_dest_path.trim().is_empty() {
+            return Err(HexError::Config("整理任务未配置电影目标目录".into()));
+        }
+        if media_type != "movie" && task.tv_dest_path.trim().is_empty() {
+            return Err(HexError::Config("整理任务未配置剧集目标目录".into()));
+        }
+        let plan = resolve_task_target_path_with_naming(
+            task,
+            &self.naming_policy,
+            movie_policy,
+            tv_policy,
+            &media_type,
+            &parsed,
+            Some(&tmdb_match),
+            src_name_for_ext,
+        )?;
+        let dest_root = PathBuf::from(if media_type == "movie" {
+            task.movie_dest_path.trim()
         } else {
-            if task.tv_dest_path.trim().is_empty() {
-                return Err(HexError::Config("整理任务未配置剧集目标目录".into()));
-            }
-            let name = format_episode_filename_with_fields(
-                title,
-                &parsed,
-                &ext,
-                &task.tv_naming_fields,
-            );
-            let cat_dir = category_dest_path(&task.tv_dest_path, Some(&tmdb_match), tv_policy);
-            (
-                PathBuf::from(cat_dir)
-                    .join(movie_base_name(title, year))
-                    .join(season_dir_name(parsed.season.unwrap_or(1)))
-                    .join(&name),
-                name,
-            )
-        };
+            task.tv_dest_path.trim()
+        });
+        let (dest_path, new_name) = (PathBuf::from(&plan.target_path), plan.target_name);
+        verify_local_dest_within_root(&dest_root, &dest_path)?;
 
         // Already-organized files in the library are moved (with EXDEV copy+remove fallback) so
         // the old wrongly-named file isn't left behind; untouched original inbox files honor `local_mode`.
@@ -1714,6 +1717,7 @@ impl LocalOrganizer {
         let transfer_res = transfer_local_file_and_sidecars_async(
             src_path.clone(),
             dest_path.clone(),
+            dest_root.clone(),
             effective_mode,
             CrossDevicePolicy::CopyFallback,
             true,
@@ -1752,19 +1756,23 @@ impl LocalOrganizer {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .collect();
-            let mut cur = Some(old_parent);
-            while let Some(dir) = cur {
-                if dest_roots.iter().any(|r| r == dir) {
-                    break;
+            let old_parent_owned = old_parent.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut cur = Some(old_parent_owned.as_path());
+                while let Some(dir) = cur {
+                    if dest_roots.iter().any(|r| r == dir) {
+                        break;
+                    }
+                    if !dest_roots.iter().any(|r| dir.starts_with(r)) {
+                        break;
+                    }
+                    if std::fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    cur = dir.parent();
                 }
-                if !dest_roots.iter().any(|r| dir.starts_with(r)) {
-                    break;
-                }
-                if std::fs::remove_dir(dir).is_err() {
-                    break;
-                }
-                cur = dir.parent();
-            }
+            })
+            .await;
         }
 
         let new_path_str = clean_local_path(&dest_path.to_string_lossy());
@@ -1864,19 +1872,31 @@ impl LocalOrganizer {
         if let Some(h) = hint {
             let ctx = h.effective_context();
             if ctx.is_locked() {
-                if self.tmdb.is_configured()
-                    && let Ok(Some(mut m)) = self.tmdb.get_by_id(&ctx.media_type, ctx.tmdb_id).await
-                {
-                    if !ctx.canonical_title.trim().is_empty() {
-                        m.title = ctx.canonical_title.trim().to_owned();
+                if self.tmdb.is_configured() {
+                    match self.tmdb.get_by_id(&ctx.media_type, ctx.tmdb_id).await {
+                        Ok(Some(mut m)) => {
+                            if !ctx.canonical_title.trim().is_empty() {
+                                m.title = ctx.canonical_title.trim().to_owned();
+                            }
+                            if ctx.year.is_some() {
+                                m.year = ctx.year;
+                            }
+                            m.confidence = CONFIDENCE_LOCKED.to_owned();
+                            return Ok(Some(m));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                tmdb_id = ctx.tmdb_id,
+                                media_type = %ctx.media_type,
+                                subscription_id = ctx.subscription_id,
+                                error = %e,
+                                "TMDB get_by_id failed for locked media context in localtask; falling back to persisted metadata"
+                            );
+                        }
                     }
-                    if ctx.year.is_some() {
-                        m.year = ctx.year;
-                    }
-                    m.confidence = CONFIDENCE_LOCKED.to_owned();
-                    return Ok(Some(m));
                 }
-                return Ok(Some(TmdbMatch {
+                let mut fallback = TmdbMatch {
                     tmdb_id: ctx.tmdb_id,
                     title: ctx.canonical_title.clone(),
                     original_title: ctx.original_title.clone(),
@@ -1884,7 +1904,16 @@ impl LocalOrganizer {
                     media_type: ctx.media_type.clone(),
                     confidence: CONFIDENCE_LOCKED.to_owned(),
                     ..Default::default()
-                }));
+                };
+                crate::engine::hydrate_tmdb_match_from_store(
+                    &self.store,
+                    &ctx.media_type,
+                    ctx.tmdb_id,
+                    ctx.subscription_id,
+                    &mut fallback,
+                )
+                .await;
+                return Ok(Some(fallback));
             }
         }
 
@@ -1906,7 +1935,7 @@ impl LocalOrganizer {
                 m.confidence = CONFIDENCE_CORRECTION.to_owned();
                 return Ok(Some(m));
             }
-            return Ok(Some(TmdbMatch {
+            let mut fallback = TmdbMatch {
                 tmdb_id: corr.corrected_tmdb_id,
                 title: corr.corrected_title,
                 original_title: parsed.title.clone(),
@@ -1914,7 +1943,18 @@ impl LocalOrganizer {
                 media_type: media_type.to_owned(),
                 confidence: CONFIDENCE_CORRECTION.to_owned(),
                 ..Default::default()
-            }));
+            };
+            if corr.corrected_tmdb_id > 0 {
+                crate::engine::hydrate_tmdb_match_from_store(
+                    &self.store,
+                    media_type,
+                    corr.corrected_tmdb_id,
+                    0,
+                    &mut fallback,
+                )
+                .await;
+            }
+            return Ok(Some(fallback));
         }
 
         // Explicit `{tmdb-123}` tag in filename/path
@@ -1946,7 +1986,8 @@ impl LocalOrganizer {
             let y = parsed.year.or(subj.year);
             for cand in [subj.original_title.as_str(), subj.title.as_str()] {
                 let c = cand.trim();
-                if c.is_empty() || normalized_tmdb_title(c) == normalized_tmdb_title(&parsed.title) {
+                if c.is_empty() || normalized_tmdb_title(c) == normalized_tmdb_title(&parsed.title)
+                {
                     continue;
                 }
                 if let Some(mut m) = self.tmdb.search(media_type, c, y).await? {
@@ -2006,10 +2047,7 @@ impl LocalOrganizer {
                 tmdb_title: tmdb
                     .map(|m| m.title.clone())
                     .unwrap_or_else(|| parsed.title.clone()),
-                tmdb_year: tmdb
-                    .and_then(|m| m.year)
-                    .or(parsed.year)
-                    .unwrap_or(0) as i64,
+                tmdb_year: tmdb.and_then(|m| m.year).or(parsed.year).unwrap_or(0) as i64,
                 season: parsed.season.unwrap_or(0) as i64,
                 episode: parsed.episode.unwrap_or(0) as i64,
                 quality: parsed.resolution.clone(),
@@ -2126,11 +2164,7 @@ pub fn transfer_local_file(
             if dst.exists() || dst.symlink_metadata().is_ok() {
                 let parent = dst.parent().unwrap_or_else(|| Path::new("."));
                 let seq = COPY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp_name = format!(
-                    ".hexgate-hardlink-{}-{seq}-{}.tmp",
-                    std::process::id(),
-                    dst.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-                );
+                let tmp_name = format!(".hexgate-hl-{}-{seq}.tmp", std::process::id());
                 let tmp_path = parent.join(tmp_name);
                 match std::fs::hard_link(src, &tmp_path) {
                     Ok(()) => std::fs::rename(&tmp_path, dst).map_err(|e| {
@@ -2168,11 +2202,7 @@ pub fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(HexError::Io)?;
     let seq = COPY_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".hexgate-copy-{}-{seq}-{}.tmp",
-        std::process::id(),
-        dst.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-    );
+    let tmp_name = format!(".hexgate-cp-{}-{seq}.tmp", std::process::id());
     let tmp_path = parent.join(tmp_name);
     if let Err(e) = std::fs::copy(src, &tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -2184,15 +2214,138 @@ pub fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
     })
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_nearest_existing(path: &Path) -> Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&cur) {
+            Ok(mut canon) => {
+                for part in tail.into_iter().rev() {
+                    canon.push(part);
+                }
+                return Ok(canon);
+            }
+            Err(_) => {
+                let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+                    if path.is_relative()
+                        && let Ok(cwd) = std::env::current_dir()
+                    {
+                        let mut canon = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+                        for part in tail.into_iter().rev() {
+                            canon.push(part);
+                        }
+                        return Ok(canon);
+                    }
+                    return Err(HexError::InvalidInput(format!(
+                        "无法解析目标路径父目录: {}",
+                        path.display()
+                    )));
+                };
+                tail.push(name);
+                if !cur.pop() || cur.as_os_str().is_empty() {
+                    if path.is_relative()
+                        && let Ok(cwd) = std::env::current_dir()
+                    {
+                        let mut canon = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+                        for part in tail.into_iter().rev() {
+                            canon.push(part);
+                        }
+                        return Ok(canon);
+                    }
+                    if let Ok(mut canon) = std::fs::canonicalize(Path::new("/")) {
+                        for part in tail.into_iter().rev() {
+                            canon.push(part);
+                        }
+                        return Ok(canon);
+                    }
+                    return Err(HexError::InvalidInput(format!(
+                        "无法解析目标路径父目录: {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// Verify that `dest_path` (both lexically and after canonicalizing its existing ancestor chain
+/// and any symlink) stays strictly inside the configured `dest_root`.
+pub fn verify_local_dest_within_root(dest_root: &Path, dest_path: &Path) -> Result<()> {
+    if dest_root.as_os_str().is_empty() {
+        return Err(HexError::Config("整理任务目标根目录不能为空".into()));
+    }
+    if dest_path.to_string_lossy().contains('\0')
+        || dest_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(HexError::InvalidInput(format!(
+            "目标路径包含非法越界片段: {}",
+            dest_path.display()
+        )));
+    }
+    let norm_root = normalize_lexical_path(dest_root);
+    let norm_dest = normalize_lexical_path(dest_path);
+    if norm_dest == norm_root || !norm_dest.starts_with(&norm_root) {
+        return Err(HexError::InvalidInput(format!(
+            "目标路径超出配置目标目录 {}: {}",
+            dest_root.display(),
+            dest_path.display()
+        )));
+    }
+    let canon_root = canonicalize_nearest_existing(&norm_root)?;
+    let canon_dest = canonicalize_nearest_existing(&norm_dest)?;
+    if canon_dest == canon_root || !canon_dest.starts_with(&canon_root) {
+        return Err(HexError::InvalidInput(format!(
+            "目标路径解析后超出配置目标目录 {}: {}",
+            dest_root.display(),
+            dest_path.display()
+        )));
+    }
+    if let Ok(sym) = std::fs::symlink_metadata(&norm_dest)
+        && sym.file_type().is_symlink()
+    {
+        let canon_link = std::fs::canonicalize(&norm_dest).map_err(|_| {
+            HexError::InvalidInput(format!(
+                "目标路径为无法解析的符号链接，拒绝写入: {}",
+                dest_path.display()
+            ))
+        })?;
+        if canon_link == canon_root || !canon_link.starts_with(&canon_root) {
+            return Err(HexError::InvalidInput(format!(
+                "目标符号链接指向配置目录外，拒绝写入: {}",
+                dest_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_local_target_claim_key(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transfer_local_file_and_sidecars_async(
     src: PathBuf,
     dst: PathBuf,
+    dest_root: PathBuf,
     mode: LocalTransferMode,
     cross_device: CrossDevicePolicy,
     follow_sidecars: bool,
@@ -2200,6 +2353,7 @@ async fn transfer_local_file_and_sidecars_async(
     overwrite_existing: bool,
 ) -> Result<usize> {
     tokio::task::spawn_blocking(move || {
+        verify_local_dest_within_root(&dest_root, &dst)?;
         transfer_local_file(&src, &dst, mode, cross_device)?;
         let sidecars = if follow_sidecars {
             follow_sidecar_files_with_exts(
@@ -2386,7 +2540,9 @@ fn resolve_local_record_path(record: &OrganizerRecordRow) -> Result<(PathBuf, bo
     }
     match last_candidate {
         Some(p) => Err(HexError::NotFound(format!("file not found: {p}"))),
-        None => Err(HexError::NotFound("file not found: empty local record path".into())),
+        None => Err(HexError::NotFound(
+            "file not found: empty local record path".into(),
+        )),
     }
 }
 
@@ -2624,8 +2780,16 @@ mod tests {
         std::fs::create_dir_all(&movie_src).unwrap();
         std::fs::create_dir_all(&tv_src).unwrap();
 
-        std::fs::write(movie_src.join("Inception.2010.2160p.HEVC.mkv"), b"movie-data").unwrap();
-        std::fs::write(movie_src.join("Inception.2010.2160p.HEVC.zh.srt"), b"sub-data").unwrap();
+        std::fs::write(
+            movie_src.join("Inception.2010.2160p.HEVC.mkv"),
+            b"movie-data",
+        )
+        .unwrap();
+        std::fs::write(
+            movie_src.join("Inception.2010.2160p.HEVC.zh.srt"),
+            b"sub-data",
+        )
+        .unwrap();
         std::fs::write(tv_src.join("01.1080p.mkv"), b"ep1-data").unwrap();
         std::fs::write(tv_src.join("01.1080p.chs.ass"), b"ass-data").unwrap();
 
@@ -2661,10 +2825,26 @@ mod tests {
             .unwrap();
         assert_eq!(rep.succeeded, 2);
         assert_eq!(rep.sidecars_followed, 2);
-        assert!(movie_dst.join("Inception (2010)/Inception (2010).mkv").exists());
-        assert!(movie_dst.join("Inception (2010)/Inception (2010).zh.srt").exists());
-        assert!(tv_dst.join("Severance (2022)/Season 1/Severance - S01E01.mkv").exists());
-        assert!(tv_dst.join("Severance (2022)/Season 1/Severance - S01E01.chs.ass").exists());
+        assert!(
+            movie_dst
+                .join("Inception (2010)/Inception (2010).mkv")
+                .exists()
+        );
+        assert!(
+            movie_dst
+                .join("Inception (2010)/Inception (2010).zh.srt")
+                .exists()
+        );
+        assert!(
+            tv_dst
+                .join("Severance (2022)/Season 1/Severance - S01E01.mkv")
+                .exists()
+        );
+        assert!(
+            tv_dst
+                .join("Severance (2022)/Season 1/Severance - S01E01.chs.ass")
+                .exists()
+        );
 
         // Second run must skip already-organized files via LocalSkipIndex!
         let rep2 = org
@@ -2790,9 +2970,21 @@ mod tests {
             .unwrap();
         assert!(!rep_sel.cancelled);
         assert_eq!(rep_sel.succeeded, 2);
-        assert!(movie_dst.join("Inception (2010)/Inception (2010).mkv").exists());
-        assert!(movie_dst.join("Inception (2010)/Inception (2010).zh.srt").exists());
-        assert!(tv_dst.join("Severance/Season 1/Severance - S01E01.mkv").exists());
+        assert!(
+            movie_dst
+                .join("Inception (2010)/Inception (2010).mkv")
+                .exists()
+        );
+        assert!(
+            movie_dst
+                .join("Inception (2010)/Inception (2010).zh.srt")
+                .exists()
+        );
+        assert!(
+            tv_dst
+                .join("Severance/Season 1/Severance - S01E01.mkv")
+                .exists()
+        );
         // Unselected sibling MUST stay untouched!
         assert!(sibling_movie.exists());
         assert!(!movie_dst.join("Interstellar (2014)").exists());
@@ -2829,7 +3021,11 @@ mod tests {
         assert!(reorg.new_path.contains("盗梦空间 (2010)"));
         assert!(!Path::new(&reorg.old_path).exists());
         assert!(Path::new(&reorg.new_path).exists());
-        assert!(movie_dst.join("盗梦空间 (2010)/盗梦空间 (2010).zh.srt").exists());
+        assert!(
+            movie_dst
+                .join("盗梦空间 (2010)/盗梦空间 (2010).zh.srt")
+                .exists()
+        );
 
         let updated = db
             .store()
@@ -3005,12 +3201,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rep.succeeded, 1);
-        assert!(tv_dst.join("Severance/Season 1/Severance - S01E01.mkv").exists());
+        assert!(
+            tv_dst
+                .join("Severance/Season 1/Severance - S01E01.mkv")
+                .exists()
+        );
         assert!(!scoped_ep.exists());
         // Outside-snapshot files MUST remain completely untouched!
         assert!(prefix_trap_ep.exists());
         assert!(unrelated_movie.exists());
-        let completed_snap = store.get_share_transfer_snapshot(snap_id).await.unwrap().unwrap();
+        let completed_snap = store
+            .get_share_transfer_snapshot(snap_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(completed_snap.status, "completed");
 
         // Part 2: Custom video & subtitle extensions (safe defaults + custom overrides)
@@ -3053,9 +3257,21 @@ mod tests {
             .unwrap();
         assert_eq!(custom_rep.succeeded, 1);
         assert_eq!(custom_rep.sidecars_followed, 1);
-        assert!(custom_dst.join("Inception (2010)/Inception (2010).myvid").exists());
-        assert!(custom_dst.join("Inception (2010)/Inception (2010).zh.mysub").exists());
-        assert!(!custom_dst.join("Inception (2010)/Inception (2010).zh.ass").exists());
+        assert!(
+            custom_dst
+                .join("Inception (2010)/Inception (2010).myvid")
+                .exists()
+        );
+        assert!(
+            custom_dst
+                .join("Inception (2010)/Inception (2010).zh.mysub")
+                .exists()
+        );
+        assert!(
+            !custom_dst
+                .join("Inception (2010)/Inception (2010).zh.ass")
+                .exists()
+        );
         assert!(!custom_dst.join("Ignored (2020)").exists());
 
         let _ = std::fs::remove_dir_all(&tmp_root);
@@ -3066,7 +3282,10 @@ mod tests {
         let tmp_root = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(format!("hexgate-localorg-no-overwrite-{}", std::process::id()));
+            .join(format!(
+                "hexgate-localorg-no-overwrite-{}",
+                std::process::id()
+            ));
         let _ = std::fs::remove_dir_all(&tmp_root);
         let src_dir = tmp_root.join("inbox");
         let movie_dst = tmp_root.join("movies");
@@ -3184,7 +3403,10 @@ mod tests {
         let tmp_root = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(format!("hexgate-localorg-unicode-sub-{}", std::process::id()));
+            .join(format!(
+                "hexgate-localorg-unicode-sub-{}",
+                std::process::id()
+            ));
         let _ = std::fs::remove_dir_all(&tmp_root);
         let src_dir = tmp_root.join("src");
         let dst_dir = tmp_root.join("dst");
@@ -3229,7 +3451,10 @@ mod tests {
         let tmp_root = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(format!("hexgate-localorg-same-inode-{}", std::process::id()));
+            .join(format!(
+                "hexgate-localorg-same-inode-{}",
+                std::process::id()
+            ));
         let _ = std::fs::remove_dir_all(&tmp_root);
         let dir = tmp_root.join("movies");
         std::fs::create_dir_all(&dir).unwrap();
@@ -3247,7 +3472,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(upper_path.exists(), "target file must exist after case rename");
+        assert!(
+            upper_path.exists(),
+            "target file must exist after case rename"
+        );
         assert_eq!(std::fs::read(&upper_path).unwrap(), b"sole-movie-payload");
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -3272,7 +3500,10 @@ mod tests {
                 CrossDevicePolicy::CopyFallback,
             )
             .unwrap();
-            assert!(upper_path.exists(), "symlinked same-inode move must preserve file");
+            assert!(
+                upper_path.exists(),
+                "symlinked same-inode move must preserve file"
+            );
             assert_eq!(std::fs::read(&upper_path).unwrap(), b"sole-movie-payload");
 
             // 3. Genuine distinct hardlink (nlink == 2, different canonical paths): Move removes src only
@@ -3287,8 +3518,14 @@ mod tests {
                 CrossDevicePolicy::CopyFallback,
             )
             .unwrap();
-            assert!(!hl_src.exists(), "distinct hardlink src should be removed on Move");
-            assert!(upper_path.exists(), "destination hardlink must remain intact");
+            assert!(
+                !hl_src.exists(),
+                "distinct hardlink src should be removed on Move"
+            );
+            assert!(
+                upper_path.exists(),
+                "destination hardlink must remain intact"
+            );
             assert_eq!(std::fs::read(&upper_path).unwrap(), b"sole-movie-payload");
         }
 
@@ -3382,10 +3619,20 @@ mod tests {
         assert_eq!(rep.succeeded, 1);
         assert_eq!(rep.skipped, 1);
         let remapped_target = tv_dst.join("Severance/Season 2/Severance - S02E05.mkv");
-        assert!(remapped_target.exists(), "remapped S02E05 target must exist");
-        assert!(!tv_dst.join("Severance/Season 1/Severance - S01E01.mkv").exists());
+        assert!(
+            remapped_target.exists(),
+            "remapped S02E05 target must exist"
+        );
+        assert!(
+            !tv_dst
+                .join("Severance/Season 1/Severance - S01E01.mkv")
+                .exists()
+        );
 
-        let plans = store.list_episode_plans_for_target(plan_key, 0).await.unwrap();
+        let plans = store
+            .list_episode_plans_for_target(plan_key, 0)
+            .await
+            .unwrap();
         assert_eq!(plans.len(), 2);
         let p1 = plans.iter().find(|p| p.source_episode == 1).unwrap();
         let p2 = plans.iter().find(|p| p.source_episode == 2).unwrap();
@@ -3495,12 +3742,15 @@ mod tests {
         let tv_dst = tmp_root.join("tv");
         std::fs::create_dir_all(&src_dir).unwrap();
         std::fs::write(src_dir.join("MysteryMovie.2024.1080p.mkv"), b"small-movie").unwrap();
-        std::fs::write(src_dir.join("MysteryShow.2024.S01E01.1080p.mkv"), b"small-tv").unwrap();
+        std::fs::write(
+            src_dir.join("MysteryShow.2024.S01E01.1080p.mkv"),
+            b"small-tv",
+        )
+        .unwrap();
 
         let db = Database::open_in_memory().await.unwrap();
         let tmdb = Arc::new(
-            TmdbClient::new("test-key", "zh-CN")
-                .with_base_urls(vec![format!("http://{addr}/3")]),
+            TmdbClient::new("test-key", "zh-CN").with_base_urls(vec![format!("http://{addr}/3")]),
         );
         let org = LocalOrganizer::new(
             db.store().clone(),
@@ -3534,7 +3784,11 @@ mod tests {
 
         srv.abort();
         assert_eq!(rep.needs_review, 2, "both movie and TV should need review");
-        assert_eq!(rep.items.len(), 2, "report.items must include both movie and TV needs_review");
+        assert_eq!(
+            rep.items.len(),
+            2,
+            "report.items must include both movie and TV needs_review"
+        );
         assert!(
             rep.items
                 .iter()
@@ -3608,8 +3862,7 @@ mod tests {
 
         let db = Database::open_in_memory().await.unwrap();
         let tmdb = Arc::new(
-            TmdbClient::new("test-key", "zh-CN")
-                .with_base_urls(vec![format!("http://{addr}/3")]),
+            TmdbClient::new("test-key", "zh-CN").with_base_urls(vec![format!("http://{addr}/3")]),
         );
         let org = LocalOrganizer::new(
             db.store().clone(),
@@ -3642,9 +3895,15 @@ mod tests {
             .unwrap();
         srv.abort();
 
-        assert_eq!(rep.succeeded, 0, "no file may be moved on TMDB error or unmatched miss");
+        assert_eq!(
+            rep.succeeded, 0,
+            "no file may be moved on TMDB error or unmatched miss"
+        );
         assert_eq!(rep.failed, 2, "movie + TV HTTP 429 must fail cleanly");
-        assert_eq!(rep.needs_review, 2, "movie + TV TMDB unmatched must quarantine");
+        assert_eq!(
+            rep.needs_review, 2,
+            "movie + TV TMDB unmatched must quarantine"
+        );
         assert!(m_err.exists() && m_miss.exists() && t_err.exists() && t_miss.exists());
         assert!(!movie_dst.exists() && !tv_dst.exists());
 
@@ -3757,12 +4016,12 @@ mod tests {
         assert!(dst.exists(), "existing dst must survive failed hardlink");
         assert_eq!(std::fs::read(&dst).unwrap(), b"precious-original-video");
 
-        // Ensure no stray `.hexgate-hardlink-*.tmp` files were left behind
+        // Ensure no stray `.hexgate-hl-*.tmp` files were left behind
         let leftovers: Vec<String> = std::fs::read_dir(&dst_dir)
             .unwrap()
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.starts_with(".hexgate-hardlink-"))
+            .filter(|n| n.starts_with(".hexgate-hl-") || n.starts_with(".hexgate-hardlink-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
 
@@ -3777,7 +4036,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"upgraded-4k-video");
-        assert!(is_same_inode(&new_src, &dst), "dst must share inode with new_src");
+        assert!(
+            is_same_inode(&new_src, &dst),
+            "dst must share inode with new_src"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
@@ -3831,6 +4093,82 @@ mod tests {
         );
         assert_eq!(followed_yes, 1);
         assert_eq!(std::fs::read(&existing_sub).unwrap(), b"new-subtitle");
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn f29_verify_local_dest_within_root_blocks_traversal_and_symlink_escapes() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-f29-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let dest_root = tmp_root.join("movies");
+        let outside = tmp_root.join("outside");
+        std::fs::create_dir_all(&dest_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Valid nested destination inside root
+        assert!(
+            verify_local_dest_within_root(&dest_root, &dest_root.join("Dune (2024)/Dune.mkv"))
+                .is_ok()
+        );
+
+        // ParentDir traversal rejected
+        assert!(
+            verify_local_dest_within_root(&dest_root, &dest_root.join("../outside/Dune.mkv"))
+                .is_err()
+        );
+
+        // Sibling directory with shared prefix rejected
+        assert!(
+            verify_local_dest_within_root(&dest_root, &tmp_root.join("movies2/Dune.mkv")).is_err()
+        );
+
+        // Symlink parent escaping destination root rejected
+        #[cfg(unix)]
+        {
+            let escape_dir = dest_root.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &escape_dir).unwrap();
+            assert!(
+                verify_local_dest_within_root(&dest_root, &escape_dir.join("Dune.mkv")).is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn m26_atomic_copy_and_hardlink_overwrite_handle_max_length_filenames() {
+        let tmp_root = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(format!("hexgate-localorg-m26-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let src = tmp_root.join("source.mkv");
+        std::fs::write(&src, b"max-len-video-v1").unwrap();
+
+        // 244-byte filename (close to NAME_MAX=255; embedding full name in `.tmp` would exceed 255)
+        let long_name = format!("{}.mkv", "a".repeat(240));
+        assert_eq!(long_name.len(), 244);
+        let dst = tmp_root.join(&long_name);
+
+        atomic_copy_file(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"max-len-video-v1");
+
+        let src2 = tmp_root.join("source2.mkv");
+        std::fs::write(&src2, b"max-len-video-v2").unwrap();
+        transfer_local_file(
+            &src2,
+            &dst,
+            LocalTransferMode::Hardlink,
+            CrossDevicePolicy::CopyFallback,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"max-len-video-v2");
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

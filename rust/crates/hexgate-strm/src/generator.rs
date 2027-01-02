@@ -6,9 +6,9 @@ use std::sync::{Arc, RwLock};
 use futures_util::stream::{self, StreamExt};
 use hexgate_core::budget::RequestPriority;
 use hexgate_core::{
-    build_ext_set, expected_strm_rel_path, normalize_cloud_path, normalize_strm_redirect_host,
-    relative_strm_path, shorten_output_rel_path, EventBus, HexError, HexgateConfig, Result,
-    StorageDriver, StrmConfig, StrmTaskConfig, VfsFile, VfsKind,
+    EventBus, HexError, HexgateConfig, Result, StorageDriver, StrmConfig, StrmTaskConfig, VfsFile,
+    VfsKind, build_ext_set, expected_strm_rel_path, normalize_cloud_path,
+    normalize_strm_redirect_host, relative_strm_path, shorten_output_rel_path,
 };
 use hexgate_db::{RemoteFileCacheRow, Store};
 use serde::{Deserialize, Serialize};
@@ -17,13 +17,15 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::baseline::{
-    load_baseline_snapshot_with_meta, save_baseline_snapshot, BaselineFileEntry, BaselineSnapshot,
-    ObservedFile,
+    BaselineFileEntry, BaselineSnapshot, ObservedFile, load_baseline_snapshot_with_meta,
+    save_baseline_snapshot,
 };
 
 const SIDECAR_USER_AGENT: &str = "Hexgate-Rust/1.0";
 const NON_115_SIDECAR_CONCURRENCY: usize = 4;
 const REMOTE_CACHE_BATCH_SIZE: usize = 500;
+const MAX_BASELINE_ORPHANS_PER_RUN: usize = 500;
+const MAX_UNTRACKED_ORPHANS_PER_RUN: usize = 200;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -53,6 +55,8 @@ pub struct StrmRunReport {
     pub metadata_skipped: usize,
     pub orphans_deleted: usize,
     pub orphan_guard_triggered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphan_guard_reason: Option<String>,
     pub pickcodes_cached: usize,
     #[serde(default)]
     pub remote_files_cached: usize,
@@ -74,6 +78,9 @@ impl StrmRunReport {
         self.metadata_skipped += other.metadata_skipped;
         self.orphans_deleted += other.orphans_deleted;
         self.orphan_guard_triggered |= other.orphan_guard_triggered;
+        if self.orphan_guard_reason.is_none() {
+            self.orphan_guard_reason = other.orphan_guard_reason;
+        }
         self.pickcodes_cached += other.pickcodes_cached;
         self.remote_files_cached += other.remote_files_cached;
         self.observed_files.extend(other.observed_files);
@@ -174,8 +181,8 @@ pub struct StrmTaskCheckReport {
 /// `Config.CheckStrmReady()`), returning exact user-facing `missing[]` items.
 pub fn check_strm_ready(cfg: &HexgateConfig, has_active_driver: bool) -> StrmReadyCheckResult {
     let mut missing = Vec::new();
-    let has_host = !normalize_strm_redirect_host(&cfg.strm.redirect_host, &cfg.system.host, 0)
-        .is_empty();
+    let has_host =
+        !normalize_strm_redirect_host(&cfg.strm.redirect_host, &cfg.system.host, 0).is_empty();
     if !has_host {
         missing.push("服务器地址未填写（请在「配置」中填写本机 IP 或域名）".to_owned());
     }
@@ -287,7 +294,8 @@ async fn check_strm_task_inner(
         let (is_shared_dir, excluded_nested) =
             collect_excluded_nested_roots(&output_root, &configured_dirs);
         if !is_shared_dir {
-            let existing = collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
+            let existing =
+                collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
             for p in existing {
                 if !expected_strm_paths.contains(&p) {
                     report.orphans.push(p.to_string_lossy().into_owned());
@@ -415,14 +423,9 @@ impl StrmGenerator {
     /// Accepts `None` / empty string (default client), `"direct"`/`"none"`/`"off"` (`.no_proxy()`),
     /// or a proxy URL (`http://...`, `socks5://...`).
     pub fn set_system_proxy(&self, proxy: Option<String>) {
-        let normalized = proxy
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty());
+        let normalized = proxy.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
         {
-            let mut guard = self
-                .system_proxy
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.system_proxy.write().unwrap_or_else(|e| e.into_inner());
             if *guard == normalized {
                 return;
             }
@@ -668,6 +671,7 @@ impl StrmGenerator {
         let entry_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
         let entry_media_type = task.media_type.trim().to_owned();
         let mut expected_strm_paths = HashSet::new();
+        let mut expected_sidecar_paths = HashSet::new();
         let mut strm_jobs: Vec<(PathBuf, String, bool, StrmGeneratedEntry)> = Vec::new();
         let mut meta_jobs: Vec<(VfsFile, PathBuf)> = Vec::new();
         let mut file_map: HashMap<String, BaselineFileEntry> = HashMap::with_capacity(files.len());
@@ -678,7 +682,9 @@ impl StrmGenerator {
             }
             if f.is_dir {
                 if !f.id.is_empty() && !f.path.is_empty() {
-                    dir_map.entry(f.id.clone()).or_insert_with(|| f.path.clone());
+                    dir_map
+                        .entry(f.id.clone())
+                        .or_insert_with(|| f.path.clone());
                 }
                 continue;
             }
@@ -739,7 +745,9 @@ impl StrmGenerator {
                         strm_jobs.push((out_path, content, refresh_pickcode, gen_entry));
                     }
                     Ok(None) => {}
-                    Err(e) => report.errors.push(format!("unsafe strm path {}: {e}", f.path)),
+                    Err(e) => report
+                        .errors
+                        .push(format!("unsafe strm path {}: {e}", f.path)),
                 }
             } else if task.download_metadata && meta_exts.contains(&ext) {
                 match resolve_sidecar_output_path(
@@ -749,6 +757,7 @@ impl StrmGenerator {
                     task.strip_prefix,
                 ) {
                     Ok(Some((_rel, out_path))) => {
+                        expected_sidecar_paths.insert(out_path.clone());
                         meta_jobs.push((f, out_path));
                     }
                     Ok(None) => {}
@@ -812,106 +821,6 @@ impl StrmGenerator {
                 .await;
         }
 
-        // 5. Safe orphan cleanup with multi-layer circuit breaker + multi-task shared/nested guards:
-        //    - Shared output_dir guard: if >= 2 configured tasks share the same output_dir, skip deletion
-        //    - Nested output_dir guard: exclude subdirectories owned by sibling tasks
-        //    - Generation fencing: if binding_generation advanced mid-run, skip deletion
-        //    - Never clean when scan had errors, was cancelled, or remote returned zero files
-        //    - Coverage guard: require >= 80% retention on non-trivial libraries (>= 5 files)
-        //    - Per-run hard cap: refuse automatic deletion if > 50 orphans in a single pass
-        //    - Symlink escape guard: canonicalize and confirm every target stays strictly inside output_root
-        if task.clean_orphans && !opts.is_cancelled() {
-            let configured_dirs = collect_configured_output_dirs(global_cfg, &opts.all_output_dirs);
-            let (is_shared_dir, excluded_nested) =
-                collect_excluded_nested_roots(&output_root, &configured_dirs);
-
-            let latest_gen = self
-                .store
-                .get_binding_generation_high_water()
-                .await
-                .unwrap_or(effective_gen);
-            let gen_changed = latest_gen > effective_gen;
-
-            if is_shared_dir || gen_changed {
-                let existing_strms =
-                    collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
-                let has_orphans = existing_strms
-                    .iter()
-                    .any(|p| !expected_strm_paths.contains(p));
-                if has_orphans || is_shared_dir {
-                    report.orphan_guard_triggered = true;
-                    warn!(
-                        task = %task.name,
-                        shared_dir = is_shared_dir,
-                        gen_changed,
-                        output_dir = %output_root.display(),
-                        "orphan deletion guard triggered (shared output_dir or generation fence)"
-                    );
-                }
-            } else {
-                let existing_strms =
-                    collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
-                let orphans: Vec<PathBuf> = existing_strms
-                    .iter()
-                    .filter(|p| !expected_strm_paths.contains(*p))
-                    .cloned()
-                    .collect();
-
-                if !orphans.is_empty() {
-                    let retained = existing_strms.len().saturating_sub(orphans.len());
-                    let low_coverage =
-                        existing_strms.len() >= 5 && (retained * 100 < existing_strms.len() * 80);
-                    let over_cap = orphans.len() > 50;
-                    let scan_unhealthy =
-                        !report.errors.is_empty() || report.total_remote_files == 0;
-
-                    if scan_unhealthy || low_coverage || over_cap {
-                        report.orphan_guard_triggered = true;
-                        warn!(
-                            task = %task.name,
-                            existing = existing_strms.len(),
-                            orphans = orphans.len(),
-                            remote = report.total_remote_files,
-                            errors = report.errors.len(),
-                            "orphan deletion guard triggered, skipping deletion"
-                        );
-                    } else {
-                        let canon_root = std::fs::canonicalize(&output_root)
-                            .unwrap_or_else(|_| output_root.clone());
-                        let canon_excluded: Vec<PathBuf> = excluded_nested
-                            .iter()
-                            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-                            .collect();
-                        for p in orphans {
-                            let Ok(meta) = fs::symlink_metadata(&p).await else {
-                                continue;
-                            };
-                            if !meta.file_type().is_file() {
-                                continue;
-                            }
-                            let Ok(canon_p) = std::fs::canonicalize(&p) else {
-                                continue;
-                            };
-                            if !canon_p.starts_with(&canon_root) || canon_p == canon_root {
-                                warn!(path = %p.display(), "skipping orphan outside output_root");
-                                continue;
-                            }
-                            if canon_excluded.iter().any(|ex| canon_p.starts_with(ex)) {
-                                warn!(path = %p.display(), "skipping orphan owned by nested sibling task");
-                                continue;
-                            }
-                            if fs::remove_file(&canon_p).await.is_ok() {
-                                report.orphans_deleted += 1;
-                                report.removed_paths.push(p.to_string_lossy().into_owned());
-                            }
-                        }
-                        report.removed_paths.sort();
-                    }
-                }
-            }
-        }
-
-        let processed = (report.strm_written + report.strm_unchanged) as i64;
         let account_key = opts
             .account_key
             .as_deref()
@@ -937,6 +846,278 @@ impl StrmGenerator {
                     name.to_owned()
                 }
             });
+
+        // 5. Safe orphan cleanup with baseline-ownership tracking + multi-layer circuit breaker:
+        //    - Generation fencing: if binding_generation advanced mid-run, skip all deletion
+        //    - Shared output_dir: safely delete orphans provably owned by THIS task's previous
+        //      baseline (protecting sibling tasks' files), while reporting guard if untracked
+        //      foreign/unindexed orphans remain on disk
+        //    - Dedicated output_dir: partition orphans into baseline-owned vs untracked so pure
+        //      folder moves/renames cleanly delete old `.strm` files without tripping a naive 20%
+        //      or 50-file ceiling, while preserving protection against misconfigured output dirs
+        //    - Nested output_dir guard: exclude subdirectories owned by sibling tasks
+        //    - Symlink escape guard: canonicalize and confirm every target stays strictly inside
+        //      output_root, then prune newly emptied parent directories up to output_root
+        if task.clean_orphans && !opts.is_cancelled() {
+            let configured_dirs = collect_configured_output_dirs(global_cfg, &opts.all_output_dirs);
+            let (is_shared_dir, excluded_nested) =
+                collect_excluded_nested_roots(&output_root, &configured_dirs);
+
+            let latest_gen = self
+                .store
+                .get_binding_generation_high_water()
+                .await
+                .unwrap_or(effective_gen);
+            let gen_changed = latest_gen > effective_gen;
+
+            if gen_changed {
+                let existing_strms =
+                    collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
+                let has_orphans = existing_strms
+                    .iter()
+                    .any(|p| !expected_strm_paths.contains(p));
+                if has_orphans {
+                    report.orphan_guard_triggered = true;
+                    report.orphan_guard_reason = Some("绑定代际变更，已跳过孤儿清理".to_owned());
+                    warn!(
+                        task = %task.name,
+                        gen_changed,
+                        output_dir = %output_root.display(),
+                        "orphan deletion guard triggered (generation fence)"
+                    );
+                }
+            } else {
+                let (prev_owned_strms, prev_owned_sidecars) =
+                    collect_previous_baseline_owned_paths(
+                        &self.store,
+                        &baseline_key,
+                        effective_gen,
+                        &root_path,
+                        &output_root,
+                        task.strip_prefix,
+                        &meta_exts,
+                    )
+                    .await;
+                let canon_root =
+                    std::fs::canonicalize(&output_root).unwrap_or_else(|_| output_root.clone());
+                let canon_excluded: Vec<PathBuf> = excluded_nested
+                    .iter()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                    .collect();
+
+                if is_shared_dir {
+                    let scan_unhealthy = !report.errors.is_empty()
+                        || (report.total_remote_files == 0 && prev_owned_strms.len() >= 5);
+                    let mut baseline_orphans: Vec<PathBuf> = prev_owned_strms
+                        .iter()
+                        .filter(|p| !expected_strm_paths.contains(*p))
+                        .cloned()
+                        .collect();
+                    baseline_orphans.sort();
+
+                    if !baseline_orphans.is_empty() {
+                        let is_move_like = report.strm_written >= baseline_orphans.len();
+                        let over_cap =
+                            baseline_orphans.len() > MAX_BASELINE_ORPHANS_PER_RUN && !is_move_like;
+                        if scan_unhealthy || over_cap {
+                            report.orphan_guard_triggered = true;
+                            report.orphan_guard_reason = Some(if !report.errors.is_empty() {
+                                "扫描存在错误，已跳过孤儿清理".to_owned()
+                            } else if report.total_remote_files == 0 {
+                                "远端目录返回 0 个文件，已触发安全保护跳过孤儿清理".to_owned()
+                            } else {
+                                format!(
+                                    "单次待清理旧 STRM 过多（{} 个），已触发安全保护",
+                                    baseline_orphans.len()
+                                )
+                            });
+                            warn!(
+                                task = %task.name,
+                                shared_dir = true,
+                                baseline_orphans = baseline_orphans.len(),
+                                remote = report.total_remote_files,
+                                errors = report.errors.len(),
+                                "orphan deletion guard triggered in shared output_dir"
+                            );
+                        } else {
+                            for p in baseline_orphans {
+                                if delete_confined_orphan_file(
+                                    &p,
+                                    &canon_root,
+                                    &canon_excluded,
+                                    &output_root,
+                                )
+                                .await
+                                {
+                                    report.orphans_deleted += 1;
+                                    report.removed_paths.push(p.to_string_lossy().into_owned());
+                                }
+                            }
+                            if task.download_metadata {
+                                for sp in prev_owned_sidecars {
+                                    if !expected_sidecar_paths.contains(&sp) {
+                                        let _ = delete_confined_orphan_file(
+                                            &sp,
+                                            &canon_root,
+                                            &canon_excluded,
+                                            &output_root,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            report.removed_paths.sort();
+                        }
+                    }
+
+                    // Check if untracked .strm files remain on disk (e.g., sibling tasks' files
+                    // or pre-existing files without baseline ownership).
+                    let existing_strms =
+                        collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
+                    let has_remaining_untracked = existing_strms
+                        .iter()
+                        .any(|p| !expected_strm_paths.contains(p));
+                    if has_remaining_untracked {
+                        report.orphan_guard_triggered = true;
+                        if report.orphan_guard_reason.is_none() {
+                            report.orphan_guard_reason = Some(
+                                "多任务共用输出目录，仅清理本任务基线已追踪的旧 STRM（其余文件已保留）"
+                                    .to_owned(),
+                            );
+                        }
+                        warn!(
+                            task = %task.name,
+                            shared_dir = true,
+                            deleted = report.orphans_deleted,
+                            output_dir = %output_root.display(),
+                            "shared output_dir contains untracked .strm files; preserved non-baseline files"
+                        );
+                    }
+                } else {
+                    let existing_strms =
+                        collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
+                    let orphans: Vec<PathBuf> = existing_strms
+                        .iter()
+                        .filter(|p| !expected_strm_paths.contains(*p))
+                        .cloned()
+                        .collect();
+
+                    if !orphans.is_empty() {
+                        let scan_unhealthy = !report.errors.is_empty()
+                            || (report.total_remote_files == 0 && existing_strms.len() >= 5);
+                        if scan_unhealthy {
+                            report.orphan_guard_triggered = true;
+                            report.orphan_guard_reason = Some(if !report.errors.is_empty() {
+                                "扫描存在错误，已跳过孤儿清理".to_owned()
+                            } else {
+                                "远端目录返回 0 个文件，已触发安全保护跳过孤儿清理".to_owned()
+                            });
+                            warn!(
+                                task = %task.name,
+                                existing = existing_strms.len(),
+                                orphans = orphans.len(),
+                                remote = report.total_remote_files,
+                                errors = report.errors.len(),
+                                "orphan deletion guard triggered (unhealthy scan), skipping deletion"
+                            );
+                        } else {
+                            let mut baseline_orphans = Vec::new();
+                            let mut untracked_orphans = Vec::new();
+                            for p in orphans {
+                                if prev_owned_strms.contains(&p) {
+                                    baseline_orphans.push(p);
+                                } else {
+                                    untracked_orphans.push(p);
+                                }
+                            }
+
+                            let mut to_delete = Vec::new();
+                            if !baseline_orphans.is_empty() {
+                                let is_move_like = report.strm_written >= baseline_orphans.len();
+                                if baseline_orphans.len() > MAX_BASELINE_ORPHANS_PER_RUN
+                                    && !is_move_like
+                                {
+                                    report.orphan_guard_triggered = true;
+                                    report.orphan_guard_reason = Some(format!(
+                                        "单次待清理旧 STRM 过多（{} 个），已触发安全保护",
+                                        baseline_orphans.len()
+                                    ));
+                                    warn!(
+                                        task = %task.name,
+                                        baseline_orphans = baseline_orphans.len(),
+                                        written = report.strm_written,
+                                        "baseline orphan deletion guard triggered"
+                                    );
+                                } else {
+                                    to_delete.extend(baseline_orphans);
+                                }
+                            }
+
+                            if !untracked_orphans.is_empty() {
+                                let is_move_like =
+                                    report.strm_written >= untracked_orphans.len().div_ceil(2);
+                                let total_vs_untracked =
+                                    expected_strm_paths.len() + untracked_orphans.len();
+                                let low_coverage = untracked_orphans.len() >= 10
+                                    && !is_move_like
+                                    && expected_strm_paths.len() * 100 < total_vs_untracked * 50;
+                                let over_cap = untracked_orphans.len()
+                                    > MAX_UNTRACKED_ORPHANS_PER_RUN
+                                    && report.strm_written < untracked_orphans.len();
+                                if low_coverage || over_cap {
+                                    report.orphan_guard_triggered = true;
+                                    if report.orphan_guard_reason.is_none() {
+                                        report.orphan_guard_reason = Some(format!(
+                                            "存在 {} 个非本任务基线记录的旧 STRM，已触发安全保护跳过清理",
+                                            untracked_orphans.len()
+                                        ));
+                                    }
+                                    warn!(
+                                        task = %task.name,
+                                        untracked_orphans = untracked_orphans.len(),
+                                        expected = expected_strm_paths.len(),
+                                        written = report.strm_written,
+                                        "untracked orphan deletion guard triggered"
+                                    );
+                                } else {
+                                    to_delete.extend(untracked_orphans);
+                                }
+                            }
+
+                            for p in to_delete {
+                                if delete_confined_orphan_file(
+                                    &p,
+                                    &canon_root,
+                                    &canon_excluded,
+                                    &output_root,
+                                )
+                                .await
+                                {
+                                    report.orphans_deleted += 1;
+                                    report.removed_paths.push(p.to_string_lossy().into_owned());
+                                }
+                            }
+                            if task.download_metadata && !report.orphan_guard_triggered {
+                                for sp in prev_owned_sidecars {
+                                    if !expected_sidecar_paths.contains(&sp) {
+                                        let _ = delete_confined_orphan_file(
+                                            &sp,
+                                            &canon_root,
+                                            &canon_excluded,
+                                            &output_root,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            report.removed_paths.sort();
+                        }
+                    }
+                }
+            }
+        }
+
+        let processed = (report.strm_written + report.strm_unchanged) as i64;
 
         if !baseline_key.is_empty() && !opts.is_cancelled() {
             let now_ts = chrono::Utc::now().timestamp();
@@ -1261,6 +1442,64 @@ impl StrmGenerator {
         remove_confined_file(&output_root, &out_path).await
     }
 
+    /// Relocate an existing local sidecar file from `old_cloud_path` to `new_cloud_path`
+    /// inside `output_root` without re-downloading from cloud storage, pruning empty old parent
+    /// directories afterward. Returns `Ok(true)` if the local file was moved.
+    pub(crate) async fn move_single_sidecar(
+        &self,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        old_cloud_path: &str,
+        new_cloud_path: &str,
+    ) -> Result<bool> {
+        let output_root = PathBuf::from(effective_output_dir(task, global_cfg));
+        if !fs::try_exists(&output_root).await.unwrap_or(false) {
+            return Ok(false);
+        }
+        let root_path = normalize_cloud_path(&task.path);
+        let Some((_old_rel, old_out)) = resolve_sidecar_output_path(
+            &output_root,
+            old_cloud_path,
+            &root_path,
+            task.strip_prefix,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some((_new_rel, new_out)) = resolve_sidecar_output_path(
+            &output_root,
+            new_cloud_path,
+            &root_path,
+            task.strip_prefix,
+        )?
+        else {
+            return Ok(false);
+        };
+        if old_out == new_out {
+            return Ok(false);
+        }
+        let Ok(meta) = fs::symlink_metadata(&old_out).await else {
+            return Ok(false);
+        };
+        if !meta.file_type().is_file() {
+            return Ok(false);
+        }
+        let canon_root =
+            std::fs::canonicalize(&output_root).unwrap_or_else(|_| output_root.clone());
+        let Ok(canon_old) = std::fs::canonicalize(&old_out) else {
+            return Ok(false);
+        };
+        if !canon_old.starts_with(&canon_root) || canon_old == canon_root {
+            return Ok(false);
+        }
+        if let Some(parent) = new_out.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        fs::rename(&canon_old, &new_out).await?;
+        prune_empty_parent_dirs(&canon_root, &canon_old).await;
+        Ok(true)
+    }
+
     /// Targeted STRM refresh for a known set of newly organized/uploaded cloud paths without
     /// scanning the entire library tree (replaces full `run_task` in post-organizer pipelines).
     /// When `task.download_metadata` is enabled, also downloads sibling sidecar metadata files
@@ -1364,11 +1603,8 @@ impl StrmGenerator {
             .filter(|s| !s.is_empty())
             .unwrap_or(driver_account_name);
         let task_name = task.name.trim();
-        let key_scope = crate::incremental::resolve_baseline_key_scope(
-            task_name,
-            &global_cfg.tasks,
-            false,
-        );
+        let key_scope =
+            crate::incremental::resolve_baseline_key_scope(task_name, &global_cfg.tasks, false);
         let mut updated_snapshot = match crate::incremental::load_task_baseline_with_fallback(
             &self.store,
             account_key,
@@ -1467,50 +1703,82 @@ impl StrmGenerator {
 
             // When metadata download is enabled or >= 2 targeted entries share this directory,
             // list the directory once to resolve both media files and sibling sidecars in 1 call.
-            let should_list_dir =
-                task.download_metadata || count_by_parent.get(&parent_path).copied().unwrap_or(0) >= 2;
+            let should_list_dir = task.download_metadata
+                || count_by_parent.get(&parent_path).copied().unwrap_or(0) >= 2;
             if should_list_dir
                 && listed_parent_tried.insert(parent_path.clone())
                 && let Ok(mut children) = driver.list_dir(&dir_id).await
             {
-                for ch in &mut children {
-                    if ch.path.trim().is_empty() && !ch.name.trim().is_empty() {
-                        ch.path = join_cloud_path(&parent_path, &ch.name);
-                    } else if !ch.path.trim().is_empty() {
-                        ch.path = normalize_cloud_path(&ch.path);
-                    }
-                    if ch.parent_id.trim().is_empty() {
-                        ch.parent_id = dir_id.clone();
-                    }
-                }
+                normalize_listed_children(&parent_path, &dir_id, &mut children);
                 cache_inputs.extend(children.iter().cloned());
                 listed_dir_children.insert(parent_path.clone(), children);
             }
 
-            let cached_file = listed_dir_children
-                .get(&parent_path)
-                .and_then(|children| {
-                    children
-                        .iter()
-                        .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(&file_name))
-                        .cloned()
-                });
+            let cached_file = find_listed_child(&listed_dir_children, &parent_path, &file_name);
 
             let mut file = match cached_file {
                 Some(f) => f,
-                None => match driver.search_file_in_dir(&dir_id, &file_name).await {
-                    Ok(Some(f)) => f,
-                    Ok(None) => {
-                        report
-                            .errors
-                            .push(format!("targeted file not found: {norm}"));
-                        continue;
+                None => {
+                    let search_res = driver.search_file_in_dir(&dir_id, &file_name).await;
+                    match search_res {
+                        Ok(Some(f)) => f,
+                        Ok(None) | Err(_) => {
+                            let search_err = search_res.err();
+                            // 115 `/files/search` can lag right after organizer move/rename;
+                            // fall back to a strongly consistent `list_dir` once per parent dir.
+                            let mut fallback_file = None;
+                            let mut list_err = None;
+                            if listed_parent_tried.insert(parent_path.clone()) {
+                                match driver.list_dir(&dir_id).await {
+                                    Ok(mut children) => {
+                                        normalize_listed_children(
+                                            &parent_path,
+                                            &dir_id,
+                                            &mut children,
+                                        );
+                                        cache_inputs.extend(children.iter().cloned());
+                                        listed_dir_children.insert(parent_path.clone(), children);
+                                        fallback_file = find_listed_child(
+                                            &listed_dir_children,
+                                            &parent_path,
+                                            &file_name,
+                                        );
+                                        if fallback_file.is_some() {
+                                            tracing::debug!(
+                                                task = %task.name,
+                                                path = %norm,
+                                                search_had_error = search_err.is_some(),
+                                                "targeted STRM resolved file via list_dir fallback after search miss"
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        list_err = Some(e);
+                                    }
+                                }
+                            }
+                            match fallback_file {
+                                Some(f) => f,
+                                None => {
+                                    let msg = match (search_err, list_err) {
+                                        (Some(se), Some(le)) => {
+                                            format!("lookup {norm}: search={se}; list_dir={le}")
+                                        }
+                                        (Some(se), None) => format!("lookup {norm}: {se}"),
+                                        (None, Some(le)) => {
+                                            format!("lookup {norm}: list_dir fallback failed: {le}")
+                                        }
+                                        (None, None) => {
+                                            format!("targeted file not found: {norm}")
+                                        }
+                                    };
+                                    report.errors.push(msg);
+                                    continue;
+                                }
+                            }
+                        }
                     }
-                    Err(e) => {
-                        report.errors.push(format!("lookup {norm}: {e}"));
-                        continue;
-                    }
-                },
+                }
             };
             if file.path.is_empty() {
                 file.path = norm.clone();
@@ -1683,17 +1951,22 @@ impl StrmGenerator {
                 let Some(dir_id) = dir_cache.get(&parent_path).cloned() else {
                     continue;
                 };
-                let found = listed_dir_children
-                    .get(&parent_path)
-                    .and_then(|children| {
-                        children
-                            .iter()
-                            .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(&file_name))
-                            .cloned()
-                    });
+                let found = find_listed_child(&listed_dir_children, &parent_path, &file_name);
                 let file_opt = match found {
                     Some(f) => Some(f),
-                    None => driver.search_file_in_dir(&dir_id, &file_name).await.ok().flatten(),
+                    None => match driver.search_file_in_dir(&dir_id, &file_name).await {
+                        Ok(Some(f)) => Some(f),
+                        _ => {
+                            if listed_parent_tried.insert(parent_path.clone())
+                                && let Ok(mut children) = driver.list_dir(&dir_id).await
+                            {
+                                normalize_listed_children(&parent_path, &dir_id, &mut children);
+                                cache_inputs.extend(children.iter().cloned());
+                                listed_dir_children.insert(parent_path.clone(), children);
+                            }
+                            find_listed_child(&listed_dir_children, &parent_path, &file_name)
+                        }
+                    },
                 };
                 if let Some(mut vf) = file_opt {
                     vf.path = norm.clone();
@@ -1820,9 +2093,7 @@ impl StrmGenerator {
                     report.metadata_skipped += 1;
                     continue;
                 }
-                if is_115
-                    && let Some(prev) = last_dl_at
-                {
+                if is_115 && let Some(prev) = last_dl_at {
                     let elapsed = prev.elapsed();
                     if elapsed < std::time::Duration::from_secs(1) {
                         tokio::time::sleep(std::time::Duration::from_secs(1) - elapsed).await;
@@ -1895,14 +2166,22 @@ async fn resolve_sidecar_download_key(
     }
     match driver.kind() {
         VfsKind::P115 | VfsKind::P115Open => {
-            if !file.parent_id.trim().is_empty()
-                && !file.name.trim().is_empty()
-                && let Ok(Some(found)) = driver
-                    .search_file_in_dir(&file.parent_id, &file.name)
-                    .await
-                && !found.pick_code.trim().is_empty()
-            {
-                return Ok(found.pick_code.trim().to_owned());
+            if !file.parent_id.trim().is_empty() && !file.name.trim().is_empty() {
+                if let Ok(Some(found)) =
+                    driver.search_file_in_dir(&file.parent_id, &file.name).await
+                    && !found.pick_code.trim().is_empty()
+                {
+                    return Ok(found.pick_code.trim().to_owned());
+                }
+                if let Ok(children) = driver.list_dir(&file.parent_id).await
+                    && let Some(found) = children.into_iter().find(|c| {
+                        !c.is_dir
+                            && c.name.eq_ignore_ascii_case(&file.name)
+                            && !c.pick_code.trim().is_empty()
+                    })
+                {
+                    return Ok(found.pick_code.trim().to_owned());
+                }
             }
             Err(HexError::InvalidInput(
                 "missing pick_code for 115 sidecar".into(),
@@ -1937,6 +2216,32 @@ async fn resolve_sidecar_download_key(
             }
         }
     }
+}
+
+fn normalize_listed_children(parent_path: &str, dir_id: &str, children: &mut [VfsFile]) {
+    for ch in children {
+        if ch.path.trim().is_empty() && !ch.name.trim().is_empty() {
+            ch.path = join_cloud_path(parent_path, &ch.name);
+        } else if !ch.path.trim().is_empty() {
+            ch.path = normalize_cloud_path(&ch.path);
+        }
+        if ch.parent_id.trim().is_empty() {
+            ch.parent_id = dir_id.to_owned();
+        }
+    }
+}
+
+fn find_listed_child(
+    listed_dir_children: &HashMap<String, Vec<VfsFile>>,
+    parent_path: &str,
+    file_name: &str,
+) -> Option<VfsFile> {
+    listed_dir_children.get(parent_path).and_then(|children| {
+        children
+            .iter()
+            .find(|c| !c.is_dir && c.name.eq_ignore_ascii_case(file_name))
+            .cloned()
+    })
 }
 
 fn strip_storage_prefix(raw: &str) -> &str {
@@ -2044,11 +2349,7 @@ pub(crate) fn vfs_file_to_remote_cache_row(
     let name = if !file.name.trim().is_empty() {
         file.name.trim().to_owned()
     } else {
-        norm_path
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_owned()
+        norm_path.rsplit('/').next().unwrap_or_default().to_owned()
     };
     Some(RemoteFileCacheRow {
         id: 0,
@@ -2316,18 +2617,14 @@ fn remap_entry_path_to_root(entry_path: &str, root_path: &str) -> Option<String>
     None
 }
 
-/// Atomically write `bytes` to `path` via a unique sibling `.tmp` file in the same directory
+/// Atomically write `bytes` to `path` via a unique short sibling `.tmp` file in the same directory
 /// followed by `rename`.
 pub async fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).await?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("hexgate");
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_name = format!(".{file_name}.{pid}.{seq}.tmp");
+    let tmp_name = format!(".hexgate.{pid}.{seq}.tmp");
     let tmp_path = parent.join(tmp_name);
     if let Err(e) = fs::write(&tmp_path, bytes).await {
         let _ = fs::remove_file(&tmp_path).await;
@@ -2378,7 +2675,8 @@ async fn remove_confined_file(output_root: &Path, out_path: &Path) -> Result<boo
     if !meta.file_type().is_file() {
         return Ok(false);
     }
-    let canon_root = std::fs::canonicalize(output_root).unwrap_or_else(|_| output_root.to_path_buf());
+    let canon_root =
+        std::fs::canonicalize(output_root).unwrap_or_else(|_| output_root.to_path_buf());
     let Ok(canon_p) = std::fs::canonicalize(out_path) else {
         return Ok(false);
     };
@@ -2387,7 +2685,120 @@ async fn remove_confined_file(output_root: &Path, out_path: &Path) -> Result<boo
         return Ok(false);
     }
     fs::remove_file(&canon_p).await?;
+    prune_empty_parent_dirs(&canon_root, &canon_p).await;
     Ok(true)
+}
+
+async fn prune_empty_parent_dirs(canon_root: &Path, removed_file: &Path) {
+    let mut cur = removed_file.parent().map(Path::to_path_buf);
+    while let Some(dir) = cur {
+        if dir == canon_root || !dir.starts_with(canon_root) {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&dir).await else {
+            break;
+        };
+        if !meta.file_type().is_dir() {
+            break;
+        }
+        if fs::remove_dir(&dir).await.is_err() {
+            break;
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+}
+
+async fn delete_confined_orphan_file(
+    p: &Path,
+    canon_root: &Path,
+    canon_excluded: &[PathBuf],
+    _output_root: &Path,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p).await else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(canon_p) = std::fs::canonicalize(p) else {
+        return false;
+    };
+    if !canon_p.starts_with(canon_root) || canon_p == canon_root {
+        warn!(path = %p.display(), "skipping orphan outside output_root");
+        return false;
+    }
+    if canon_excluded.iter().any(|ex| canon_p.starts_with(ex)) {
+        warn!(path = %p.display(), "skipping orphan owned by nested sibling task");
+        return false;
+    }
+    if fs::remove_file(&canon_p).await.is_ok() {
+        prune_empty_parent_dirs(canon_root, &canon_p).await;
+        true
+    } else {
+        false
+    }
+}
+
+async fn collect_previous_baseline_owned_paths(
+    store: &Store,
+    baseline_key: &str,
+    effective_gen: i64,
+    root_path: &str,
+    output_root: &Path,
+    strip_prefix: usize,
+    meta_exts: &HashSet<String>,
+) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
+    let mut owned_strms = HashSet::new();
+    let mut owned_sidecars = HashSet::new();
+    if baseline_key.trim().is_empty() {
+        return (owned_strms, owned_sidecars);
+    }
+    let Ok(Some(loaded)) = load_baseline_snapshot_with_meta(store, baseline_key).await else {
+        return (owned_strms, owned_sidecars);
+    };
+    if loaded.binding_generation > 0 && loaded.binding_generation != effective_gen {
+        return (owned_strms, owned_sidecars);
+    }
+    if !loaded.snapshot.root_path.trim().is_empty()
+        && normalize_cloud_path(&loaded.snapshot.root_path) != root_path
+    {
+        return (owned_strms, owned_sidecars);
+    }
+    if !loaded.output_dir.trim().is_empty()
+        && normalize_dir_for_compare(Path::new(&loaded.output_dir))
+            != normalize_dir_for_compare(output_root)
+    {
+        return (owned_strms, owned_sidecars);
+    }
+    for obs in &loaded.snapshot.files {
+        if let Ok(Some((_rel, out_path))) =
+            resolve_strm_output_path(output_root, &obs.path, root_path, strip_prefix)
+        {
+            owned_strms.insert(out_path);
+        }
+    }
+    for entry in loaded.snapshot.file_map.values() {
+        if entry.is_media {
+            if let Ok(Some((_rel, out_path))) =
+                resolve_strm_output_path(output_root, &entry.path, root_path, strip_prefix)
+            {
+                owned_strms.insert(out_path);
+            }
+        } else {
+            let ext = Path::new(&entry.name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_default();
+            if meta_exts.contains(&ext)
+                && let Ok(Some((_rel, out_path))) =
+                    resolve_sidecar_output_path(output_root, &entry.path, root_path, strip_prefix)
+            {
+                owned_sidecars.insert(out_path);
+            }
+        }
+    }
+    (owned_strms, owned_sidecars)
 }
 
 fn collect_configured_output_dirs(global_cfg: &StrmConfig, explicit: &[String]) -> Vec<String> {
@@ -2466,7 +2877,10 @@ async fn collect_local_strm_files_excluding(
             if let Ok(ft) = entry.file_type().await {
                 if ft.is_dir() {
                     let norm_p = normalize_dir_for_compare(&p);
-                    if excluded_roots.iter().any(|ex| norm_p == *ex || norm_p.starts_with(ex)) {
+                    if excluded_roots
+                        .iter()
+                        .any(|ex| norm_p == *ex || norm_p.starts_with(ex))
+                    {
                         continue;
                     }
                     stack.push(p);
@@ -2671,7 +3085,10 @@ mod tests {
         tokio::fs::write(&orphan, "old").await.unwrap();
 
         // Passing 0 auto-resolves real binding_generation from DB high-water mark (>= 1)
-        let r1 = generator.run_task(driver.clone(), &global, &task, 0).await.unwrap();
+        let r1 = generator
+            .run_task(driver.clone(), &global, &task, 0)
+            .await
+            .unwrap();
         assert_eq!(r1.strm_written, 1);
         assert_eq!(r1.orphans_deleted, 1);
         assert_eq!(r1.pickcodes_cached, 1);
@@ -2694,31 +3111,48 @@ mod tests {
         );
 
         // Second run skips unchanged file
-        let r2 = generator.run_task(driver.clone(), &global, &task, 0).await.unwrap();
+        let r2 = generator
+            .run_task(driver.clone(), &global, &task, 0)
+            .await
+            .unwrap();
         assert_eq!(r2.strm_written, 0);
         assert_eq!(r2.strm_unchanged, 1);
 
         // task.mode = "skip" with pickcode format heals stale/changed pickcode (Go generator.go:368-378)
         let stale_url = "http://127.0.0.1:2084/strm/api/302?pickcode=pc_stale_old&path=Media%2FMovies%2FInception%20%282010%29.mkv";
         tokio::fs::write(&expected, stale_url).await.unwrap();
-        let r3 = generator.run_task(driver.clone(), &global, &task, 0).await.unwrap();
+        let r3 = generator
+            .run_task(driver.clone(), &global, &task, 0)
+            .await
+            .unwrap();
         assert_eq!(r3.strm_written, 1);
         assert_eq!(r3.strm_unchanged, 0);
         assert_eq!(tokio::fs::read_to_string(&expected).await.unwrap(), content);
 
         // Trailing whitespace/newline with matching pickcode URL is still skipped in skip mode
-        tokio::fs::write(&expected, format!("{content}\n")).await.unwrap();
-        let r3b = generator.run_task(driver.clone(), &global, &task, 0).await.unwrap();
+        tokio::fs::write(&expected, format!("{content}\n"))
+            .await
+            .unwrap();
+        let r3b = generator
+            .run_task(driver.clone(), &global, &task, 0)
+            .await
+            .unwrap();
         assert_eq!(r3b.strm_written, 0);
         assert_eq!(r3b.strm_unchanged, 1);
 
         // task.mode = "skip" in path format preserves manually customized strm content
         task.strm_format = "path".into();
         tokio::fs::write(&expected, "custom-url").await.unwrap();
-        let r3c = generator.run_task(driver.clone(), &global, &task, 0).await.unwrap();
+        let r3c = generator
+            .run_task(driver.clone(), &global, &task, 0)
+            .await
+            .unwrap();
         assert_eq!(r3c.strm_written, 0);
         assert_eq!(r3c.strm_unchanged, 1);
-        assert_eq!(tokio::fs::read_to_string(&expected).await.unwrap(), "custom-url");
+        assert_eq!(
+            tokio::fs::read_to_string(&expected).await.unwrap(),
+            "custom-url"
+        );
 
         // task.mode = "overwrite" overwrites customized strm content back to generated URL
         task.strm_format = "pickcode".into();
@@ -2781,7 +3215,9 @@ mod tests {
         // Sibling task's file inside nested_dir MUST be protected, while parent's own orphan is deleted.
         let sibling_strm = nested_dir.join("Evangelion.strm");
         let own_orphan = root_dir.join("Stale.strm");
-        tokio::fs::write(&sibling_strm, "keep-sibling").await.unwrap();
+        tokio::fs::write(&sibling_strm, "keep-sibling")
+            .await
+            .unwrap();
         tokio::fs::write(&own_orphan, "delete-me").await.unwrap();
 
         let driver = Arc::new(MockDriver {
@@ -2822,11 +3258,16 @@ mod tests {
             .unwrap();
         assert_eq!(rep.orphans_deleted, 1);
         assert!(!own_orphan.exists(), "own orphan should be deleted");
-        assert!(sibling_strm.exists(), "nested sibling strm must be protected");
+        assert!(
+            sibling_strm.exists(),
+            "nested sibling strm must be protected"
+        );
 
         // Shared output_dir (2 tasks pointing to same root_dir) blocks automatic orphan deletion
         let shared_orphan = root_dir.join("SharedSibling.strm");
-        tokio::fs::write(&shared_orphan, "keep-shared").await.unwrap();
+        tokio::fs::write(&shared_orphan, "keep-shared")
+            .await
+            .unwrap();
         let global_shared = StrmConfig {
             tasks: vec![
                 task_parent.clone(),
@@ -2845,11 +3286,15 @@ mod tests {
             .unwrap();
         assert!(rep_shared.orphan_guard_triggered);
         assert_eq!(rep_shared.orphans_deleted, 0);
-        assert!(shared_orphan.exists(), "shared output_dir orphan must not be deleted");
+        assert!(
+            shared_orphan.exists(),
+            "shared output_dir orphan must not be deleted"
+        );
     }
 
     #[tokio::test]
-    async fn sidecar_download_sends_matching_user_agent_header_and_supports_non_115_without_pickcode() {
+    async fn sidecar_download_sends_matching_user_agent_header_and_supports_non_115_without_pickcode()
+     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2990,7 +3435,10 @@ mod tests {
             ..Default::default()
         };
 
-        let rep = generator.run_task(driver_115, &global, &task, 1).await.unwrap();
+        let rep = generator
+            .run_task(driver_115, &global, &task, 1)
+            .await
+            .unwrap();
         assert_eq!(rep.metadata_downloaded, 1);
         assert!(rep.errors.is_empty());
         assert_eq!(*resolved_key.lock().unwrap(), "pc_nfo");
@@ -3270,8 +3718,8 @@ mod tests {
         }
 
         let db = Database::open_in_memory().await.unwrap();
-        let generator = StrmGenerator::new(db.store().clone(), EventBus::new(16))
-            .with_system_host("10.0.0.8");
+        let generator =
+            StrmGenerator::new(db.store().clone(), EventBus::new(16)).with_system_host("10.0.0.8");
         let tmp = tempfile::tempdir().unwrap();
 
         let driver = Arc::new(TargetedDriver {
@@ -3478,7 +3926,10 @@ mod tests {
         assert_eq!(entry.media_type, "movie");
 
         assert_eq!(rep1.orphans_deleted, 1);
-        assert_eq!(rep1.removed_paths, vec![orphan.to_string_lossy().into_owned()]);
+        assert_eq!(
+            rep1.removed_paths,
+            vec![orphan.to_string_lossy().into_owned()]
+        );
 
         // Second identical run in skip mode writes nothing -> added_entries & removed_paths empty
         let rep2 = generator
@@ -3711,7 +4162,7 @@ mod tests {
 
     #[tokio::test]
     async fn mid_run_binding_generation_fence_skips_orphan_deletion_even_when_explicit_gen_positive()
-    {
+     {
         struct GenerationBumpingDriver {
             store: Store,
             files: Vec<VfsFile>,
@@ -3823,10 +4274,7 @@ mod tests {
         };
 
         // Call with EXPLICIT binding_generation = 1 (>= 1, production manual & scheduled path)
-        let rep = generator
-            .run_task(driver, &global, &task, 1)
-            .await
-            .unwrap();
+        let rep = generator.run_task(driver, &global, &task, 1).await.unwrap();
         assert!(
             rep.orphan_guard_triggered,
             "mid-run generation bump must trigger orphan guard even when binding_generation >= 1"
@@ -3898,9 +4346,16 @@ mod tests {
         seed_snap
             .dir_map
             .insert("dir:/Movies".into(), "/Movies".into());
-        save_baseline_snapshot(&store, "uid:12345", &out_match, 1, "dir:/Movies", &seed_snap)
-            .await
-            .unwrap();
+        save_baseline_snapshot(
+            &store,
+            "uid:12345",
+            &out_match,
+            1,
+            "dir:/Movies",
+            &seed_snap,
+        )
+        .await
+        .unwrap();
 
         // 1. Targeted refresh with 4-segment key misses 4-segment row -> safely falls back to 2-segment row
         let four_seg_match = crate::incremental::scoped_baseline_task_key_for_task(
@@ -4123,7 +4578,8 @@ mod tests {
                     let mut buf = vec![0u8; 4096];
                     let _ = sock.read(&mut buf).await;
                     hits.fetch_add(1, Ordering::SeqCst);
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nLAN-DATA";
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nLAN-DATA";
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
             }
@@ -4146,7 +4602,10 @@ mod tests {
 
         // 1. Hot-update system_proxy -> public URL routes through proxy
         generator.set_system_proxy(Some(format!("http://{proxy_addr}")));
-        assert_eq!(generator.system_proxy(), Some(format!("http://{proxy_addr}")));
+        assert_eq!(
+            generator.system_proxy(),
+            Some(format!("http://{proxy_addr}"))
+        );
 
         let pub_file = VfsFile {
             name: "pub.srt".into(),
@@ -4158,7 +4617,10 @@ mod tests {
             .download_sidecar(&driver, &pub_file, &pub_out)
             .await
             .expect("public sidecar must download via hot-reloaded proxy");
-        assert_eq!(tokio::fs::read_to_string(&pub_out).await.unwrap(), "PROXY-DATA");
+        assert_eq!(
+            tokio::fs::read_to_string(&pub_out).await.unwrap(),
+            "PROXY-DATA"
+        );
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
 
         // 2. Loopback/LAN URL MUST bypass system_proxy (`.no_proxy()`)
@@ -4172,7 +4634,10 @@ mod tests {
             .download_sidecar(&driver, &lan_file, &lan_out)
             .await
             .expect("loopback sidecar must bypass proxy");
-        assert_eq!(tokio::fs::read_to_string(&lan_out).await.unwrap(), "LAN-DATA");
+        assert_eq!(
+            tokio::fs::read_to_string(&lan_out).await.unwrap(),
+            "LAN-DATA"
+        );
         assert_eq!(lan_hits.load(Ordering::SeqCst), 1);
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
 
@@ -4193,8 +4658,8 @@ mod tests {
     async fn wave24_a1_apply_targeted_paths_uses_unified_three_level_baseline_fallback() {
         let db = Database::open_in_memory().await.unwrap();
         let store = db.store();
-        let generator = StrmGenerator::new(store.clone(), EventBus::new(16))
-            .with_system_host("10.0.0.8");
+        let generator =
+            StrmGenerator::new(store.clone(), EventBus::new(16)).with_system_host("10.0.0.8");
         let tmp = tempfile::tempdir().unwrap();
         let out_dir = tmp.path().join("movies").to_string_lossy().into_owned();
 
@@ -4224,10 +4689,7 @@ mod tests {
 
         // 1. Seed a 4-segment baseline and call `apply_targeted_paths` WITHOUT explicit baseline_task_key
         let four_seg_key = crate::incremental::scoped_baseline_task_key_for_task(
-            "mock115",
-            "movies",
-            "/Movies",
-            &out_dir,
+            "mock115", "movies", "/Movies", &out_dir,
         );
         let mut snap4 = BaselineSnapshot {
             task_key: four_seg_key.clone(),
@@ -4327,13 +4789,7 @@ mod tests {
             ..Default::default()
         };
         let _ = generator
-            .apply_targeted_paths(
-                driver,
-                &global_dup,
-                &task,
-                &["/Movies/Dune.mkv".into()],
-                1,
-            )
+            .apply_targeted_paths(driver, &global_dup, &task, &["/Movies/Dune.mkv".into()], 1)
             .await
             .unwrap();
         let untouched1 = crate::baseline::load_baseline_snapshot(&store, "movies")
@@ -4391,5 +4847,368 @@ mod tests {
                 "expected StrmGenerator to route public URL through system_proxy: {public_url}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn targeted_single_file_falls_back_to_list_dir_when_search_misses_or_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LaggingSearchDriver {
+            fail_search: bool,
+            search_calls: AtomicUsize,
+            list_calls: AtomicUsize,
+            children: Vec<VfsFile>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageDriver for LaggingSearchDriver {
+            fn kind(&self) -> VfsKind {
+                VfsKind::P115
+            }
+            fn account_name(&self) -> &str {
+                "115-main"
+            }
+            async fn get_dir_by_path(&self, path: &str) -> Result<VfsFile> {
+                Ok(VfsFile {
+                    id: "dir_s01".into(),
+                    name: "Season 1".into(),
+                    path: path.to_owned(),
+                    is_dir: true,
+                    ..Default::default()
+                })
+            }
+            async fn list_dir(&self, _dir_id: &str) -> Result<Vec<VfsFile>> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.children.clone())
+            }
+            async fn search_file_in_dir(
+                &self,
+                _dir_id: &str,
+                _file_name: &str,
+            ) -> Result<Option<VfsFile>> {
+                self.search_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_search {
+                    Err(HexError::upstream("transient 115 search error"))
+                } else {
+                    Ok(None)
+                }
+            }
+            async fn list_flat_tree(
+                &self,
+                _root_id: &str,
+                _root_path: &str,
+                _file_type: Option<u8>,
+            ) -> Result<Vec<VfsFile>> {
+                Ok(vec![])
+            }
+            async fn resolve_download(&self, _pc: &str, _ua: &str) -> Result<DownloadInfo> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn mkdir(&self, _p: &str, _n: &str) -> Result<String> {
+                Ok(String::new())
+            }
+            async fn move_files(&self, _d: &str, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn batch_rename(&self, _r: &HashMap<String, String>) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_files(&self, _ids: &[String]) -> Result<()> {
+                Ok(())
+            }
+            async fn upload_file(&self, _l: &Path, _d: &str, _n: &str) -> Result<UploadOutcome> {
+                Err(HexError::Unsupported("unused".into()))
+            }
+            async fn list_changes(&self, _o: usize, _l: usize) -> Result<Vec<BehaviorEvent>> {
+                Ok(vec![])
+            }
+            async fn space_info(&self) -> Result<SpaceInfo> {
+                Ok(SpaceInfo::default())
+            }
+        }
+
+        let target_path = "/video/每日更新/国漫/雪中悍刀行 (2026)/Season 1/雪中悍刀行 S01E05.mp4";
+        let ep5 = VfsFile {
+            id: "f_ep5".into(),
+            parent_id: "dir_s01".into(),
+            name: "雪中悍刀行 S01E05.mp4".into(),
+            path: String::new(),
+            pick_code: "pc_ep5_fresh".into(),
+            size: 1_471_635_070,
+            sha1: "ABC123".into(),
+            is_dir: false,
+            ..Default::default()
+        };
+
+        for fail_search in [false, true] {
+            let db = hexgate_db::Database::open_in_memory().await.unwrap();
+            let store = db.store().clone();
+            let events = EventBus::new(16);
+            let generator = StrmGenerator::new(store, events);
+            let tmp = tempfile::tempdir().unwrap();
+
+            let drv = Arc::new(LaggingSearchDriver {
+                fail_search,
+                search_calls: AtomicUsize::new(0),
+                list_calls: AtomicUsize::new(0),
+                children: vec![ep5.clone()],
+            });
+
+            let global = StrmConfig::default();
+            let task = StrmTaskConfig {
+                name: "每日更新".into(),
+                path: "/video/每日更新".into(),
+                output_dir: tmp.path().to_string_lossy().into_owned(),
+                storage_type: "115".into(),
+                storage_name: "115-main".into(),
+                download_metadata: false,
+                ..Default::default()
+            };
+
+            let rep = generator
+                .apply_targeted_paths_with_options(
+                    drv.clone(),
+                    &global,
+                    &task,
+                    &[target_path.to_owned()],
+                    1,
+                    StrmRunOptions {
+                        system_host: "http://127.0.0.1:2083".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(rep.strm_written, 1, "fail_search={fail_search}: {rep:?}");
+            assert!(
+                rep.errors.is_empty(),
+                "fail_search={fail_search}: unexpected errors {:?}",
+                rep.errors
+            );
+            assert_eq!(drv.search_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(drv.list_calls.load(Ordering::SeqCst), 1);
+
+            let out_file = tmp
+                .path()
+                .join("国漫/雪中悍刀行 (2026)/Season 1/雪中悍刀行 S01E05.strm");
+            assert!(
+                out_file.exists(),
+                "expected generated STRM at {}",
+                out_file.display()
+            );
+            let content = tokio::fs::read_to_string(&out_file).await.unwrap();
+            assert!(content.contains("pickcode=pc_ep5_fresh"), "got: {content}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_output_dir_cleans_own_moved_and_deleted_strms_while_preserving_sibling() {
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store().clone(), EventBus::new(16));
+        let tmp = tempfile::tempdir().unwrap();
+        let shared_root = tmp.path().join("strm");
+        tokio::fs::create_dir_all(&shared_root).await.unwrap();
+
+        let task_movies = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: String::new(),
+            clean_orphans: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let task_tv = StrmTaskConfig {
+            name: "tv".into(),
+            path: "/TV".into(),
+            output_dir: String::new(),
+            clean_orphans: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let global = StrmConfig {
+            output_dir: shared_root.to_string_lossy().into_owned(),
+            tasks: vec![task_movies.clone(), task_tv],
+            ..Default::default()
+        };
+
+        // Run 1: Task "movies" generates OldDir/Matrix.strm and saves its baseline
+        let drv_v1 = Arc::new(MockDriver {
+            files: vec![
+                VfsFile {
+                    id: "f1".into(),
+                    parent_id: "d_old".into(),
+                    name: "Matrix.mkv".into(),
+                    path: "/Movies/OldDir/Matrix.mkv".into(),
+                    size: 2048,
+                    is_dir: false,
+                    pick_code: "pc_matrix".into(),
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f2".into(),
+                    parent_id: "d_del".into(),
+                    name: "Deleted.mkv".into(),
+                    path: "/Movies/ToDelete/Deleted.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    pick_code: "pc_deleted".into(),
+                    ..Default::default()
+                },
+            ],
+        });
+        let rep1 = generator
+            .run_task(drv_v1, &global, &task_movies, 1)
+            .await
+            .unwrap();
+        assert_eq!(rep1.strm_written, 2);
+        let old_moved = shared_root.join("OldDir/Matrix.strm");
+        let old_deleted = shared_root.join("ToDelete/Deleted.strm");
+        assert!(old_moved.exists());
+        assert!(old_deleted.exists());
+
+        // Sibling task "tv" also owns a file in the exact same shared output_dir
+        let sibling_file = shared_root.join("SiblingShow/S01E01.strm");
+        tokio::fs::create_dir_all(sibling_file.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&sibling_file, "sibling-strm")
+            .await
+            .unwrap();
+
+        // Run 2: User moved Matrix.mkv -> NewDir/Matrix.mkv and deleted Deleted.mkv in 115
+        let drv_v2 = Arc::new(MockDriver {
+            files: vec![VfsFile {
+                id: "f1".into(),
+                parent_id: "d_new".into(),
+                name: "Matrix.mkv".into(),
+                path: "/Movies/NewDir/Matrix.mkv".into(),
+                size: 2048,
+                is_dir: false,
+                pick_code: "pc_matrix".into(),
+                ..Default::default()
+            }],
+        });
+        let rep2 = generator
+            .run_task(drv_v2, &global, &task_movies, 1)
+            .await
+            .unwrap();
+        assert_eq!(rep2.strm_written, 1);
+        assert_eq!(
+            rep2.orphans_deleted, 2,
+            "shared output_dir must delete moved & deleted .strm files owned by this task's baseline"
+        );
+        assert!(shared_root.join("NewDir/Matrix.strm").exists());
+        assert!(!old_moved.exists(), "old moved .strm must be removed");
+        assert!(!old_deleted.exists(), "deleted .strm must be removed");
+        assert!(
+            !shared_root.join("OldDir").exists(),
+            "empty OldDir must be pruned"
+        );
+        assert!(
+            !shared_root.join("ToDelete").exists(),
+            "empty ToDelete dir must be pruned"
+        );
+        assert!(
+            sibling_file.exists(),
+            "sibling task's .strm in shared output_dir must remain untouched"
+        );
+        assert!(
+            rep2.orphan_guard_triggered,
+            "remaining untracked sibling file should still report guard notice"
+        );
+        assert!(rep2.orphan_guard_reason.is_some());
+    }
+
+    #[tokio::test]
+    async fn moving_large_folder_exceeding_old_50_file_and_20_percent_caps_cleans_all_old_strms() {
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store().clone(), EventBus::new(16));
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("tv-strm");
+        let task = StrmTaskConfig {
+            name: "tv-show".into(),
+            path: "/TV".into(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            clean_orphans: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let global = StrmConfig {
+            tasks: vec![task.clone()],
+            ..Default::default()
+        };
+
+        let make_files = |prefix: &str| -> Vec<VfsFile> {
+            (1..=60)
+                .map(|ep| VfsFile {
+                    id: format!("ep_{ep}"),
+                    parent_id: "d_s01".into(),
+                    name: format!("Show S01E{ep:02}.mkv"),
+                    path: format!("/TV/{prefix}/S01/Show S01E{ep:02}.mkv"),
+                    size: 1024,
+                    is_dir: false,
+                    pick_code: format!("pc_{ep}"),
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        // Run 1: 60 episodes under /TV/OldFolder/S01
+        let rep1 = generator
+            .run_task(
+                Arc::new(MockDriver {
+                    files: make_files("OldFolder"),
+                }),
+                &global,
+                &task,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep1.strm_written, 60);
+        assert!(out_dir.join("OldFolder/S01/Show S01E01.strm").exists());
+
+        // Run 2: User moved the entire 60-episode folder to /TV/Archive/ShowA/S01
+        let rep2 = generator
+            .run_task(
+                Arc::new(MockDriver {
+                    files: make_files("Archive/ShowA"),
+                }),
+                &global,
+                &task,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep2.strm_written, 60);
+        assert_eq!(
+            rep2.orphans_deleted, 60,
+            "pure folder move of 60 files must delete all 60 old .strm files without tripping old 50-file/20% cap"
+        );
+        assert!(!rep2.orphan_guard_triggered);
+        assert!(out_dir.join("Archive/ShowA/S01/Show S01E60.strm").exists());
+        assert!(!out_dir.join("OldFolder/S01/Show S01E01.strm").exists());
+        assert!(
+            !out_dir.join("OldFolder").exists(),
+            "empty OldFolder tree must be pruned after deleting all old .strm files"
+        );
+    }
+
+    #[tokio::test]
+    async fn m26_write_bytes_atomic_handles_max_length_filenames() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 245-byte filename (close to NAME_MAX=255; embedding full name in `.tmp` would exceed 255)
+        let long_name = format!("{}.strm", "x".repeat(240));
+        assert_eq!(long_name.len(), 245);
+        let out_path = tmp.path().join(&long_name);
+
+        write_bytes_atomic(&out_path, b"http://127.0.0.1:2083/d/test.mkv\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&out_path).await.unwrap(),
+            "http://127.0.0.1:2083/d/test.mkv\n"
+        );
     }
 }

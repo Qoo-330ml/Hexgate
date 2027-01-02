@@ -62,7 +62,11 @@ pub fn extract_ed2k_info_hash(raw_url: &str) -> Option<String> {
     if trimmed.contains('\n') || trimmed.contains('\r') {
         return None;
     }
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("ed2k://") {
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"ed2k://"))
+    {
         return None;
     }
     let parts: Vec<&str> = trimmed.split('|').collect();
@@ -103,21 +107,19 @@ pub fn parse_offline_url_entry(raw_url: &str) -> (String, i64, bool) {
         return (String::new(), 0, false);
     }
 
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ftp://")
+    if (lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ftp://"))
+        && let Ok(parsed) = Url::parse(trimmed)
+        && let Some(base) = parsed
+            .path_segments()
+            .and_then(|mut segs| segs.next_back())
+            .filter(|s| !s.is_empty() && *s != ".")
     {
-        if let Ok(parsed) = Url::parse(trimmed)
-            && let Some(base) = parsed
-                .path_segments()
-                .and_then(|mut segs| segs.next_back())
-                .filter(|s| !s.is_empty() && *s != ".")
-        {
-            let decoded = urlencoding::decode(base)
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| base.to_owned());
-            let clean = decoded.trim();
-            if !clean.is_empty() && clean != "." && clean != "/" {
-                return (clean.to_owned(), 0, false);
-            }
+        let decoded = urlencoding::decode(base)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| base.to_owned());
+        let clean = decoded.trim();
+        if !clean.is_empty() && clean != "." && clean != "/" {
+            return (clean.to_owned(), 0, false);
         }
     }
 
@@ -484,5 +486,20 @@ ed2k://|file|Dune.2021.chs.srt|90000|33333333333333333333333333333333|/";
         assert_eq!(batches.len(), 1);
         assert!(batches[0].url.contains("2160p"));
         assert!(batches[0].fingerprint.starts_with("mfp#line:"));
+    }
+
+    #[test]
+    fn m25_extract_ed2k_info_hash_is_utf8_safe_on_non_ascii() {
+        assert_eq!(extract_ed2k_info_hash("中文离线链接测试"), None);
+        assert_eq!(
+            extract_ed2k_info_hash(
+                "e中文://|file|movie.mkv|100|0123456789abcdef0123456789abcdef|/"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_ed2k_info_hash("ED2K://|file|电影.mkv|100|0123456789ABCDEF0123456789ABCDEF|/"),
+            Some("0123456789abcdef0123456789abcdef".into())
+        );
     }
 }

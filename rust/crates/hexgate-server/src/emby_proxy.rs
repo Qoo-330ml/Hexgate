@@ -12,12 +12,14 @@
 //! - Transparent HTTP streaming reverse proxy with single trusted `X-Forwarded-For` and upstream
 //!   302/307 STRM `Location` signing/rewriting.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{CloseFrame as AxumCloseFrame, Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Request, State};
 use axum::http::header::{
@@ -49,16 +51,16 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, warn};
 
 use crate::auth::{
-    check_emby_user_playback_access, extract_client_ip, extract_emby_device_id, extract_emby_token,
-    extract_emby_user_id, sign_playback_url, verify_emby_token_for_upstream, EmbyUserAccessStatus,
-    PlaybackAuthIdentity, DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS,
+    check_emby_user_playback_access, check_emby_user_playback_access_with_groups,
+    extract_client_ip, extract_emby_device_id, extract_emby_token, extract_emby_user_id,
+    sign_playback_url, verify_emby_token_for_upstream, EmbyUserAccessStatus, PlaybackAuthIdentity,
+    DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS,
 };
 use crate::redirect302::{
     build_content_disposition, compute_source_key, expired_notice_stream_response,
-    extract_user_agent, fetch_emby_user_group_ids, ip_matches_trusted_proxies,
-    is_expired_notice_enabled, resolve_source_with_context,
-    resolve_source_with_context_and_priority, serve_resolved_playback, should_proxy_stream,
-    OptionalPeerIp,
+    extract_user_agent, ip_matches_trusted_proxies, is_expired_notice_enabled,
+    resolve_source_with_context, resolve_source_with_context_and_priority, serve_resolved_playback,
+    should_proxy_stream, OptionalPeerIp,
 };
 use crate::state::{effective_emby_detail_preheat_debounce_ms, AppState};
 
@@ -320,22 +322,87 @@ fn resolve_upstream_target(state: &AppState, target: &EmbyProxyTarget) -> Option
     }
 }
 
-fn strip_emby_prefix(path: &str) -> &str {
-    let trimmed = path;
-    if let Some(rest) = trimmed.strip_prefix("/emby/") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("/EMBY/") {
-        rest
-    } else if trimmed.len() >= 6 && trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"/emby/") {
-        &trimmed[6..]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Canonicalize an incoming Emby reverse-proxy request path:
+/// - Rejects backslashes, NUL/ASCII control chars, invalid `%` escapes, and percent-encoded
+///   path separators (`%2f`/`%5c`) before matching security or media-intercept routes.
+/// - Percent-decodes remaining valid bytes, collapses consecutive `/`, and resolves `.` / `..`
+///   segments while rejecting any traversal escaping `/`.
+fn canonicalize_emby_proxy_path(raw_path: &str) -> std::result::Result<String, ()> {
+    let bytes = raw_path.as_bytes();
+    let mut decoded_bytes = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' || b == b'\0' || b < 0x20 || b == 0x7F {
+            return Err(());
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = decode_hex_nibble(bytes[i + 1]).ok_or(())?;
+            let lo = decode_hex_nibble(bytes[i + 2]).ok_or(())?;
+            let decoded = (hi << 4) | lo;
+            if decoded == b'\0'
+                || decoded < 0x20
+                || decoded == 0x7F
+                || decoded == b'/'
+                || decoded == b'\\'
+            {
+                return Err(());
+            }
+            decoded_bytes.push(decoded);
+            i += 3;
+        } else {
+            decoded_bytes.push(b);
+            i += 1;
+        }
+    }
+
+    let decoded = String::from_utf8(decoded_bytes).map_err(|_| ())?;
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(());
+            }
+            continue;
+        }
+        stack.push(seg);
+    }
+    if stack.is_empty() {
+        Ok("/".to_owned())
     } else {
-        trimmed.trim_start_matches('/')
+        Ok(format!("/{}", stack.join("/")))
+    }
+}
+
+fn strip_emby_prefix(path: &str) -> String {
+    let Ok(canon) = canonicalize_emby_proxy_path(path) else {
+        return String::new();
+    };
+    if canon.len() >= 6 && canon.as_bytes()[..6].eq_ignore_ascii_case(b"/emby/") {
+        canon[6..].to_owned()
+    } else {
+        canon.trim_start_matches('/').to_owned()
     }
 }
 
 fn is_forgot_password_path(path: &str) -> bool {
-    let sub = strip_emby_prefix(path).trim_end_matches('/');
-    let low = sub.to_ascii_lowercase();
+    let sub = strip_emby_prefix(path);
+    let low = sub.trim_end_matches('/').to_ascii_lowercase();
     low == "users/forgotpassword" || low.starts_with("users/forgotpassword/")
 }
 
@@ -356,15 +423,14 @@ fn is_websocket_upgrade(headers: &HeaderMap, path: &str) -> bool {
     if has_upgrade && has_conn {
         return true;
     }
-    let sub = strip_emby_prefix(path).trim_end_matches('/').to_ascii_lowercase();
+    let sub = strip_emby_prefix(path);
+    let sub = sub.trim_end_matches('/').to_ascii_lowercase();
     (sub == "embywebsocket" || sub == "socket") && has_upgrade
 }
 
 fn match_playback_info(path: &str) -> Option<String> {
-    let segs: Vec<&str> = strip_emby_prefix(path)
-        .trim_end_matches('/')
-        .split('/')
-        .collect();
+    let sub = strip_emby_prefix(path);
+    let segs: Vec<&str> = sub.trim_end_matches('/').split('/').collect();
     if segs.len() == 3
         && segs[0].eq_ignore_ascii_case("items")
         && segs[2].eq_ignore_ascii_case("playbackinfo")
@@ -376,10 +442,8 @@ fn match_playback_info(path: &str) -> Option<String> {
 }
 
 fn match_media_stream_or_download(path: &str) -> Option<String> {
-    let segs: Vec<&str> = strip_emby_prefix(path)
-        .trim_end_matches('/')
-        .split('/')
-        .collect();
+    let sub = strip_emby_prefix(path);
+    let segs: Vec<&str> = sub.trim_end_matches('/').split('/').collect();
     // /Videos/{id}/stream* or /Videos/{id}/original* or /Audio/{id}/stream*
     if segs.len() >= 3
         && (segs[0].eq_ignore_ascii_case("videos") || segs[0].eq_ignore_ascii_case("audio"))
@@ -412,10 +476,8 @@ fn match_media_stream_or_download(path: &str) -> Option<String> {
 }
 
 fn match_media_segments(path: &str) -> Option<String> {
-    let segs: Vec<&str> = strip_emby_prefix(path)
-        .trim_end_matches('/')
-        .split('/')
-        .collect();
+    let sub = strip_emby_prefix(path);
+    let segs: Vec<&str> = sub.trim_end_matches('/').split('/').collect();
     // /MediaSegments/{id}
     if segs.len() == 2 && segs[0].eq_ignore_ascii_case("mediasegments") && !segs[1].is_empty() {
         return Some(segs[1].to_owned());
@@ -508,10 +570,8 @@ fn is_valid_emby_item_id(id: &str) -> bool {
 }
 
 fn match_item_detail(path: &str) -> Option<(String, Option<String>)> {
-    let segs: Vec<&str> = strip_emby_prefix(path)
-        .trim_end_matches('/')
-        .split('/')
-        .collect();
+    let sub = strip_emby_prefix(path);
+    let segs: Vec<&str> = sub.trim_end_matches('/').split('/').collect();
     // /Users/{uid}/Items/{id}
     if segs.len() == 4
         && segs[0].eq_ignore_ascii_case("users")
@@ -532,10 +592,8 @@ fn match_item_detail(path: &str) -> Option<(String, Option<String>)> {
 }
 
 fn match_episode_list(path: &str, query: Option<&str>) -> bool {
-    let segs: Vec<&str> = strip_emby_prefix(path)
-        .trim_end_matches('/')
-        .split('/')
-        .collect();
+    let sub = strip_emby_prefix(path);
+    let segs: Vec<&str> = sub.trim_end_matches('/').split('/').collect();
     if segs.len() == 3
         && segs[0].eq_ignore_ascii_case("shows")
         && segs[2].eq_ignore_ascii_case("episodes")
@@ -1551,18 +1609,75 @@ fn parse_yaml_bool_flag(val: &serde_yaml_ng::Value) -> Option<bool> {
     None
 }
 
-fn is_no_redirect_policy_enabled(state: &AppState, target: &EmbyProxyTarget) -> bool {
-    if let Ok(env_val) = std::env::var("HEXGATE_NO_REDIRECT_POLICY") {
+fn no_redirect_policy_env_override() -> Option<bool> {
+    static ENV_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV_OVERRIDE.get_or_init(|| {
+        let env_val = std::env::var("HEXGATE_NO_REDIRECT_POLICY").ok()?;
         let low = env_val.trim().to_ascii_lowercase();
         if matches!(low.as_str(), "true" | "1" | "on" | "yes") {
-            return true;
+            Some(true)
+        } else if matches!(low.as_str(), "false" | "0" | "off" | "no") {
+            Some(false)
+        } else {
+            None
         }
-        if matches!(low.as_str(), "false" | "0" | "off" | "no") {
-            return false;
+    })
+}
+
+fn emby_proxy_target_cache_key(target: &EmbyProxyTarget) -> String {
+    match target {
+        EmbyProxyTarget::Primary => "primary".to_owned(),
+        EmbyProxyTarget::Additional {
+            listen_port,
+            server_id,
+        } => format!("add:{server_id}:{listen_port}"),
+        EmbyProxyTarget::AdditionalByIndex(i) => format!("idx:{i}"),
+        EmbyProxyTarget::AdditionalSlot(slot) => {
+            let guard = slot.read();
+            format!("slot:{}:{}", guard.server_id, guard.listen_port)
         }
     }
-    let cfg = state.config.read();
-    if let Some(srv) = resolve_additional_server(&cfg, target)
+}
+
+fn compute_proxy_policy_digest(
+    cfg: &HexgateConfig,
+    target: &EmbyProxyTarget,
+    no_redirect_policy: bool,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    no_redirect_policy.hash(&mut h);
+    cfg.server.listen_addr.hash(&mut h);
+    cfg.server.playback_listen_addr.hash(&mut h);
+    cfg.system.host.hash(&mut h);
+    cfg.system.public_host.hash(&mut h);
+    cfg.strm.redirect_host.hash(&mut h);
+    cfg.emby.url.hash(&mut h);
+    cfg.emby
+        .extra
+        .get("standard_strm_host")
+        .and_then(|v| v.as_str())
+        .hash(&mut h);
+    if let Some(srv) = resolve_additional_server(cfg, target) {
+        srv.port.hash(&mut h);
+        srv.url.hash(&mut h);
+        srv.extra
+            .get("standard_strm_host")
+            .and_then(|v| v.as_str())
+            .hash(&mut h);
+    }
+    cfg.strm.tasks.len().hash(&mut h);
+    for task in &cfg.strm.tasks {
+        task.redirect_port.hash(&mut h);
+        cfg.effective_strm_redirect_host(task).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn is_no_redirect_policy_enabled_with_cfg(cfg: &HexgateConfig, target: &EmbyProxyTarget) -> bool {
+    if let Some(env_flag) = no_redirect_policy_env_override() {
+        return env_flag;
+    }
+    if let Some(srv) = resolve_additional_server(cfg, target)
         && let Some(val) = srv.extra.get("no_redirect_policy")
         && let Some(b) = parse_yaml_bool_flag(val)
     {
@@ -1581,6 +1696,41 @@ fn is_no_redirect_policy_enabled(state: &AppState, target: &EmbyProxyTarget) -> 
         }
     }
     false
+}
+
+/// Resolve cached `(allowed_hosts, no_redirect_policy)` for `target` without reallocating or
+/// parsing env vars on every request, automatically refreshing when config changes.
+fn resolve_emby_proxy_policy(state: &AppState, target: &EmbyProxyTarget) -> (Arc<[String]>, bool) {
+    let target_key = emby_proxy_target_cache_key(target);
+    let (digest, no_redirect_policy) = {
+        let cfg = state.config.read();
+        let no_redir = is_no_redirect_policy_enabled_with_cfg(&cfg, target);
+        (
+            compute_proxy_policy_digest(&cfg, target, no_redir),
+            no_redir,
+        )
+    };
+    if let Some(entry) = state.emby_proxy_policy_cache.get(&target_key)
+        && entry.config_digest == digest
+    {
+        return (Arc::clone(&entry.allowed_hosts), entry.no_redirect_policy);
+    }
+    let allowed_hosts: Arc<[String]> = resolve_standard_strm_hosts(state, target).into();
+    state.emby_proxy_policy_cache.insert(
+        target_key,
+        crate::state::CachedEmbyProxyPolicy {
+            config_digest: digest,
+            allowed_hosts: Arc::clone(&allowed_hosts),
+            no_redirect_policy,
+        },
+    );
+    (allowed_hosts, no_redirect_policy)
+}
+
+#[allow(dead_code)]
+fn is_no_redirect_policy_enabled(state: &AppState, target: &EmbyProxyTarget) -> bool {
+    let cfg = state.config.read();
+    is_no_redirect_policy_enabled_with_cfg(&cfg, target)
 }
 
 fn is_emby_danmu_request(path: &str) -> bool {
@@ -1688,7 +1838,16 @@ async fn handle_emby_proxy(
         .or_else(|| target_ext.map(|Extension(t)| t))
         .unwrap_or(EmbyProxyTarget::Primary);
     let local_shutdown_rx = local_shutdown_ext.map(|Extension(s)| s.0);
-    let path = req.uri().path().to_owned();
+    let path = match canonicalize_emby_proxy_path(req.uri().path()) {
+        Ok(p) => p,
+        Err(()) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "malformed request path" })),
+            )
+                .into_response();
+        }
+    };
 
     // 1. P0 Security: ALWAYS block Emby ForgotPassword endpoints with 403 Forbidden
     if is_forgot_password_path(&path) {
@@ -1718,10 +1877,10 @@ async fn handle_emby_proxy(
         return handle_websocket_proxy(state, upstream, client_ip, local_shutdown_rx, req).await;
     }
 
-    let allowed_hosts = resolve_standard_strm_hosts(&state, &target);
+    let (allowed_hosts, no_redirect_policy) = resolve_emby_proxy_policy(&state, &target);
 
     // 2b. P2-01: Respect `no_redirect_policy` switch — bypass all 302/proxy intercepts cleanly
-    if is_no_redirect_policy_enabled(&state, &target) {
+    if no_redirect_policy {
         return proxy_http_transparent(
             &state,
             &upstream,
@@ -2317,7 +2476,7 @@ pub(crate) async fn resolve_expired_notice_url_for_request(
 async fn handle_playback_info_intercept(
     state: AppState,
     upstream: UpstreamTarget,
-    allowed_hosts: Vec<String>,
+    allowed_hosts: Arc<[String]>,
     item_id: String,
     client_ip: String,
     peer_ip: Option<IpAddr>,
@@ -2378,11 +2537,11 @@ async fn handle_playback_info_intercept(
         .is_some_and(|ct| ct.contains("json"));
 
     if status != StatusCode::OK || !is_json {
-        return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+        return rebuild_buffered_response(status, &resp_headers, resp_bytes);
     }
 
     let Ok(mut doc) = serde_json::from_slice::<Value>(&resp_bytes) else {
-        return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+        return rebuild_buffered_response(status, &resp_headers, resp_bytes);
     };
 
     if state.config.read().emby.media_segments.enabled {
@@ -2474,9 +2633,10 @@ async fn handle_playback_info_intercept(
     // D1-P1-5: Enforce expired/banned user blocking for ALL `IsPlayback=true` requests with
     // `MediaSources` (even when `found_source` is `None`, e.g. local-only or mixed local+cloud
     // with `MediaSourceId=local-ms`) BEFORE returning or signing any remaining cloud URLs!
-    let mut cached_access: Option<EmbyUserAccessStatus> = None;
+    let mut cached_access: Option<(EmbyUserAccessStatus, Vec<String>)> = None;
     if is_playback && doc.get("MediaSources").is_some() {
-        let access = check_emby_user_playback_access(&state, &emby_uid).await;
+        let (access, user_groups) =
+            check_emby_user_playback_access_with_groups(&state, &emby_uid).await;
         match access {
             EmbyUserAccessStatus::Banned { reason, .. }
             | EmbyUserAccessStatus::Expired { reason, .. } => {
@@ -2524,7 +2684,9 @@ async fn handle_playback_info_intercept(
                     {
                         resp_headers.insert(CONTENT_DISPOSITION, cd);
                     }
-                    let out = serde_json::to_vec(&doc).unwrap_or_else(|_| resp_bytes.to_vec());
+                    let out = serde_json::to_vec(&doc)
+                        .map(Bytes::from)
+                        .unwrap_or(resp_bytes);
                     return rebuild_buffered_response(status, &resp_headers, out);
                 }
                 return (
@@ -2534,15 +2696,15 @@ async fn handle_playback_info_intercept(
                     .into_response();
             }
             other => {
-                cached_access = Some(other);
+                cached_access = Some((other, user_groups));
             }
         }
     }
 
     if let Some(cloud_src) = found_source {
-        let access = match cached_access {
+        let (access, user_groups) = match cached_access {
             Some(a) => a,
-            None => check_emby_user_playback_access(&state, &emby_uid).await,
+            None => check_emby_user_playback_access_with_groups(&state, &emby_uid).await,
         };
         if let EmbyUserAccessStatus::Allowed {
             user_id,
@@ -2550,7 +2712,6 @@ async fn handle_playback_info_intercept(
             group_id,
         } = access
         {
-            let user_groups = fetch_emby_user_group_ids(&state, &user_id).await;
             let route_ctx = PlaybackRouteContext {
                 emby_user_id: user_id,
                 emby_user_name: user_name,
@@ -2688,7 +2849,9 @@ async fn handle_playback_info_intercept(
         is_playback,
     );
 
-    let out = serde_json::to_vec(&doc).unwrap_or_else(|_| resp_bytes.to_vec());
+    let out = serde_json::to_vec(&doc)
+        .map(Bytes::from)
+        .unwrap_or(resp_bytes);
     rebuild_buffered_response(status, &resp_headers, out)
 }
 
@@ -2762,23 +2925,21 @@ fn schedule_detail_preheat(
                     }
                 },
             };
-            let access = check_emby_user_playback_access(&st, &uid).await;
+            let (access, user_groups) =
+                check_emby_user_playback_access_with_groups(&st, &uid).await;
             let route_ctx = match access {
                 EmbyUserAccessStatus::Allowed {
                     user_id,
                     user_name,
                     group_id,
-                } => {
-                    let user_groups = fetch_emby_user_group_ids(&st, &user_id).await;
-                    PlaybackRouteContext {
-                        emby_user_id: user_id,
-                        emby_user_name: user_name,
-                        emby_group_id: group_id,
-                        client_ip: ip,
-                        user_agent: ua,
-                    }
-                    .with_groups(&user_groups)
+                } => PlaybackRouteContext {
+                    emby_user_id: user_id,
+                    emby_user_name: user_name,
+                    emby_group_id: group_id,
+                    client_ip: ip,
+                    user_agent: ua,
                 }
+                .with_groups(&user_groups),
                 _ => return,
             };
             if let ParsedCloudSource::PickCode { storage, pick_code } = &src
@@ -2816,7 +2977,7 @@ fn schedule_detail_preheat(
 async fn handle_media_stream_intercept(
     state: AppState,
     upstream: UpstreamTarget,
-    allowed_hosts: Vec<String>,
+    allowed_hosts: Arc<[String]>,
     item_id: String,
     client_ip: String,
     peer_ip: Option<IpAddr>,
@@ -3542,7 +3703,7 @@ async fn handle_media_segments_intercept(
                 if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
                     let rh = resp.headers().clone();
                     let body = resp.bytes().await.unwrap_or_default();
-                    return rebuild_buffered_response(st, &rh, body.to_vec());
+                    return rebuild_buffered_response(st, &rh, body);
                 }
                 if st.is_success() {
                     resp.json::<Value>()
@@ -3661,17 +3822,17 @@ async fn handle_item_chapters_intercept(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("json"));
     if status != StatusCode::OK || !is_json {
-        return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+        return rebuild_buffered_response(status, &resp_headers, resp_bytes);
     }
 
     let Ok(mut doc) = serde_json::from_slice::<Value>(&resp_bytes) else {
-        return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+        return rebuild_buffered_response(status, &resp_headers, resp_bytes);
     };
 
     let mut injected = false;
     if let Some(item_id) = single_item_id {
         if !doc.is_object() {
-            return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+            return rebuild_buffered_response(status, &resp_headers, resp_bytes);
         }
         let mut meta = SegmentItemMeta {
             item_id: item_id.to_owned(),
@@ -3794,9 +3955,11 @@ async fn handle_item_chapters_intercept(
     let out = if injected {
         resp_headers.remove(ETAG);
         resp_headers.remove(LAST_MODIFIED);
-        serde_json::to_vec(&doc).unwrap_or_else(|_| resp_bytes.to_vec())
+        serde_json::to_vec(&doc)
+            .map(Bytes::from)
+            .unwrap_or(resp_bytes)
     } else {
-        resp_bytes.to_vec()
+        resp_bytes
     };
     let mut response = rebuild_buffered_response(status, &resp_headers, out);
     if injected {
@@ -3811,7 +3974,12 @@ async fn handle_item_chapters_intercept(
 // Transparent HTTP Proxy + Upstream 302/307 STRM Single-Hop CDN Rewrite (P1-04)
 // =============================================================================
 
-fn rebuild_buffered_response(status: StatusCode, upstream_headers: &HeaderMap, body: Vec<u8>) -> Response {
+fn rebuild_buffered_response(
+    status: StatusCode,
+    upstream_headers: &HeaderMap,
+    body: impl Into<Bytes>,
+) -> Response {
+    let body: Bytes = body.into();
     let mut builder = Response::builder().status(status);
     if let Some(hdrs) = builder.headers_mut() {
         for (k, v) in upstream_headers {
@@ -4052,7 +4220,9 @@ async fn rewrite_upstream_strm_redirect(
     };
 
     // 1. Enforce Emby user expiry & ban checks
-    match check_emby_user_playback_access(state, &emby_uid).await {
+    let (access_status, user_groups) =
+        check_emby_user_playback_access_with_groups(state, &emby_uid).await;
+    match access_status {
         EmbyUserAccessStatus::Expired { .. } | EmbyUserAccessStatus::Banned { .. } => {
             if is_expired_notice_enabled(state) {
                 let (notice_url, notice_file_name) = resolve_expired_notice_url_for_request(
@@ -4107,7 +4277,6 @@ async fn rewrite_upstream_strm_redirect(
                     method.as_str(),
                     range_header,
                 );
-            let user_groups = fetch_emby_user_group_ids(state, &user_id).await;
             let route_ctx = PlaybackRouteContext {
                 emby_user_id: user_id,
                 emby_user_name: user_name,
@@ -7861,5 +8030,113 @@ mod tests {
         assert_eq!(doc["MediaSources"][0]["Protocol"], "Http");
 
         emby_srv.abort();
+    }
+
+    #[test]
+    fn canonicalize_emby_proxy_path_blocks_normalization_bypasses() {
+        // Double slashes, dot segments, and percent-encoded ASCII letters canonicalize cleanly
+        assert_eq!(
+            canonicalize_emby_proxy_path("/emby//Users/ForgotPassword"),
+            Ok("/emby/Users/ForgotPassword".to_owned())
+        );
+        assert_eq!(
+            canonicalize_emby_proxy_path("//emby/Users/ForgotPassword"),
+            Ok("/emby/Users/ForgotPassword".to_owned())
+        );
+        assert_eq!(
+            canonicalize_emby_proxy_path("/emby/./Users/ForgotPassword"),
+            Ok("/emby/Users/ForgotPassword".to_owned())
+        );
+        assert_eq!(
+            canonicalize_emby_proxy_path("/Users/%46orgotPassword"),
+            Ok("/Users/ForgotPassword".to_owned())
+        );
+
+        assert!(is_forgot_password_path("/emby//Users/ForgotPassword"));
+        assert!(is_forgot_password_path("//emby/Users/ForgotPassword"));
+        assert!(is_forgot_password_path("/emby/./Users/ForgotPassword"));
+        assert!(is_forgot_password_path("/Users/%46orgotPassword"));
+        assert!(is_forgot_password_path("/emby/foo/../Users/ForgotPassword"));
+
+        assert_eq!(
+            match_media_stream_or_download("/emby//Videos/123/stream").as_deref(),
+            Some("123")
+        );
+        assert_eq!(
+            match_media_stream_or_download("//emby/Items/123/Download").as_deref(),
+            Some("123")
+        );
+        assert_eq!(
+            match_playback_info("//emby/./Items/123/PlaybackInfo").as_deref(),
+            Some("123")
+        );
+
+        // Malformed paths (traversal escaping root, %2f/%5c, backslash, NUL, invalid %) fail closed
+        assert!(canonicalize_emby_proxy_path("/../etc/passwd").is_err());
+        assert!(canonicalize_emby_proxy_path("/emby/../../etc/passwd").is_err());
+        assert!(canonicalize_emby_proxy_path("/emby/Users%2fForgotPassword").is_err());
+        assert!(canonicalize_emby_proxy_path("/emby/Users%5cForgotPassword").is_err());
+        assert!(canonicalize_emby_proxy_path("/emby\\Users\\ForgotPassword").is_err());
+        assert!(canonicalize_emby_proxy_path("/emby/Users/%ZZ").is_err());
+        assert!(canonicalize_emby_proxy_path("/emby/Users/%00").is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_emby_proxy_enforces_canonical_path_for_forgot_password_and_malformed_paths() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = hexgate_db::Database::open_in_memory().await.unwrap();
+        let state = AppState::initialize(dir.path().join("config.yaml"), db)
+            .await
+            .unwrap();
+        let app = emby_proxy_router(None).with_state(state);
+
+        for forgot_uri in [
+            "/emby//Users/ForgotPassword",
+            "http://localhost//emby/Users/ForgotPassword",
+            "/emby/./Users/ForgotPassword",
+            "/Users/%46orgotPassword",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(forgot_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {forgot_uri}"
+            );
+        }
+
+        for bad_uri in [
+            "/emby/../../etc/passwd",
+            "/emby/Users%2fForgotPassword",
+            "/emby/Users%5cForgotPassword",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(bad_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_uri}"
+            );
+        }
     }
 }

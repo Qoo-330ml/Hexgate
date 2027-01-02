@@ -41,7 +41,7 @@ use hexgate_sources::{extract_magnet_info_hash, AddTorrentOptions, SearchQuery};
 use hexgate_subscription::{
     extract_115_share_code, inspect_resource_links, CandidateInput, QualityPreference,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
@@ -2413,14 +2413,36 @@ fn attach_config_headers(resp: &mut Response, rev: &str) {
     }
 }
 
+#[derive(Serialize)]
+struct GetConfigResponse {
+    data: HexgateConfig,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+struct WrappedConfigPayload {
+    data: HexgateConfig,
+}
+
+#[derive(Serialize)]
+struct UpdateConfigResponse<P: Serialize> {
+    saved: bool,
+    message: &'static str,
+    revision: String,
+    data: HexgateConfig,
+    pool: P,
+}
+
 async fn get_config(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let cfg = state.config_snapshot();
     let rev = state.config_revision();
     let masked = cfg.masked_for_api();
-    let mut resp = api_ok(json!({
-        "data": masked,
-        "revision": rev,
-    }));
+    // Serialize directly via typed struct rather than `serde_json::json!` (`Value`/`BTreeMap`)
+    // so ordered map fields such as `movie` and `tv` category policies keep their exact order.
+    let mut resp = api_ok(GetConfigResponse {
+        data: masked,
+        revision: rev.clone(),
+    });
     attach_config_headers(&mut resp, &rev);
     resp
 }
@@ -2429,8 +2451,17 @@ async fn update_config(
     _auth: AdminAuth,
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(raw): Json<Value>,
+    body: Bytes,
 ) -> Response {
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid config payload: {e}"),
+            );
+        }
+    };
     let existing = state.config_snapshot();
 
     let expected_rev = headers
@@ -2455,9 +2486,18 @@ async fn update_config(
                 .map(str::to_owned)
         });
 
-    let payload = match raw.get("data") {
-        Some(inner) if inner.is_object() => inner.clone(),
-        None if raw.is_object() && !raw.as_object().is_none_or(|m| m.is_empty()) => raw,
+    let (is_wrapped, payload_has_payment) = match raw.get("data") {
+        Some(inner) if inner.is_object() => (
+            true,
+            inner
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("payment")),
+        ),
+        None if raw.is_object() && !raw.as_object().is_none_or(|m| m.is_empty()) => (
+            false,
+            raw.as_object()
+                .is_some_and(|obj| obj.contains_key("payment")),
+        ),
         _ => {
             return api_err(
                 StatusCode::BAD_REQUEST,
@@ -2466,16 +2506,27 @@ async fn update_config(
         }
     };
 
-    let payload_has_payment = payload
-        .as_object()
-        .is_some_and(|obj| obj.contains_key("payment"));
-    let mut next: HexgateConfig = match serde_json::from_value(payload) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return api_err(
-                StatusCode::BAD_REQUEST,
-                format!("invalid config payload: {e}"),
-            );
+    // Deserialize `HexgateConfig` directly from raw JSON bytes instead of `serde_json::Value`
+    // (`BTreeMap`) so ordered map fields (`movie`, `tv` category policies) keep incoming order.
+    let mut next: HexgateConfig = if is_wrapped {
+        match serde_json::from_slice::<WrappedConfigPayload>(&body) {
+            Ok(w) => w.data,
+            Err(e) => {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid config payload: {e}"),
+                );
+            }
+        }
+    } else {
+        match serde_json::from_slice::<HexgateConfig>(&body) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid config payload: {e}"),
+                );
+            }
         }
     };
 
@@ -2581,13 +2632,13 @@ async fn update_config(
                 "系统配置已保存并热生效",
                 Some(json!({ "action": "config.saved", "revision": new_rev })),
             );
-            let mut resp = api_ok(json!({
-                "saved": true,
-                "message": "配置已保存",
-                "revision": new_rev,
-                "data": masked,
-                "pool": state.pool115.stats(),
-            }));
+            let mut resp = api_ok(UpdateConfigResponse {
+                saved: true,
+                message: "配置已保存",
+                revision: new_rev.clone(),
+                data: masked,
+                pool: state.pool115.stats(),
+            });
             attach_config_headers(&mut resp, &new_rev);
             resp
         }
@@ -2770,12 +2821,12 @@ async fn test_notification(
     Json(req): Json<NotifyTestReq>,
 ) -> Response {
     let effective_title = if req.title.trim().is_empty() {
-        "测试通知".to_owned()
+        "🔔 Hexgate 通知测试成功".to_owned()
     } else {
         req.title.trim().to_owned()
     };
     let effective_content = if req.content.trim().is_empty() {
-        "这是一条来自 Hexgate 的测试通知".to_owned()
+        "当前通知通道配置正常，可正常接收 Hexgate 入库与系统提醒。".to_owned()
     } else {
         req.content.trim().to_owned()
     };
@@ -2894,12 +2945,16 @@ async fn test_notification(
 
     let mut image = req.image.trim().to_owned();
     let mut icon = req.icon.trim().to_owned();
+    let mut link = req.link.trim().to_owned();
     if let Some(base) = notification_public_base_url(&cfg) {
         if image.is_empty() {
             image = format!("{base}/notification-default.png");
         }
         if icon.is_empty() {
             icon = format!("{base}/icons.png");
+        }
+        if link.is_empty() {
+            link = base;
         }
     }
 
@@ -2908,7 +2963,7 @@ async fn test_notification(
         content: effective_content,
         image,
         icon,
-        link: req.link.trim().to_owned(),
+        link,
     };
 
     let mut delivered = 0usize;
@@ -5256,17 +5311,56 @@ async fn wecom_subscription_health_summary(state: &AppState, cfg: &HexgateConfig
     lines.join("\n")
 }
 
-async fn wecom_quick_subscribe(
-    state: &AppState,
-    cfg: &HexgateConfig,
-    arg: &str,
-) -> (String, String) {
+#[derive(Debug, Default, Clone)]
+struct WeComReply {
+    title: String,
+    content: String,
+    link: String,
+    image: String,
+}
+
+impl WeComReply {
+    fn text(title: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            content: content.into(),
+            link: String::new(),
+            image: String::new(),
+        }
+    }
+
+    fn with_link(mut self, link: impl Into<String>) -> Self {
+        self.link = link.into();
+        self
+    }
+
+    fn with_image(mut self, image: impl Into<String>) -> Self {
+        self.image = image.into();
+        self
+    }
+}
+
+fn tmdb_wecom_cover_url(backdrop_path: &str, poster_path: &str) -> String {
+    let normalize = |raw: &str, size: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Some(trimmed.to_owned());
+        }
+        let clean = trimmed.trim_start_matches('/');
+        (!clean.is_empty()).then(|| format!("https://image.tmdb.org/t/p/{size}/{clean}"))
+    };
+    normalize(backdrop_path, "w780")
+        .or_else(|| normalize(poster_path, "w500"))
+        .unwrap_or_default()
+}
+
+async fn wecom_quick_subscribe(state: &AppState, cfg: &HexgateConfig, arg: &str) -> WeComReply {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
-        return (
-            "订阅失败".into(),
-            "请发送「订阅 片名」或「订阅 tv TMDB_ID」。".into(),
-        );
+        return WeComReply::text("⚠️ 订阅失败", "请发送「订阅 片名」或「订阅 tv TMDB_ID」。");
     }
 
     let mut kind = String::new();
@@ -5276,6 +5370,7 @@ async fn wecom_quick_subscribe(
     let mut matched_year: i64 = 0;
     let mut matched_release_date = String::new();
     let mut matched_poster_path = String::new();
+    let mut matched_backdrop_path = String::new();
 
     let fields: Vec<&str> = trimmed.split_whitespace().collect();
     if fields.len() == 2 {
@@ -5297,10 +5392,9 @@ async fn wecom_quick_subscribe(
     let tmdb_cli = state.shared_tmdb_client();
     if tmdb_id == 0 {
         let Some(ref tmdb) = tmdb_cli else {
-            return (
-                "订阅失败".into(),
-                "尚未配置 TMDB API Key，无法按片名检索；请发送「订阅 tv TMDB_ID」或先配置 TMDB。"
-                    .into(),
+            return WeComReply::text(
+                "⚠️ 订阅失败",
+                "尚未配置 TMDB API Key，无法按片名检索；请发送「订阅 tv TMDB_ID」或先配置 TMDB。",
             );
         };
         let mut hits = tmdb
@@ -5314,9 +5408,11 @@ async fn wecom_quick_subscribe(
                 .unwrap_or_default();
         }
         let Some(first) = hits.into_iter().next() else {
-            return (
-                "订阅失败".into(),
-                format!("未找到「{trimmed}」的 TMDB 条目，请尝试精确片名或发送「订阅 tv TMDB_ID」。"),
+            return WeComReply::text(
+                "⚠️ 订阅失败",
+                format!(
+                    "未找到「{trimmed}」的 TMDB 条目，请尝试精确片名或发送「订阅 tv TMDB_ID」。"
+                ),
             );
         };
         kind = if first.media_type.eq_ignore_ascii_case("tv") {
@@ -5330,6 +5426,7 @@ async fn wecom_quick_subscribe(
         matched_year = first.year.unwrap_or(0) as i64;
         matched_release_date = first.release_date;
         matched_poster_path = first.poster_path;
+        matched_backdrop_path = first.backdrop_path;
     }
 
     // Reuse existing subscription for `(kind, tmdb_id)` matching Go `CreateSubscription`
@@ -5368,12 +5465,18 @@ async fn wecom_quick_subscribe(
             .map(|s| s.target_storage_id.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "默认云盘".into());
-        return (
-            "已复用订阅".into(),
+        let cover = media
+            .as_ref()
+            .map(|m| tmdb_wecom_cover_url(&m.backdrop_path, &m.poster_path))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tmdb_wecom_cover_url(&matched_backdrop_path, &matched_poster_path));
+        return WeComReply::text(
+            format!("♻️ 已复用订阅 · {title}"),
             format!(
                 "#{existing_id}《{title}》({year})\n进度：{fulfilled}/{total} 已入库（缺口 {missing}）\n目标云盘：{storage_label}\n回复「追更 {existing_id}」可立即触发搜源。"
             ),
-        );
+        )
+        .with_image(cover);
     }
 
     let mut seasons_episodes: Vec<(i64, i64)> = Vec::new();
@@ -5442,7 +5545,7 @@ async fn wecom_quick_subscribe(
             status: String::new(),
             release_date: matched_release_date,
             poster_path: matched_poster_path,
-            backdrop_path: String::new(),
+            backdrop_path: matched_backdrop_path,
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -5460,7 +5563,7 @@ async fn wecom_quick_subscribe(
         .await
     {
         Ok(id) => id,
-        Err(e) => return ("订阅失败".into(), e.to_string()),
+        Err(e) => return WeComReply::text("⚠️ 订阅失败", e.to_string()),
     };
 
     if let Ok(Some(sub)) = state.store.get_subscription(sub_id).await {
@@ -5502,13 +5605,15 @@ async fn wecom_quick_subscribe(
         "subscriptions",
         json!({ "action": "created", "subscription_id": sub_id, "origin": "wechatwork" }),
     );
-    (
-        "已创建订阅".into(),
+    let cover = tmdb_wecom_cover_url(&media.backdrop_path, &media.poster_path);
+    WeComReply::text(
+        format!("✅ 已创建订阅 · {}", media.title),
         format!(
             "#{sub_id}《{}》({})\n进度：{fulfilled}/{total} 已入库（缺口 {missing}）\n目标云盘：{storage_label}\n回复「追更 {sub_id}」可立即触发搜源。",
             media.title, media.year
         ),
     )
+    .with_image(cover)
 }
 
 async fn wecom_search_subscription_by_id(state: &AppState, arg: &str) -> (String, String) {
@@ -5633,10 +5738,10 @@ async fn wecom_search_subscription_by_id(state: &AppState, arg: &str) -> (String
     }
 }
 
-async fn wecom_quick_search(state: &AppState, keyword: &str) -> (String, String) {
+async fn wecom_quick_search(state: &AppState, keyword: &str) -> WeComReply {
     let kw = keyword.trim();
     if kw.is_empty() {
-        return ("使用帮助".into(), wecom_help_text());
+        return WeComReply::text("🧭 使用帮助", wecom_help_text());
     }
     let query = SearchQuery {
         keyword: kw.to_owned(),
@@ -5666,7 +5771,7 @@ async fn wecom_quick_search(state: &AppState, keyword: &str) -> (String, String)
             ));
         }
         lines.push("提示：直接发送 115 分享链接或磁力/ed2k 可一键转存入库。".to_owned());
-        return (format!("搜索结果：{kw}"), lines.join("\n"));
+        return WeComReply::text(format!("🔍 搜索结果 · {kw}"), lines.join("\n"));
     }
 
     // TMDB fallback matching Go `handleWeChatWorkSearchOrHelp`
@@ -5676,21 +5781,26 @@ async fn wecom_quick_search(state: &AppState, keyword: &str) -> (String, String)
             tmdb_hits = tmdb.search_options("tv", kw, None).await.unwrap_or_default();
         }
         if !tmdb_hits.is_empty() {
+            let top_cover = tmdb_hits
+                .first()
+                .map(|m| tmdb_wecom_cover_url(&m.backdrop_path, &m.poster_path))
+                .unwrap_or_default();
             let lines: Vec<String> = tmdb_hits
                 .iter()
                 .take(5)
                 .map(|m| {
                     let kind = if m.media_type == "tv" { "剧集" } else { "电影" };
                     let year_str = m.year.map(|y| format!(" ({y})")).unwrap_or_default();
-                    format!("[{kind}] {}{} | TMDB:{}", m.title, year_str, m.tmdb_id)
+                    format!("· [{kind}] {}{} · TMDB:{}", m.title, year_str, m.tmdb_id)
                 })
                 .collect();
-            return (format!("TMDB 搜索：{kw}"), lines.join("\n"));
+            return WeComReply::text(format!("🎬 TMDB 搜索 · {kw}"), lines.join("\n"))
+                .with_image(top_cover);
         }
     }
 
-    (
-        "搜索无结果".into(),
+    WeComReply::text(
+        "🔍 搜索无结果",
         format!("未找到「{kw}」的可用资源。\n发送 115 分享链接或磁力/ed2k 可直接转存入库。"),
     )
 }
@@ -5699,7 +5809,7 @@ async fn dispatch_wecom_message(
     state: &AppState,
     cfg: &HexgateConfig,
     msg: &WeComInboundMessage,
-) -> Option<(String, String, String)> {
+) -> Option<WeComReply> {
     let msg_type = msg.msg_type.trim().to_ascii_lowercase();
 
     if msg_type == "event" {
@@ -5709,70 +5819,55 @@ async fn dispatch_wecom_message(
             return None;
         }
         let public_base = notification_public_base_url(cfg).unwrap_or_default();
-        let make_link = |title: &str, path: &str| -> (String, String, String) {
+        let make_link = |title: &str, path: &str| -> WeComReply {
             if public_base.is_empty() {
-                (
-                    title.to_owned(),
-                    "请先配置 system.public_host 或 system.host。".to_owned(),
-                    String::new(),
-                )
+                WeComReply::text(title, "请先配置 system.public_host 或 system.host。")
             } else {
                 let full = format!("{public_base}{path}");
-                (title.to_owned(), full.clone(), full)
+                WeComReply::text(title, format!("点击下方卡片打开：{full}")).with_link(full)
             }
         };
         let reply = match key.to_ascii_lowercase().as_str() {
-            "hexgate_search" | "search" => (
-                "搜索资源".into(),
-                "请直接发送电影/剧集名称，或发送「搜 关键词」。".into(),
-                String::new(),
+            "hexgate_search" | "search" => WeComReply::text(
+                "🔍 搜索资源",
+                "请直接发送电影/剧集名称，或发送「搜 关键词」。",
             ),
-            "hexgate_transfer" | "transfer" => (
-                "转存115".into(),
-                "请直接发送 115 分享链接、磁力链接或 ed2k 链接。".into(),
-                String::new(),
+            "hexgate_transfer" | "transfer" => WeComReply::text(
+                "📥 转存 115",
+                "请直接发送 115 分享链接、磁力链接或 ed2k 链接。",
             ),
-            "hexgate_subscriptions" | "sub" | "subscriptions" => (
-                "我的订阅".into(),
-                wecom_subscriptions_summary(state).await,
-                String::new(),
-            ),
-            "hexgate_status" | "status" => (
-                "系统状态".into(),
-                wecom_status_summary(state, cfg).await,
-                String::new(),
-            ),
-            "hexgate_tasks" | "tasks" => (
-                "任务状态".into(),
-                wecom_tasks_summary(state, cfg).await,
-                String::new(),
-            ),
-            "hexgate_errors" | "errors" => (
-                "最近错误".into(),
-                wecom_errors_summary(state).await,
-                String::new(),
-            ),
-            "hexgate_panel" => make_link("Hexgate 面板", "/"),
-            "hexgate_users" => make_link("用户管理", "/monitor?section=management&tab=users"),
-            "hexgate_invites" => make_link("邀请码", "/monitor?section=management&tab=invites"),
+            "hexgate_subscriptions" | "sub" | "subscriptions" => {
+                WeComReply::text("📌 我的订阅", wecom_subscriptions_summary(state).await)
+            }
+            "hexgate_status" | "status" => {
+                WeComReply::text("📊 系统状态", wecom_status_summary(state, cfg).await)
+            }
+            "hexgate_tasks" | "tasks" => {
+                WeComReply::text("⚙️ 任务状态", wecom_tasks_summary(state, cfg).await)
+            }
+            "hexgate_errors" | "errors" => {
+                WeComReply::text("🚨 最近错误", wecom_errors_summary(state).await)
+            }
+            "hexgate_panel" => make_link("🏠 Hexgate 面板", "/"),
+            "hexgate_users" => make_link("👥 用户管理", "/monitor?section=management&tab=users"),
+            "hexgate_invites" => make_link("🎟️ 邀请码", "/monitor?section=management&tab=invites"),
             "hexgate_strm" | "strm" => {
                 let (t, c) = wecom_trigger_scheduler_job(state, "strm:0", "STRM 同步").await;
-                (t, c, String::new())
+                WeComReply::text(t, c)
             }
             "hexgate_organize" | "organize" => {
                 let (t, c) = wecom_trigger_scheduler_job(state, "organizer:0", "媒体整理").await;
-                (t, c, String::new())
+                WeComReply::text(t, c)
             }
-            _ => ("使用帮助".into(), wecom_help_text(), String::new()),
+            _ => WeComReply::text("🧭 使用帮助", wecom_help_text()),
         };
         return Some(reply);
     }
 
     if msg_type != "text" {
-        return Some((
-            "暂不支持".into(),
-            "请发送 115 分享链接、磁力/ed2k 或命令关键词（发送「帮助」查看命令）。".into(),
-            String::new(),
+        return Some(WeComReply::text(
+            "ℹ️ 暂不支持",
+            "请发送 115 分享链接、磁力/ed2k 或命令关键词（发送「帮助」查看命令）。",
         ));
     }
 
@@ -5804,80 +5899,72 @@ async fn dispatch_wecom_message(
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 let kind = res.get("kind").and_then(Value::as_str).unwrap_or("link");
-                Some((
-                    "转存/离线已受理".into(),
+                Some(WeComReply::text(
+                    "📥 转存/离线已受理",
                     format!("类型：{kind}\n保存目录：{save_path}\n媒体流水线：#{job_id}"),
-                    String::new(),
                 ))
             }
-            Err((_, err)) => Some(("转存失败".into(), err, String::new())),
+            Err((_, err)) => Some(WeComReply::text("❌ 转存失败", err)),
         };
     }
 
     let lower = content.to_ascii_lowercase();
     match lower.as_str() {
-        "帮助" | "help" => return Some(("使用帮助".into(), wecom_help_text(), String::new())),
+        "帮助" | "help" => return Some(WeComReply::text("🧭 使用帮助", wecom_help_text())),
         "状态" | "status" => {
-            return Some((
-                "系统状态".into(),
+            return Some(WeComReply::text(
+                "📊 系统状态",
                 wecom_status_summary(state, cfg).await,
-                String::new(),
             ));
         }
         "任务" | "tasks" => {
-            return Some((
-                "任务状态".into(),
+            return Some(WeComReply::text(
+                "⚙️ 任务状态",
                 wecom_tasks_summary(state, cfg).await,
-                String::new(),
             ));
         }
         "错误" | "errors" => {
-            return Some((
-                "最近错误".into(),
+            return Some(WeComReply::text(
+                "🚨 最近错误",
                 wecom_errors_summary(state).await,
-                String::new(),
             ));
         }
         "115" | "账号" | "预算" | "budget" => {
-            return Some((
-                "115 账号与配额".into(),
+            return Some(WeComReply::text(
+                "☁️ 115 账号与配额",
                 wecom_115_accounts_summary(state, cfg).await,
-                String::new(),
             ));
         }
         "回收" | "待删除" | "deletions" => {
-            return Some((
-                "延迟回收站".into(),
+            return Some(WeComReply::text(
+                "🗑️ 延迟回收站",
                 wecom_pending_deletions_summary(state).await,
-                String::new(),
             ));
         }
         "订阅" | "sub" | "subs" | "subscriptions" => {
-            return Some((
-                "我的订阅".into(),
+            return Some(WeComReply::text(
+                "📌 我的订阅",
                 wecom_subscriptions_summary(state).await,
-                String::new(),
             ));
         }
         "体检" | "health" => {
-            return Some((
-                "订阅全链路体检".into(),
+            return Some(WeComReply::text(
+                "🩺 订阅全链路体检",
                 wecom_subscription_health_summary(state, cfg).await,
-                String::new(),
             ));
         }
         "追更" | "sub run" | "订阅 触发" | "触发订阅" => {
             let (t, c) =
                 wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
-            return Some((t, c, String::new()));
+            return Some(WeComReply::text(t, c));
         }
         "strm" => {
             let (t, c) = wecom_trigger_scheduler_job(state, "strm:0", "STRM 同步").await;
-            return Some((t, c, String::new()));
+            return Some(WeComReply::text(t, c));
         }
         "整理" | "organize" => {
             let (t, c) = wecom_trigger_scheduler_job(state, "organizer:0", "媒体整理").await;
-            return Some((t, c, String::new()));
+            return Some(WeComReply::text(t, c));
         }
         _ => {}
     }
@@ -5886,14 +5973,14 @@ async fn dispatch_wecom_message(
         let idx = arg.parse::<usize>().unwrap_or(0);
         let (t, c) =
             wecom_trigger_scheduler_job(state, &format!("strm:{idx}"), "STRM 同步").await;
-        return Some((t, c, String::new()));
+        return Some(WeComReply::text(t, c));
     }
 
     if let Some(arg) = trim_wecom_prefix(content, &["整理 ", "organize "]) {
         let idx = arg.parse::<usize>().unwrap_or(0);
         let (t, c) =
             wecom_trigger_scheduler_job(state, &format!("organizer:{idx}"), "媒体整理").await;
-        return Some((t, c, String::new()));
+        return Some(WeComReply::text(t, c));
     }
 
     // P1-36: `订阅 <片名 | tv/movie TMDB_ID>` creates/reuses a subscription directly.
@@ -5902,10 +5989,9 @@ async fn dispatch_wecom_message(
         if matches!(low_arg.as_str(), "run" | "trigger" | "触发" | "巡检") {
             let (t, c) =
                 wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
-            return Some((t, c, String::new()));
+            return Some(WeComReply::text(t, c));
         }
-        let (t, c) = wecom_quick_subscribe(state, cfg, arg).await;
-        return Some((t, c, String::new()));
+        return Some(wecom_quick_subscribe(state, cfg, arg).await);
     }
 
     // P1-36: `追更 <id>` runs targeted search & dispatch for that specific subscription.
@@ -5914,23 +6000,21 @@ async fn dispatch_wecom_message(
         if matches!(low_arg.as_str(), "run" | "trigger" | "触发" | "巡检") {
             let (t, c) =
                 wecom_trigger_scheduler_job(state, "subscription_sweep", "订阅巡检").await;
-            return Some((t, c, String::new()));
+            return Some(WeComReply::text(t, c));
         }
         let (t, c) = wecom_search_subscription_by_id(state, arg).await;
-        return Some((t, c, String::new()));
+        return Some(WeComReply::text(t, c));
     }
 
     if let Some(kw) = trim_wecom_prefix(content, &["搜 ", "搜索 ", "search "]) {
-        let (t, c) = wecom_quick_search(state, kw).await;
-        return Some((t, c, String::new()));
+        return Some(wecom_quick_search(state, kw).await);
     }
 
     // Default: search across active sources / TMDB, falling back to help when unconfigured
     if !state.sources.is_empty() || state.shared_tmdb_client().is_some() {
-        let (t, c) = wecom_quick_search(state, content).await;
-        Some((t, c, String::new()))
+        Some(wecom_quick_search(state, content).await)
     } else {
-        Some(("使用帮助".into(), wecom_help_text(), String::new()))
+        Some(WeComReply::text("🧭 使用帮助", wecom_help_text()))
     }
 }
 
@@ -5985,16 +6069,22 @@ async fn handle_wecom_interaction(
     }
 
     let cfg = state.config_snapshot();
-    let Some((title, content, link)) = dispatch_wecom_message(&state, &cfg, &msg).await else {
+    let Some(mut dispatched) = dispatch_wecom_message(&state, &cfg, &msg).await else {
         return;
     };
+    if dispatched.link.trim().is_empty()
+        && let Some(base) = notification_public_base_url(&cfg)
+    {
+        dispatched.link = base;
+    }
 
+    let title = dispatched.title.clone();
     let reply = RichNotificationMessage {
-        title: title.clone(),
-        content,
-        image: String::new(),
+        title: dispatched.title,
+        content: dispatched.content,
+        image: dispatched.image,
         icon: String::new(),
-        link,
+        link: dispatched.link,
     };
     if let Err(err) = state
         .services
@@ -7787,9 +7877,17 @@ mod tests {
             "expected exactly 2 replies (1 status + 1 click help, dedupe & allowlist suppressed others), got {replies:?}"
         );
         assert!(replies.iter().all(|r| r["touser"] == "alice"));
-        let contents: Vec<&str> = replies
+        let contents: Vec<String> = replies
             .iter()
-            .filter_map(|r| r["text"]["content"].as_str())
+            .filter_map(|r| {
+                if let Some(s) = r["text"]["content"].as_str() {
+                    return Some(s.to_owned());
+                }
+                let article = r["news"]["articles"].get(0)?;
+                let title = article["title"].as_str().unwrap_or("");
+                let desc = article["description"].as_str().unwrap_or("");
+                Some(format!("{title}\n{desc}"))
+            })
             .collect();
         assert!(
             contents.iter().any(|c| c.contains("Native Axum")),
@@ -8844,48 +8942,63 @@ mod tests {
         };
 
         // 3a. `体检`
-        let (title_h, body_h, _) = dispatch_wecom_message(&state, &cfg, &make_msg("体检"))
+        let reply_h = dispatch_wecom_message(&state, &cfg, &make_msg("体检"))
             .await
             .unwrap();
-        assert_eq!(title_h, "订阅全链路体检");
-        assert!(body_h.contains("总体状态："));
-        assert!(body_h.contains("TMDB 元数据"));
+        assert_eq!(reply_h.title, "🩺 订阅全链路体检");
+        assert!(reply_h.content.contains("总体状态："));
+        assert!(reply_h.content.contains("TMDB 元数据"));
 
         // 3b. `订阅 tv 95396` creates a real subscription, and second call reuses it
-        let (title_sub1, body_sub1, _) =
-            dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
-                .await
-                .unwrap();
-        assert_eq!(title_sub1, "已创建订阅");
-        assert!(body_sub1.contains("追更 1"), "got: {body_sub1}");
+        let reply_sub1 = dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
+            .await
+            .unwrap();
+        assert!(
+            reply_sub1.title.starts_with("✅ 已创建订阅"),
+            "got: {}",
+            reply_sub1.title
+        );
+        assert!(
+            reply_sub1.content.contains("追更 1"),
+            "got: {}",
+            reply_sub1.content
+        );
         let subs = state.store.list_subscriptions().await.unwrap();
         assert_eq!(subs.len(), 1);
         let created_sub_id = subs[0].id;
 
-        let (title_sub2, _, _) =
-            dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
-                .await
-                .unwrap();
-        assert_eq!(title_sub2, "已复用订阅");
+        let reply_sub2 = dispatch_wecom_message(&state, &cfg, &make_msg("订阅 tv 95396"))
+            .await
+            .unwrap();
+        assert!(
+            reply_sub2.title.starts_with("♻️ 已复用订阅"),
+            "got: {}",
+            reply_sub2.title
+        );
         assert_eq!(state.store.list_subscriptions().await.unwrap().len(), 1);
 
         // 3c. `追更 <id>` runs targeted search for that exact subscription (passing tmdb_id=95396)
-        let (title_chase, body_chase, _) = dispatch_wecom_message(
-            &state,
-            &cfg,
-            &make_msg(&format!("追更 {created_sub_id}")),
-        )
-        .await
-        .unwrap();
-        assert!(title_chase.starts_with("搜源完成："), "got: {title_chase}");
-        assert!(body_chase.contains("查询源：1"), "got: {body_chase}");
+        let reply_chase =
+            dispatch_wecom_message(&state, &cfg, &make_msg(&format!("追更 {created_sub_id}")))
+                .await
+                .unwrap();
+        assert!(
+            reply_chase.title.starts_with("搜源完成："),
+            "got: {}",
+            reply_chase.title
+        );
+        assert!(
+            reply_chase.content.contains("查询源：1"),
+            "got: {}",
+            reply_chase.content
+        );
         assert_eq!(*queried_tmdb.lock().unwrap(), vec![Some(95396)]);
 
         // 3d. Invalid `追更 abc` returns parameter error
-        let (title_bad, _, _) = dispatch_wecom_message(&state, &cfg, &make_msg("追更 abc"))
+        let reply_bad = dispatch_wecom_message(&state, &cfg, &make_msg("追更 abc"))
             .await
             .unwrap();
-        assert_eq!(title_bad, "参数错误");
+        assert_eq!(reply_bad.title, "参数错误");
     }
 
     #[tokio::test]
@@ -9007,5 +9120,147 @@ mod tests {
         let res2: Value = serde_json::from_slice(&bytes2).unwrap();
         assert_eq!(res2["configured"], true);
         assert_eq!(res2["masked"], MASKED_SECRET_SENTINEL);
+    }
+
+    #[tokio::test]
+    async fn config_api_preserves_tv_and_movie_category_policy_order_across_roundtrip() {
+        let (dir, state, app, tok) = setup_app().await;
+
+        let expected_tv_order: Vec<String> = state
+            .config_snapshot()
+            .tv
+            .rules()
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        assert_eq!(expected_tv_order[0], "国漫");
+        let idx_gangtai = expected_tv_order
+            .iter()
+            .position(|n| n == "港台剧")
+            .expect("missing 港台剧");
+        let idx_guochan = expected_tv_order
+            .iter()
+            .position(|n| n == "国产剧")
+            .expect("missing 国产剧");
+        assert!(idx_gangtai < idx_guochan, "港台剧 must precede 国产剧");
+        assert_eq!(expected_tv_order.last().map(String::as_str), Some("未分类"));
+
+        // 1. GET /api/config must preserve exact JSON key order for `tv` (not BTreeMap-sorted).
+        let (st_get, _, get_bytes) =
+            send_req(&app, "GET", "/api/config", Some(&tok), &[], None).await;
+        assert_eq!(st_get, StatusCode::OK);
+        let get_text = std::str::from_utf8(&get_bytes).unwrap();
+        let pos_guoman = get_text.find("\"国漫\"").expect("missing 国漫");
+        let pos_guochan = get_text.find("\"国产剧\"").expect("missing 国产剧");
+        let pos_weifenlei = get_text.find("\"未分类\"").expect("missing 未分类");
+        let pos_zongyi = get_text.find("\"综艺\"").expect("missing 综艺");
+        assert!(
+            pos_guoman < pos_guochan,
+            "GET /api/config must place 国漫 before 国产剧"
+        );
+        assert!(
+            pos_zongyi < pos_weifenlei,
+            "GET /api/config must place 综艺 before 未分类"
+        );
+
+        // 2. PUT /api/config with the exact raw JSON bytes from GET must preserve order in memory, response, and YAML.
+        let put_req = Request::builder()
+            .method("PUT")
+            .uri("/api/config")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(get_bytes))
+            .unwrap();
+        let put_resp = app.clone().oneshot(put_req).await.unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_bytes = axum::body::to_bytes(put_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let put_text = std::str::from_utf8(&put_bytes).unwrap();
+        assert!(
+            put_text.find("\"国漫\"").unwrap() < put_text.find("\"国产剧\"").unwrap(),
+            "PUT /api/config response must keep 国漫 before 国产剧"
+        );
+
+        let saved_order: Vec<String> = state
+            .config_snapshot()
+            .tv
+            .rules()
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        assert_eq!(saved_order, expected_tv_order);
+
+        let yaml_on_disk = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+        let reloaded: HexgateConfig = serde_yaml_ng::from_str(&yaml_on_disk).unwrap();
+        let reloaded_order: Vec<String> =
+            reloaded.tv.rules().iter().map(|r| r.name.clone()).collect();
+        assert_eq!(reloaded_order, expected_tv_order);
+    }
+
+    #[tokio::test]
+    async fn organizer_rules_presets_and_preview_api_work_with_draft_overrides() {
+        let (_dir, state, _auth_app, tok) = setup_app().await;
+        let app = crate::routes::organizer_sub::routes().with_state(state);
+
+        let (st_presets, _, presets_bytes) = send_req(
+            &app,
+            "GET",
+            "/api/organizer/rules/presets",
+            Some(&tok),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st_presets, StatusCode::OK);
+        let presets_val: serde_json::Value = serde_json::from_slice(&presets_bytes).unwrap();
+        let cat_presets = presets_val["category_presets"].as_array().unwrap();
+        assert_eq!(cat_presets.len(), 3);
+        assert_eq!(cat_presets[0]["id"], "fine");
+        assert!(presets_val["naming_presets"].as_array().unwrap().len() >= 4);
+
+        // Preview with default fine TV policy + draft naming override (TMDB ID + Season 02)
+        let preview_body = serde_json::json!({
+            "media_type": "tv",
+            "file_name": "Severance.S02E05.2160p.WEB-DL.DV.HEVC.DDP5.1-NTb.mkv",
+            "title": "人生切割术",
+            "original_title": "Severance",
+            "year": 2022,
+            "tmdb_id": 95396,
+            "origin_country": ["US"],
+            "original_language": "en",
+            "vote_average": 8.4,
+            "naming": {
+                "mode": "fields",
+                "separator": " - ",
+                "season_dir_format": "season_pad",
+                "include_tmdb_id": true,
+                "tmdb_id_format": "tmdb",
+                "tv_fields": ["quality", "hdr", "video_codec"]
+            }
+        });
+        let (st_preview, _, preview_bytes) = send_req(
+            &app,
+            "POST",
+            "/api/organizer/rules/preview",
+            Some(&tok),
+            &[],
+            Some(preview_body),
+        )
+        .await;
+        assert_eq!(st_preview, StatusCode::OK);
+        let preview_val: serde_json::Value = serde_json::from_slice(&preview_bytes).unwrap();
+        assert_eq!(preview_val["plan"]["category"], "美剧");
+        assert_eq!(
+            preview_val["plan"]["target_path"],
+            "/Media/TV/美剧/人生切割术 (2022) {tmdb-95396}/Season 02/人生切割术 - S02E05 - 2160p - Dolby Vision - HEVC.mkv"
+        );
+        assert!(
+            preview_val["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == "美剧" && item["matched"] == true)
+        );
     }
 }

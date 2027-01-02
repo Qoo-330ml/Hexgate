@@ -71,10 +71,8 @@ static NEXT_PREHEAT_DEDUPE: OnceLock<DashMap<String, Instant>> = OnceLock::new()
 static SELF_HEAL_DEDUPE: OnceLock<DashMap<String, Instant>> = OnceLock::new();
 static WEBHOOK_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
 static ARRIVAL_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-static RISK_NOTIFY_DEDUPE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 const ARRIVAL_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(300);
-const RISK_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(300);
 const PLAYBACK_NOTIFY_DEDUPE_TTL: Duration = Duration::from_secs(7200);
 const NEXT_PREHEAT_DEDUPE_TTL: Duration = Duration::from_secs(600);
 const SELF_HEAL_DEDUPE_TTL: Duration = Duration::from_secs(30);
@@ -149,10 +147,6 @@ fn webhook_notify_dedupe() -> &'static Mutex<HashMap<String, (String, Instant)>>
 
 fn arrival_notify_dedupe() -> &'static Mutex<HashMap<String, Instant>> {
     ARRIVAL_NOTIFY_DEDUPE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn risk_notify_dedupe() -> &'static Mutex<HashMap<String, Instant>> {
-    RISK_NOTIFY_DEDUPE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -394,29 +388,36 @@ fn effective_risk_action_label(cfg: &HexgateConfig, risk_type: &str) -> &'static
     }
 }
 
-fn should_send_risk_notification(dedupe_key: &str) -> bool {
-    if dedupe_key.is_empty() {
-        return true;
+fn risk_type_zh_label(risk_type: &str) -> &str {
+    match risk_type.trim().to_ascii_lowercase().as_str() {
+        "concurrent_ip" | "multi_ip" | "ip_limit" => "多 IP 并发",
+        "concurrent_stream" | "concurrent_streams" | "stream_limit" => "并发流超限",
+        "client_control" | "client_blocked" => "客户端受限",
+        "multi_device" | "device_limit" => "多设备并发",
+        "speed_limit" => "带宽限速告警",
+        "ban" | "auto_ban" => "封禁触发",
+        other if !other.is_empty() => risk_type.trim(),
+        _ => "风险异常",
     }
-    let now = Instant::now();
-    let mut guard = risk_notify_dedupe().lock();
-    guard.retain(|_, exp| *exp > now);
-    if guard.get(dedupe_key).is_some_and(|exp| *exp > now) {
-        return false;
+}
+
+fn risk_action_zh_label(action: &str) -> &str {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "audit" | "log" => "仅审计记录",
+        "warn" | "notify" => "发送警告",
+        "stop" | "stop_session" | "kick" => "中止播放会话",
+        "disable" | "disable_user" | "ban" => "停用账号",
+        other if !other.is_empty() => action.trim(),
+        _ => "仅审计记录",
     }
-    if guard.len() >= MAX_NOTIFY_DEDUPE_ENTRIES {
-        guard.clear();
-    }
-    guard.insert(dedupe_key.to_owned(), now + RISK_NOTIFY_DEDUPE_TTL);
-    true
 }
 
 /// Dispatch a rich risk alert notification via `NotificationService::send_rich_notification`,
-/// honoring `is_notification_event_enabled` and avoiding duplicate risk action execution
-/// (`EmbyMonitorService::record_playback_all` already executes the configured Go action once).
-async fn notify_risk_alert(
+/// sharing a single 300-second throttle key (`emby_risk:{user_id}:{risk_type}`) across both
+/// webhook and session-poller paths so the same risk event never fires twice.
+pub(crate) async fn notify_emby_risk_alert(
     state: &AppState,
-    session: &ActivePlaybackSession,
+    session: Option<&ActivePlaybackSession>,
     alert: &RiskAlert,
 ) {
     let cfg = state.config.read().clone();
@@ -424,50 +425,64 @@ async fn notify_risk_alert(
         return;
     }
     let dedupe_key = format!("emby_risk:{}:{}", alert.user_id, alert.risk_type);
-    if !should_send_risk_notification(&dedupe_key) {
+    if state
+        .services
+        .notifications
+        .should_suppress(&dedupe_key, 300)
+    {
         return;
     }
 
-    let action = effective_risk_action_label(&cfg, &alert.risk_type);
+    let action = risk_action_zh_label(effective_risk_action_label(&cfg, &alert.risk_type));
+    let risk_label = risk_type_zh_label(&alert.risk_type);
     let user_label = if !alert.user_name.trim().is_empty() {
         alert.user_name.trim()
     } else {
         alert.user_id.trim()
     };
     let mut lines = vec![
-        format!("策略：{}", action),
+        format!("类型：{risk_label}"),
+        format!("策略：{action}"),
         format!("详情：{}", alert.detail),
     ];
-    if !session.item_name.trim().is_empty() {
-        lines.push(format!("媒体：{}", session.item_name.trim()));
-    }
-    let device_parts: Vec<&str> = [session.client_name.trim(), session.device_name.trim()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !device_parts.is_empty() {
-        lines.push(format!("设备：{}", device_parts.join(" / ")));
-    }
-    if !session.client_ip.trim().is_empty() {
-        lines.push(format!("IP：{}", session.client_ip.trim()));
+    if let Some(session) = session {
+        if !session.item_name.trim().is_empty() {
+            lines.push(format!("媒体：{}", session.item_name.trim()));
+        }
+        let device_parts: Vec<&str> = [session.client_name.trim(), session.device_name.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !device_parts.is_empty() {
+            lines.push(format!("设备：{}", device_parts.join(" / ")));
+        }
+        if !session.client_ip.trim().is_empty() {
+            lines.push(format!("IP：{}", session.client_ip.trim()));
+        }
     }
 
-    let mut payload = RichNotificationPayload::new(
-        format!("Emby 风控告警：{user_label} ({})", alert.risk_type),
-        lines.join("\n"),
-    )
-    .with_event_type("risk");
+    let mut payload =
+        RichNotificationPayload::new(format!("🛡️ Emby 风控告警 · {user_label}"), lines.join("\n"))
+            .with_event_type("risk");
 
-    if !session.item_id.trim().is_empty()
+    if let Some(session) = session
+        && !session.item_id.trim().is_empty()
         && let Some(poster) = emby_poster_proxy_public_url(&cfg, &session.item_id)
     {
         payload = payload.with_image_url(poster);
+    }
+    if let Some(base) = hexgate_public_base_url(&cfg) {
+        payload = payload.with_detail_url(base);
     }
 
     let notifications = state.services.notifications.clone();
     tokio::spawn(async move {
         let _ = notifications.send_rich_notification(&payload).await;
     });
+}
+
+async fn notify_risk_alert(state: &AppState, session: &ActivePlaybackSession, alert: &RiskAlert) {
+    notify_emby_risk_alert(state, Some(session), alert).await;
 }
 
 /// Backward-compatible Emby `/Sessions` single-pass poller (delegates to Stage 2E `EmbyMonitorService`).
@@ -718,7 +733,7 @@ fn extract_management_port(listen_addr: &str) -> u16 {
     2084
 }
 
-fn hexgate_public_base_url(cfg: &HexgateConfig) -> Option<String> {
+pub(crate) fn hexgate_public_base_url(cfg: &HexgateConfig) -> Option<String> {
     let raw = if !cfg.system.public_host.trim().is_empty() {
         cfg.system.public_host.trim()
     } else {
@@ -1849,6 +1864,7 @@ async fn cleanup_caches_after_immediate_delete(
     let norm_path = normalize_cloud_path(remote_path);
     if !norm_path.is_empty() && norm_path != "/" {
         let _ = state.store.delete_path_pickcode_by_path(&norm_path).await;
+        state.invalidate_path_pickcode_cache(Some(&norm_path));
         if let Some(trimmed) = norm_path.strip_prefix('/')
             && !trimmed.is_empty()
         {
@@ -2076,7 +2092,7 @@ async fn prewarm_next_episode_task(
     current_pos: Option<(i64, i64)>,
     client_ip: String,
 ) {
-    let Some(emby_client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(emby_client) = state.shared_emby_client_for(&emby_cfg) else {
         return;
     };
     let mut effective_pos = current_pos;
@@ -2767,7 +2783,27 @@ async fn emby_webhook_event(
             };
             format!("playback|{user_key}|{item_key}|{session_id}|{device_name}")
         };
-        if should_send_webhook_notification(&notify_event_name, &dedupe_key) {
+        let cross_path_suppressed = if is_library_new_event(&notify_event_name) {
+            let cross_title = if !series_name.is_empty() {
+                series_name.as_str()
+            } else {
+                item_name.as_str()
+            };
+            let cross_ep = if season_number > 0 && episode_number > 0 {
+                format!("S{season_number:02}E{episode_number:02}")
+            } else if episode_number > 0 {
+                format!("E{episode_number:02}")
+            } else {
+                String::new()
+            };
+            hexgate_services::normalize_arrival_dedupe_key(cross_title, &cross_ep)
+                .is_some_and(|key| state.services.notifications.should_suppress(&key, 180))
+        } else {
+            false
+        };
+        if !cross_path_suppressed
+            && should_send_webhook_notification(&notify_event_name, &dedupe_key)
+        {
             let mut media_title = if !series_name.is_empty()
                 && (season_number > 0 || episode_number > 0 || !item_name.is_empty())
             {
@@ -2801,17 +2837,17 @@ async fn emby_webhook_event(
             let (title, content) = match notify_event_name.as_str() {
                 "playback.start" | "playback.pause" | "playback.resume" | "playback.unpause"
                 | "playback.stop" => {
-                    let action_zh = match notify_event_name.as_str() {
-                        "playback.start" => "开始播放",
-                        "playback.pause" => "暂停播放",
-                        "playback.resume" | "playback.unpause" => "恢复播放",
-                        "playback.stop" => "停止播放",
-                        _ => "播放",
+                    let (icon, action_zh) = match notify_event_name.as_str() {
+                        "playback.start" => ("▶️", "开始播放"),
+                        "playback.pause" => ("⏸️", "暂停播放"),
+                        "playback.resume" | "playback.unpause" => ("▶️", "恢复播放"),
+                        "playback.stop" => ("⏹️", "停止播放"),
+                        _ => ("▶️", "播放"),
                     };
                     let t = if !who.is_empty() {
-                        format!("{who} {action_zh} {media_title}")
+                        format!("{icon} {who} {action_zh} · {media_title}")
                     } else {
-                        format!("Emby {action_zh}：{media_title}")
+                        format!("{icon} Emby {action_zh} · {media_title}")
                     };
                     let mut lines = Vec::new();
                     if runtime_ticks > 0 || position_ticks > 0 {
@@ -2842,34 +2878,54 @@ async fn emby_webhook_event(
                         || (!series_name.is_empty() && episode_number > 0);
                     let is_movie = item_type.eq_ignore_ascii_case("movie");
                     let t = if is_ep {
-                        format!("新剧集入库：{media_title}")
+                        let show = if !series_name.trim().is_empty() {
+                            series_name.trim()
+                        } else {
+                            media_title.as_str()
+                        };
+                        format!("📺 新剧入库 · {show}")
                     } else if is_movie {
-                        format!("新电影入库：{media_title}")
+                        format!("🎬 新片入库 · {media_title}")
                     } else {
-                        format!("Emby 新媒体入库：{media_title}")
+                        format!("✨ 媒体入库 · {media_title}")
                     };
                     let mut lines = Vec::new();
                     if is_ep {
-                        lines.push(format!("剧集：{series_name}"));
                         if season_number > 0 || episode_number > 0 {
-                            let ep_label = if !item_name.is_empty() && item_name != series_name {
-                                format!("S{season_number:02}E{episode_number:02} · {item_name}")
+                            let ep_zh = if season_number == 0 {
+                                format!("特别篇 第{episode_number}集（S00E{episode_number:02}）")
                             } else {
-                                format!("S{season_number:02}E{episode_number:02}")
+                                format!(
+                                    "第{season_number}季 第{episode_number}集（S{season_number:02}E{episode_number:02}）"
+                                )
                             };
-                            lines.push(format!("分集：{ep_label}"));
+                            if !item_name.trim().is_empty()
+                                && item_name.trim() != series_name.trim()
+                            {
+                                lines.push(format!("{ep_zh} · {}", item_name.trim()));
+                            } else {
+                                lines.push(ep_zh);
+                            }
+                        } else if !item_name.trim().is_empty() {
+                            lines.push(item_name.trim().to_owned());
                         }
-                    } else if !item_type.is_empty() {
-                        lines.push(format!("类型：{item_type}"));
+                    }
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    if is_ep {
+                        meta_parts.push("剧集".into());
+                    } else if is_movie {
+                        meta_parts.push("电影".into());
+                    } else if !item_type.trim().is_empty() {
+                        meta_parts.push(item_type.trim().to_owned());
                     }
                     if production_year > 0 {
-                        lines.push(format!("年份：{production_year}"));
+                        meta_parts.push(production_year.to_string());
+                    }
+                    if !meta_parts.is_empty() {
+                        lines.push(meta_parts.join(" · "));
                     }
                     if !overview.is_empty() {
                         lines.push(format!("简介：{}", truncate_overview(&overview, 160)));
-                    }
-                    if !hexgate_notify_path.is_empty() {
-                        lines.push(format!("路径：{hexgate_notify_path}"));
                     }
                     if lines.is_empty() {
                         lines.push(format!("新媒体已入库：{media_title}"));
@@ -2881,10 +2937,10 @@ async fn emby_webhook_event(
                     if !hexgate_notify_path.is_empty() {
                         lines.push(format!("路径：{hexgate_notify_path}"));
                     }
-                    (format!("Emby 媒体删除：{media_title}"), lines.join("\n"))
+                    (format!("🗑️ 媒体已移除 · {media_title}"), lines.join("\n"))
                 }
                 other => (
-                    format!("Emby 事件 ({other})：{media_title}"),
+                    format!("🔔 Emby 事件 ({other}) · {media_title}"),
                     format!("用户：{who}\n媒体：{media_title}"),
                 ),
             };
@@ -2902,6 +2958,9 @@ async fn emby_webhook_event(
                 .with_event_type(notify_event_type);
             if let Some(img) = poster_url {
                 rich_payload = rich_payload.with_image_url(img);
+            }
+            if let Some(base) = hexgate_public_base_url(&cfg_snapshot) {
+                rich_payload = rich_payload.with_detail_url(base);
             }
 
             let notifications = state.services.notifications.clone();
@@ -3619,7 +3678,7 @@ async fn emby_webhook_event(
 
 async fn list_emby_libraries(_auth: AdminAuth, State(state): State<AppState>) -> Response {
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return api_err(StatusCode::BAD_REQUEST, "Emby 未配置");
     };
     let folders = match client.get_media_folders().await {
@@ -3732,25 +3791,48 @@ async fn serve_emby_fanart(
     }
 }
 
-fn emby_image_proxy_http_client(base_url: &str) -> reqwest::Client {
-    let allowed_host = Url::parse(base_url.trim())
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-    reqwest::Client::builder()
+async fn fetch_emby_image_same_host(
+    http: &reqwest::Client,
+    initial_url: &str,
+    allowed_host: Option<&str>,
+    token: &str,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let mut current = Url::parse(initial_url);
+    let mut current_str = initial_url.to_owned();
+    for hop in 0..=3usize {
+        let resp = http
+            .get(&current_str)
+            .header("X-Emby-Token", token)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?;
+        if resp.status().is_redirection()
+            && hop < 3
+            && let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+        {
+            let next_url = match current {
+                Ok(ref base) => base.join(loc.trim()).ok(),
+                Err(_) => Url::parse(loc.trim()).ok(),
+            };
+            if let Some(next) = next_url {
+                let next_host = next.host_str().map(|h| h.to_ascii_lowercase());
+                if allowed_host.is_some() && next_host.as_deref() == allowed_host {
+                    current_str = next.to_string();
+                    current = Ok(next);
+                    continue;
+                }
+            }
+        }
+        return Ok(resp);
+    }
+    http.get(&current_str)
+        .header("X-Emby-Token", token)
         .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 3 {
-                return attempt.stop();
-            }
-            let next_host = attempt.url().host_str().map(|h| h.to_ascii_lowercase());
-            if allowed_host.is_some() && next_host == allowed_host {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .build()
-        .unwrap_or_else(|_| emby_http_client())
+        .send()
+        .await
 }
 
 async fn proxy_emby_image(
@@ -3766,16 +3848,27 @@ async fn proxy_emby_image(
     if base.trim().is_empty() || api_key.trim().is_empty() || primary_url.trim().is_empty() {
         return api_err(StatusCode::NOT_FOUND, "Emby not configured");
     }
-    let http = emby_image_proxy_http_client(&base);
+    let allowed_host = Url::parse(base.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
     let token = api_key.trim();
 
-    let mut resp = match http.get(primary_url).header("X-Emby-Token", token).send().await {
+    let mut resp = match fetch_emby_image_same_host(
+        &state.proxy_http,
+        primary_url,
+        allowed_host.as_deref(),
+        token,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     };
     if resp.status() == reqwest::StatusCode::NOT_FOUND
         && let Some(fb_url) = fallback_emby_url
-        && let Ok(fb_resp) = http.get(fb_url).header("X-Emby-Token", token).send().await
+        && let Ok(fb_resp) =
+            fetch_emby_image_same_host(&state.proxy_http, fb_url, allowed_host.as_deref(), token)
+                .await
     {
         resp = fb_resp;
     }
@@ -3868,7 +3961,7 @@ async fn proxy_emby_user_avatar(
         return api_err(StatusCode::NOT_FOUND, "user_id is required");
     }
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return api_err(StatusCode::NOT_FOUND, "Emby not configured");
     };
     let tag_opt = (!q.tag.trim().is_empty()).then_some(q.tag.trim());
@@ -3900,7 +3993,7 @@ async fn proxy_emby_item_poster(
         return api_err(StatusCode::NOT_FOUND, "item_id is required");
     }
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return api_err(StatusCode::NOT_FOUND, "Emby not configured");
     };
     let tag_opt = (!q.tag.trim().is_empty()).then_some(q.tag.trim());
@@ -4238,7 +4331,7 @@ async fn resolve_parent_series_tmdb_id(
     }
     if !emby_cfg.url.trim().is_empty()
         && !emby_cfg.api_key.trim().is_empty()
-        && let Some(client) = EmbyHttpClient::from_config(emby_cfg)
+        && let Some(client) = state.shared_emby_client_for(emby_cfg)
         && let Ok(fetched) = client.fetch_items_provider_ids(&[sid.to_owned()]).await
         && let Some(pids) = fetched.get(sid)
     {
@@ -4262,7 +4355,7 @@ async fn sync_emby_shadow_episodes_parity_locked(
     full: bool,
 ) -> std::result::Result<ShadowSyncParityResult, String> {
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return Err("Emby 未配置".into());
     };
     let sync_started = Utc::now();
@@ -4632,10 +4725,11 @@ pub(crate) async fn compute_seven_days_added(state: &AppState) -> i64 {
 }
 
 async fn fetch_remote_emby_stats_jellyfin_safe(
+    state: &AppState,
     emby_cfg: &EmbyConfig,
     force_refresh: bool,
 ) -> (bool, i64, i64, i64) {
-    let Some(client) = EmbyHttpClient::from_config(emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(emby_cfg) else {
         return (false, 0, 0, 0);
     };
     let cache_key = format!("{}\0{}", emby_cfg.url.trim(), emby_cfg.api_key.trim());
@@ -4794,7 +4888,7 @@ async fn emby_stats(
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let (available, movies, series, users) =
-        fetch_remote_emby_stats_jellyfin_safe(&emby_cfg, force_refresh).await;
+        fetch_remote_emby_stats_jellyfin_safe(&state, &emby_cfg, force_refresh).await;
     let seven_days_added = compute_seven_days_added(&state).await;
     let days = q.days.unwrap_or(30).clamp(1, 365);
     let (events, total_events) =
@@ -5401,7 +5495,7 @@ async fn ensure_local_emby_user_row(state: &AppState, user_id: &str) -> Result<(
 
     let (mut user_name, mut enabled) = (uid.to_owned(), true);
     let emby_cfg = state.config.read().emby.clone();
-    if let Some(client) = EmbyHttpClient::from_config(&emby_cfg)
+    if let Some(client) = state.shared_emby_client_for(&emby_cfg)
         && let Ok(remote) = client.get_user(uid).await
     {
         if !remote.name.trim().is_empty() {
@@ -5457,7 +5551,7 @@ async fn ensure_local_emby_user_rows_batch(
 
     let mut remote_map: HashMap<String, EmbyUser> = HashMap::new();
     let emby_cfg = state.config.read().emby.clone();
-    if let Some(client) = EmbyHttpClient::from_config(&emby_cfg)
+    if let Some(client) = state.shared_emby_client_for(&emby_cfg)
         && let Ok(users) = client.list_users().await
     {
         for u in users {
@@ -5562,7 +5656,7 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
     let mut emby_connected = false;
     let mut remote_users_map: HashMap<String, EmbyUser> = HashMap::new();
     let mut remote_order: Vec<String> = Vec::new();
-    if let Some(client) = EmbyHttpClient::from_config(&emby_cfg) {
+    if let Some(client) = state.shared_emby_client_for(&emby_cfg) {
         match client.list_users().await {
             Ok(users) => {
                 emby_connected = true;
@@ -5762,6 +5856,7 @@ async fn set_emby_user_disabled(
         .await
     {
         Ok(()) => {
+            state.invalidate_emby_user_access_cache(Some(uid));
             state.emit_topic_event("emby", json!({ "user_id": uid, "disabled": req.disabled }));
             Json(json!({ "ok": true, "disabled": req.disabled })).into_response()
         }
@@ -5783,6 +5878,7 @@ async fn delete_emby_user(
 
     match state.services.monitor.delete_user_local(uid).await {
         Ok(deleted) => {
+            state.invalidate_emby_user_access_cache(Some(uid));
             // Also remove personal guest cookies owned by this user and prune any local config
             // bindings referencing `uid` (NEVER touches remote Emby!).
             let mut cfg_changed = false;
@@ -5882,6 +5978,7 @@ async fn set_emby_user_expiry(
         .await
     {
         Ok(()) => {
+            state.invalidate_emby_user_access_cache(Some(uid));
             state.emit_topic_event("emby", json!({ "user_expiry_updated": uid }));
             Json(json!({ "ok": true, "message": "用户到期设置已更新" })).into_response()
         }
@@ -5962,6 +6059,9 @@ async fn batch_add_expiry(
         .await
     {
         Ok(updated) => {
+            for uid in &req.user_ids {
+                state.invalidate_emby_user_access_cache(Some(uid));
+            }
             state.emit_topic_event("emby", json!({ "batch_expiry_updated": updated }));
             Json(json!({ "updated": updated, "success_count": updated })).into_response()
         }
@@ -5995,7 +6095,12 @@ async fn batch_clear_expiry(
         .batch_clear_expiry(&req.user_ids)
         .await
     {
-        Ok(updated) => Json(json!({ "updated": updated, "success_count": updated })).into_response(),
+        Ok(updated) => {
+            for uid in &req.user_ids {
+                state.invalidate_emby_user_access_cache(Some(uid));
+            }
+            Json(json!({ "updated": updated, "success_count": updated })).into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -6015,6 +6120,9 @@ async fn batch_set_never_expire(
         .await
     {
         Ok(updated) => {
+            for uid in &req.user_ids {
+                state.invalidate_emby_user_access_cache(Some(uid));
+            }
             if req.never_expires {
                 let now = Utc::now().to_rfc3339();
                 for uid in &req.user_ids {
@@ -6249,6 +6357,7 @@ async fn delete_user_group(
 
     match state.services.monitor.delete_group(gid).await {
         Ok(n) => {
+            state.invalidate_emby_user_access_cache(None);
             let mut next_cfg = state.config.read().clone();
             let config_pruned = prune_group_references_from_config(&mut next_cfg, gid);
             if config_pruned {
@@ -6301,7 +6410,10 @@ async fn add_group_member(
         .add_group_member(&group_id, &req.user_id)
         .await
     {
-        Ok(()) => Json(json!({ "added": true })).into_response(),
+        Ok(()) => {
+            state.invalidate_emby_user_access_cache(Some(&req.user_id));
+            Json(json!({ "added": true })).into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -6317,7 +6429,10 @@ async fn remove_group_member(
         .remove_group_member(&group_id, &user_id)
         .await
     {
-        Ok(n) => Json(json!({ "removed": n })).into_response(),
+        Ok(n) => {
+            state.invalidate_emby_user_access_cache(Some(&user_id));
+            Json(json!({ "removed": n })).into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -6356,7 +6471,7 @@ async fn set_group_disabled(
     }
 
     let emby_cfg = state.config.read().emby.clone();
-    let emby_client = EmbyHttpClient::from_config(&emby_cfg);
+    let emby_client = state.shared_emby_client_for(&emby_cfg);
     let now_iso = Utc::now().to_rfc3339();
     let ban_message = format!("disabled by admin group: {gid}");
 
@@ -6452,6 +6567,7 @@ async fn set_group_disabled(
 
         match db_res {
             Ok(()) => {
+                state.invalidate_emby_user_access_cache(Some(uid));
                 success_count += 1;
             }
             Err(e) => {
@@ -7001,7 +7117,7 @@ async fn register_public_invite(
         }
         (cfg.emby.clone(), reserved)
     };
-    let emby_client = EmbyHttpClient::from_config(&emby_cfg);
+    let emby_client = state.shared_emby_client_for(&emby_cfg);
     if emby_client.is_none() && !allow_local_test_invite_provisioning(&emby_cfg) {
         return api_err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -7299,7 +7415,7 @@ async fn enrich_segment_meta_with_parent_ids(
     meta: &mut SegmentItemMeta,
 ) -> bool {
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return false;
     };
     if !emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty() {
@@ -8489,12 +8605,17 @@ mod tests {
         }
         assert_eq!(captured.lock().len(), 1);
         let msg1 = captured.lock()[0].clone();
-        assert!(
-            msg1["title"].as_str().unwrap_or("").contains("Severance S01E01"),
+        assert_eq!(
+            msg1["title"].as_str().unwrap_or(""),
+            "📺 新剧入库 · Severance",
             "unexpected arrival title: {msg1}"
         );
         assert!(
-            msg1["content"].as_str().unwrap_or("").contains("Good News About Hell"),
+            msg1["content"].as_str().unwrap_or("").contains("S01E01")
+                && msg1["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Good News About Hell"),
             "unexpected arrival content: {msg1}"
         );
         assert_eq!(

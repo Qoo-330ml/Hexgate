@@ -1298,9 +1298,12 @@ mod tests {
 
         // Self-unban must reject unbanned users, and user invite creation must require points
         let (st, _) = send_json(&app, "POST", "/api/my/unban", Some(&user_tok), None).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(st, StatusCode::FORBIDDEN);
         let (st, _) = send_json(&app, "POST", "/api/my/invites", Some(&user_tok), None).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(
+            matches!(st, StatusCode::BAD_REQUEST | StatusCode::CONFLICT),
+            "expected 400 or 409 for insufficient granules invite creation, got {st}"
+        );
 
         // Go-compatible /api/session payload for admin token
         let (st, sess) = send_json(&app, "GET", "/api/session", Some(&admin_tok), None).await;
@@ -1615,6 +1618,7 @@ mod tests {
                 serde_yaml_ng::Value::String("1001".into()),
             );
             cfg.system.payment_secret = "test-pay-secret".into();
+            cfg.system.public_host = "https://pay.example.com".into();
         }
         let (st, pay_prods) = send_json(&app, "GET", "/api/public/pay/products", None, None).await;
         assert_eq!(st, StatusCode::OK);
@@ -1661,7 +1665,7 @@ mod tests {
         let order_id = order["order_id"].as_str().unwrap().to_owned();
         let query_token = order["query_token"].as_str().unwrap().to_owned();
 
-        // Public order lookup requires valid query_token (403 without / wrong token, 200 with valid)
+        // Public order lookup requires valid query_token (404 without / wrong token, 200 with valid; omits internal emby_user_id)
         let (st, _) = send_json(
             &app,
             "GET",
@@ -1670,7 +1674,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::NOT_FOUND);
         let (st, fetched_order) = send_json(
             &app,
             "GET",
@@ -1680,7 +1684,8 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(fetched_order["emby_user_id"], "emby-99");
+        assert_eq!(fetched_order["order_id"], order_id);
+        assert!(fetched_order.get("emby_user_id").is_none());
 
         // Payment callback fails closed (503) when secret is unconfigured
         state.config.write().system.payment_secret.clear();

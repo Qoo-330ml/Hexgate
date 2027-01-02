@@ -29,6 +29,9 @@ type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 const MAX_THROTTLE_ENTRIES: usize = 4096;
 const WECOM_PKCS7_BLOCK_SIZE: usize = 32;
 const DEFAULT_WECOM_API_BASE: &str = "https://qyapi.weixin.qq.com";
+const DEFAULT_WECOM_NEWS_URL: &str = "https://work.weixin.qq.com";
+const WECOM_NEWS_TITLE_MAX_BYTES: usize = 128;
+const WECOM_NEWS_DESC_MAX_BYTES: usize = 512;
 const DEFAULT_COALESCE_QUIET: Duration = Duration::from_secs(5);
 const DEFAULT_COALESCE_MAX_WAIT: Duration = Duration::from_secs(15);
 pub const COALESCE_MAX_BATCH_FILES: usize = 200;
@@ -71,7 +74,7 @@ pub struct RichNotificationMessage {
 }
 
 /// Structured rich card notification payload for `NotificationService::send_rich_notification`.
-/// Supports WeCom `news`图文 card format (when `image_url` is set), Telegram photo/caption or
+/// Supports WeCom `news` 图文 card format (with optional cover image), Telegram photo/caption or
 /// HTML link, Bark `icon`/`url`, and Webhook JSON with `image_url`/`detail_url`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RichNotificationPayload {
@@ -193,18 +196,38 @@ pub struct NotificationService {
     telegram_api_base_override: Arc<RwLock<Option<String>>>,
 }
 
+fn redact_url_for_error(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        return match parsed.port() {
+            Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+            None => format!("{}://{host}", parsed.scheme()),
+        };
+    }
+    "<redacted-url>".to_owned()
+}
+
 fn build_notification_http_client(proxy: &str) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
     let trimmed = proxy.trim();
     if !trimmed.is_empty() {
         let p = reqwest::Proxy::all(trimmed).map_err(|e| {
-            HexError::Config(format!("invalid notification proxy '{trimmed}': {e}"))
+            HexError::Config(format!(
+                "invalid notification proxy '{}': {}",
+                redact_url_for_error(trimmed),
+                e.without_url()
+            ))
         })?;
         builder = builder.proxy(p);
     }
-    builder
-        .build()
-        .map_err(|e| HexError::Network(format!("build notification http client failed: {e}")))
+    builder.build().map_err(|e| {
+        HexError::Network(format!(
+            "build notification http client failed: {}",
+            e.without_url()
+        ))
+    })
 }
 
 impl Default for NotificationService {
@@ -248,7 +271,7 @@ impl NotificationService {
             }
             Err(e) => {
                 tracing::warn!(
-                    proxy = %trimmed,
+                    proxy = %redact_url_for_error(trimmed),
                     error = %e,
                     "failed to rebuild notification HTTP client with proxy; keeping existing client"
                 );
@@ -425,9 +448,13 @@ impl NotificationService {
                 .await?;
             }
             NotificationChannel::WeCom { webhook_url } => {
+                let article = build_wecom_news_article(&safe_title, &safe_body, None, None);
                 self.post_json(
                     webhook_url,
-                    &json!({ "msgtype": "text", "text": { "content": text } }),
+                    &json!({
+                        "msgtype": "news",
+                        "news": { "articles": [article] }
+                    }),
                 )
                 .await?;
             }
@@ -445,7 +472,7 @@ impl NotificationService {
                 let resp = req
                     .send()
                     .await
-                    .map_err(|e| HexError::Network(e.to_string()))?;
+                    .map_err(|e| HexError::Network(e.without_url().to_string()))?;
                 if !resp.status().is_success() {
                     return Err(HexError::Upstream {
                         code: resp.status().as_u16() as i64,
@@ -458,8 +485,7 @@ impl NotificationService {
     }
 
     /// Send a rich card notification to a specific [`NotificationChannel`]:
-    /// - **WeCom**: sends `news` 图文 card when `image_url` is set, `markdown` when `markdown=true`,
-    ///   else `text`.
+    /// - **WeCom**: always sends `news` 图文 card (attaching `picurl` when `image_url` is set).
     /// - **Telegram**: sends `sendPhoto` with caption when `image_url` is set, else `sendMessage`
     ///   with HTML title/content and `<a href="...">` detail link.
     /// - **Bark**: includes `icon`/`image` and `url` fields.
@@ -490,38 +516,14 @@ impl NotificationService {
 
         match channel {
             NotificationChannel::WeCom { webhook_url } => {
-                let body = if let Some(img) = image_url {
-                    let article_url = detail_url.unwrap_or(img);
-                    json!({
-                        "msgtype": "news",
-                        "news": {
-                            "articles": [{
-                                "title": safe_title,
-                                "description": safe_content,
-                                "url": article_url,
-                                "picurl": img,
-                            }]
-                        }
-                    })
-                } else if payload.markdown {
-                    let mut md = format!("**{safe_title}**\n{safe_content}");
-                    if let Some(link) = detail_url {
-                        md.push_str(&format!("\n[查看详情]({link})"));
+                let article =
+                    build_wecom_news_article(&safe_title, &safe_content, detail_url, image_url);
+                let body = json!({
+                    "msgtype": "news",
+                    "news": {
+                        "articles": [article]
                     }
-                    json!({
-                        "msgtype": "markdown",
-                        "markdown": { "content": md }
-                    })
-                } else {
-                    let mut text = format!("{safe_title}\n{safe_content}");
-                    if let Some(link) = detail_url {
-                        text.push_str(&format!("\n{link}"));
-                    }
-                    json!({
-                        "msgtype": "text",
-                        "text": { "content": text }
-                    })
-                };
+                });
                 self.post_json(webhook_url.trim(), &body).await?;
             }
             NotificationChannel::Telegram { bot_token, chat_id } => {
@@ -636,7 +638,7 @@ impl NotificationService {
                 let resp = req
                     .send()
                     .await
-                    .map_err(|e| HexError::Network(e.to_string()))?;
+                    .map_err(|e| HexError::Network(e.without_url().to_string()))?;
                 if !resp.status().is_success() {
                     return Err(HexError::Upstream {
                         code: resp.status().as_u16() as i64,
@@ -802,12 +804,12 @@ impl NotificationService {
             return Err(HexError::InvalidInput("通知未启用".into()));
         }
         let title = if req.title.trim().is_empty() {
-            "测试通知".to_owned()
+            "🔔 Hexgate 通知测试成功".to_owned()
         } else {
             req.title.trim().to_owned()
         };
         let content = if req.content.trim().is_empty() {
-            "这是一条来自 Hexgate 的测试通知".to_owned()
+            "当前通知通道配置正常，可正常接收 Hexgate 入库与系统提醒。".to_owned()
         } else {
             req.content.trim().to_owned()
         };
@@ -940,47 +942,20 @@ impl NotificationService {
             to_user.trim()
         };
 
-        let payload = if !safe.image.is_empty() {
-            let url = if !safe.link.is_empty() {
-                safe.link.clone()
-            } else {
-                safe.image.clone()
-            };
-            json!({
-                "touser": target_user,
-                "msgtype": "news",
-                "agentid": agent_id,
-                "news": {
-                    "articles": [{
-                        "title": safe.title,
-                        "description": safe.content,
-                        "url": url,
-                        "picurl": safe.image,
-                    }]
-                }
-            })
-        } else if !safe.link.is_empty() {
-            json!({
-                "touser": target_user,
-                "msgtype": "textcard",
-                "agentid": agent_id,
-                "textcard": {
-                    "title": safe.title,
-                    "description": safe_wechat_work_card_description(&safe.content),
-                    "url": safe.link,
-                    "btntxt": "查看详情",
-                }
-            })
-        } else {
-            json!({
-                "touser": target_user,
-                "msgtype": "text",
-                "agentid": agent_id,
-                "text": {
-                    "content": format!("{}\n\n{}", safe.title, safe.content),
-                }
-            })
-        };
+        let article = build_wecom_news_article(
+            &safe.title,
+            &safe.content,
+            Some(safe.link.as_str()),
+            Some(safe.image.as_str()),
+        );
+        let payload = json!({
+            "touser": target_user,
+            "msgtype": "news",
+            "agentid": agent_id,
+            "news": {
+                "articles": [article]
+            }
+        });
 
         self.post_wechat_work_message_with_retry(cfg, &payload, "send wechat work app message")
             .await
@@ -1000,13 +975,12 @@ impl NotificationService {
             .trim()
             .parse()
             .map_err(|_| HexError::Config("WeChat Work agent_id must be numeric".into()))?;
-        let safe_articles: Vec<WeChatWorkArticle> = articles
+        let safe_articles: Vec<serde_json::Value> = articles
             .iter()
-            .map(|a| WeChatWorkArticle {
-                title: redact_sensitive_share_secrets(a.title.trim()),
-                description: redact_sensitive_share_secrets(a.description.trim()),
-                url: a.url.trim().to_owned(),
-                picurl: a.picurl.trim().to_owned(),
+            .map(|a| {
+                let title = redact_sensitive_share_secrets(a.title.trim());
+                let description = redact_sensitive_share_secrets(a.description.trim());
+                build_wecom_news_article(&title, &description, Some(&a.url), Some(&a.picurl))
             })
             .collect();
         let target = if to_user.trim().is_empty() {
@@ -1075,7 +1049,9 @@ impl NotificationService {
             .header("User-Agent", "Hexgate")
             .send()
             .await
-            .map_err(|e| HexError::Network(format!("删除企业微信应用菜单失败: {e}")))?;
+            .map_err(|e| {
+                HexError::Network(format!("删除企业微信应用菜单失败: {}", e.without_url()))
+            })?;
         let del_status = del_resp.status().as_u16();
         let del_body: serde_json::Value = del_resp
             .json()
@@ -1176,12 +1152,13 @@ impl NotificationService {
             .header("User-Agent", "Hexgate")
             .send()
             .await
-            .map_err(|e| HexError::Network(format!("wecom gettoken failed: {e}")))?;
+            .map_err(|e| {
+                HexError::Network(format!("wecom gettoken failed: {}", e.without_url()))
+            })?;
         let status = resp.status().as_u16();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| HexError::Parse(format!("wecom gettoken decode failed: {e}")))?;
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            HexError::Parse(format!("wecom gettoken decode failed: {}", e.without_url()))
+        })?;
         if !(200..300).contains(&status) {
             return Err(HexError::Upstream {
                 code: status as i64,
@@ -1239,12 +1216,14 @@ impl NotificationService {
             .json(payload)
             .send()
             .await
-            .map_err(|e| HexError::Network(format!("{action} network error: {e}")))?;
+            .map_err(|e| {
+                HexError::Network(format!("{action} network error: {}", e.without_url()))
+            })?;
         let status = resp.status().as_u16();
         let body: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| HexError::Parse(format!("{action} decode failed: {e}")))?;
+            .map_err(|e| HexError::Parse(format!("{action} decode failed: {}", e.without_url())))?;
         if !(200..300).contains(&status) {
             return Err(HexError::Upstream {
                 code: status as i64,
@@ -1312,11 +1291,15 @@ impl NotificationService {
             .body(body)
             .send()
             .await
-            .map_err(|e| HexError::Network(e.to_string()))?;
+            .map_err(|e| HexError::Network(e.without_url().to_string()))?;
         if !resp.status().is_success() {
             return Err(HexError::Upstream {
                 code: resp.status().as_u16() as i64,
-                message: format!("notification failed for {url} (HTTP {})", resp.status()),
+                message: format!(
+                    "notification failed for {} (HTTP {})",
+                    redact_url_for_error(url),
+                    resp.status()
+                ),
             });
         }
         Ok(())
@@ -1339,6 +1322,16 @@ pub struct ArrivalItem {
     pub image: String,
     #[serde(default)]
     pub link: String,
+    #[serde(default)]
+    pub year: Option<i32>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub overview: String,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 type ArrivalEmitter = Arc<dyn Fn(RichNotificationMessage) + Send + Sync>;
@@ -1481,17 +1474,24 @@ impl ArrivalCoalescer {
     }
 }
 
-/// Pure function grouping `ArrivalItem`s into coalesced notifications (Go `deliver()` parity).
+/// Pure function grouping `ArrivalItem`s into coalesced notifications with sorted/compacted
+/// episode ranges, rich metadata lines, and cover/link preservation.
 pub fn build_coalesced_arrival_messages(items: &[ArrivalItem]) -> Vec<RichNotificationMessage> {
     if items.is_empty() {
         return Vec::new();
     }
     struct Group {
         title: String,
+        media_type: String,
         episodes: Vec<String>,
         count: usize,
         image: String,
         link: String,
+        year: Option<i32>,
+        rating: Option<f64>,
+        overview: String,
+        quality: String,
+        source: String,
     }
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Group> = HashMap::new();
@@ -1507,15 +1507,24 @@ pub fn build_coalesced_arrival_messages(items: &[ArrivalItem]) -> Vec<RichNotifi
             order.push(key.clone());
             Group {
                 title: it.title.clone(),
+                media_type: it.media_type.trim().to_ascii_lowercase(),
                 episodes: Vec::new(),
                 count: 0,
-                image: it.image.clone(),
-                link: it.link.clone(),
+                image: it.image.trim().to_owned(),
+                link: it.link.trim().to_owned(),
+                year: it.year.filter(|y| *y > 0),
+                rating: it.rating.filter(|r| r.is_finite() && *r > 0.0),
+                overview: it.overview.trim().to_owned(),
+                quality: it.quality.trim().to_owned(),
+                source: it.source.trim().to_owned(),
             }
         });
         g.count += 1;
         if !it.episode.trim().is_empty() {
             g.episodes.push(it.episode.trim().to_owned());
+        }
+        if g.media_type.is_empty() && !it.media_type.trim().is_empty() {
+            g.media_type = it.media_type.trim().to_ascii_lowercase();
         }
         if g.image.is_empty() && !it.image.trim().is_empty() {
             g.image = it.image.trim().to_owned();
@@ -1523,55 +1532,319 @@ pub fn build_coalesced_arrival_messages(items: &[ArrivalItem]) -> Vec<RichNotifi
         if g.link.is_empty() && !it.link.trim().is_empty() {
             g.link = it.link.trim().to_owned();
         }
+        if g.year.is_none() {
+            g.year = it.year.filter(|y| *y > 0);
+        }
+        if g.rating.is_none() {
+            g.rating = it.rating.filter(|r| r.is_finite() && *r > 0.0);
+        }
+        if g.overview.is_empty() && !it.overview.trim().is_empty() {
+            g.overview = it.overview.trim().to_owned();
+        }
+        if g.quality.is_empty() && !it.quality.trim().is_empty() {
+            g.quality = it.quality.trim().to_owned();
+        }
+        if g.source.is_empty() && !it.source.trim().is_empty() {
+            g.source = it.source.trim().to_owned();
+        }
     }
 
     if items.len() > COALESCE_MAX_BATCH_FILES || order.len() > COALESCE_MAX_BATCH_TITLES {
+        let mut lines: Vec<String> = order
+            .iter()
+            .take(5)
+            .map(|k| {
+                let g = &groups[k];
+                let name = if g.title.trim().is_empty() {
+                    k.as_str()
+                } else {
+                    g.title.trim()
+                };
+                if g.count > 1 {
+                    format!("· {name}（{} 个文件）", g.count)
+                } else {
+                    format!("· {name}")
+                }
+            })
+            .collect();
+        if order.len() > 5 {
+            lines.push(format!(
+                "· … 等共 {} 部作品（{} 个文件）",
+                order.len(),
+                items.len()
+            ));
+        }
+        let first_image = order
+            .iter()
+            .find_map(|k| {
+                let img = groups[k].image.trim();
+                (!img.is_empty()).then(|| img.to_owned())
+            })
+            .unwrap_or_default();
+        let first_link = order
+            .iter()
+            .find_map(|k| {
+                let link = groups[k].link.trim();
+                (!link.is_empty()).then(|| link.to_owned())
+            })
+            .unwrap_or_default();
         return vec![RichNotificationMessage {
             title: format!(
-                "媒体入库汇总（{} 部作品 · {} 个文件）",
+                "✨ 媒体入库汇总（{} 部作品 · {} 个文件）",
                 order.len(),
                 items.len()
             ),
-            content: format!(
-                "本轮共完成 {} 个媒体文件入库，涉及 {} 部影视作品（为防刷屏已自动合并为摘要通知）。",
-                items.len(),
-                order.len()
-            ),
-            ..Default::default()
+            content: lines.join("\n"),
+            image: first_image,
+            icon: String::new(),
+            link: first_link,
         }];
     }
 
     let mut out = Vec::with_capacity(order.len());
     for k in order {
         let g = &groups[&k];
-        let title = if g.title.trim().is_empty() {
+        let raw_title = if g.title.trim().is_empty() {
             k.as_str()
         } else {
             g.title.trim()
         };
-        let content = if g.episodes.len() > 1 {
-            let preview: Vec<&str> = g.episodes.iter().take(5).map(String::as_str).collect();
-            let suffix = if g.episodes.len() > 5 {
-                format!(" 等共 {} 集", g.episodes.len())
+        let is_tv = g.media_type == "tv" || !g.episodes.is_empty();
+        let is_movie = !is_tv && g.media_type == "movie";
+        let is_upload = !is_tv && g.media_type == "upload";
+
+        let unique_ep_count = count_unique_episodes(&g.episodes);
+        let title = if is_tv {
+            if unique_ep_count > 1 {
+                format!("📺 新剧入库 · {raw_title}（+{unique_ep_count} 集）")
             } else {
-                String::new()
+                format!("📺 新剧入库 · {raw_title}")
+            }
+        } else if is_movie {
+            let with_year = match g.year {
+                Some(y)
+                    if !raw_title.ends_with(&format!("({y})"))
+                        && !raw_title.ends_with(&format!("（{y}）")) =>
+                {
+                    format!("{raw_title}（{y}）")
+                }
+                _ => raw_title.to_owned(),
             };
-            format!("新增 {} 集：{}{}", g.count, preview.join("、"), suffix)
-        } else if g.episodes.len() == 1 {
-            format!("新增剧集：{}", g.episodes[0])
-        } else if g.count > 1 {
-            format!("新增 {} 个文件", g.count)
+            format!("🎬 新片入库 · {with_year}")
+        } else if is_upload {
+            format!("📦 文件入库 · {raw_title}")
         } else {
-            "新媒体已整理入库".to_owned()
+            format!("✨ 新媒体入库 · {raw_title}")
         };
+
+        let mut lines = Vec::new();
+        if is_tv {
+            if unique_ep_count > 1 {
+                let compact = compact_arrival_episodes(&g.episodes);
+                lines.push(format!("已更新：{compact}（共 {unique_ep_count} 集）"));
+            } else if let Some(ep) = g.episodes.first() {
+                lines.push(format_single_arrival_episode(ep));
+            } else if g.count > 1 {
+                lines.push(format!("新增 {} 个文件", g.count));
+            }
+        } else if g.count > 1 {
+            lines.push(format!("新增 {} 个文件", g.count));
+        }
+
+        let mut meta_parts = Vec::new();
+        if is_tv {
+            meta_parts.push("剧集".to_owned());
+        } else if is_movie {
+            meta_parts.push("电影".to_owned());
+        }
+        if let Some(y) = g.year {
+            meta_parts.push(y.to_string());
+        }
+        if let Some(r) = g.rating {
+            meta_parts.push(format!("★ {r:.1}"));
+        }
+        if !g.quality.is_empty() {
+            meta_parts.push(g.quality.clone());
+        }
+        if !meta_parts.is_empty() {
+            lines.push(meta_parts.join(" · "));
+        }
+        if !g.source.is_empty() {
+            lines.push(format!("来源：{}", g.source));
+        }
+        if !g.overview.is_empty() {
+            lines.push(format!("简介：{}", truncate_chars_compact(&g.overview, 90)));
+        }
+        if lines.is_empty() {
+            lines.push("新媒体已整理入库".to_owned());
+        }
+
         out.push(RichNotificationMessage {
-            title: format!("媒体入库｜{title}"),
-            content,
+            title,
+            content: lines.join("\n"),
             image: g.image.clone(),
             icon: String::new(),
             link: g.link.clone(),
         });
     }
+    out
+}
+
+fn parse_arrival_se_code(raw: &str) -> Option<(u32, u32)> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let rest = upper.strip_prefix('S')?;
+    let (s_str, e_str) = rest.split_once('E')?;
+    if s_str.is_empty()
+        || e_str.is_empty()
+        || !s_str.bytes().all(|b| b.is_ascii_digit())
+        || !e_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((s_str.parse::<u32>().ok()?, e_str.parse::<u32>().ok()?))
+}
+
+fn count_unique_episodes(raw: &[String]) -> usize {
+    let mut parsed: Vec<(u32, u32)> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(pair) = parse_arrival_se_code(trimmed) {
+            parsed.push(pair);
+        } else if !other.iter().any(|existing| existing == trimmed) {
+            other.push(trimmed.to_owned());
+        }
+    }
+    parsed.sort_unstable();
+    parsed.dedup();
+    parsed.len() + other.len()
+}
+
+fn format_single_arrival_episode(raw: &str) -> String {
+    if let Some((season, episode)) = parse_arrival_se_code(raw) {
+        if season == 0 {
+            format!("特别篇 第{episode}集（S00E{episode:02}）")
+        } else {
+            format!("第{season}季 第{episode}集（S{season:02}E{episode:02}）")
+        }
+    } else {
+        format!("新增剧集：{}", raw.trim())
+    }
+}
+
+fn compact_arrival_episodes(raw: &[String]) -> String {
+    let mut parsed: Vec<(u32, u32)> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(pair) = parse_arrival_se_code(trimmed) {
+            parsed.push(pair);
+        } else if !other.iter().any(|existing| existing == trimmed) {
+            other.push(trimmed.to_owned());
+        }
+    }
+    parsed.sort_unstable();
+    parsed.dedup();
+
+    let mut segments: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < parsed.len() {
+        let (season, start_ep) = parsed[idx];
+        let mut end_ep = start_ep;
+        while idx + 1 < parsed.len()
+            && parsed[idx + 1].0 == season
+            && parsed[idx + 1].1 == end_ep.saturating_add(1)
+        {
+            idx += 1;
+            end_ep = parsed[idx].1;
+        }
+        if end_ep > start_ep {
+            segments.push(format!("S{season:02}E{start_ep:02}–E{end_ep:02}"));
+        } else {
+            segments.push(format!("S{season:02}E{start_ep:02}"));
+        }
+        idx += 1;
+    }
+    segments.extend(other);
+    if segments.len() > 6 {
+        format!("{} 等", segments[..6].join("、"))
+    } else {
+        segments.join("、")
+    }
+}
+
+fn truncate_chars_compact(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn valid_http_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://")).then_some(trimmed)
+}
+
+fn build_wecom_news_article(
+    title: &str,
+    description: &str,
+    link: Option<&str>,
+    image: Option<&str>,
+) -> serde_json::Value {
+    let title = {
+        let trimmed = title.trim();
+        let effective = if trimmed.is_empty() {
+            "Hexgate 通知"
+        } else {
+            trimmed
+        };
+        truncate_utf8_bytes(effective, WECOM_NEWS_TITLE_MAX_BYTES)
+    };
+    let description = truncate_utf8_bytes(description, WECOM_NEWS_DESC_MAX_BYTES);
+    let picurl = image.and_then(valid_http_url);
+    let url = link
+        .and_then(valid_http_url)
+        .or(picurl)
+        .unwrap_or(DEFAULT_WECOM_NEWS_URL);
+    let mut article = serde_json::Map::new();
+    article.insert("title".into(), json!(title));
+    article.insert("description".into(), json!(description));
+    article.insert("url".into(), json!(url));
+    if let Some(pic) = picurl {
+        article.insert("picurl".into(), json!(pic));
+    }
+    serde_json::Value::Object(article)
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    let budget = max_bytes.saturating_sub(ELLIPSIS.len());
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > budget {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str(ELLIPSIS);
     out
 }
 
@@ -1648,13 +1921,14 @@ pub fn canonical_notification_event(raw: &str) -> String {
         | "cookiesync"
         | "cookiecloud"
         | "auth" => "account".to_owned(),
-        // Emby / library / segments
-        "emby" | "mediasegments" | "segments" | "library.new" => "emby".to_owned(),
+        // Emby / library / segments / media library events
+        "emby" | "mediasegments" | "segments" | "library.new" | "media_added" | "media_removed"
+        | "scan_completed" | "scan_failed" | "metadata_updated" => "emby".to_owned(),
         // Playback / monitor / risk / ban
         "playback" | "ban" | "risk" | "monitor" | "emby_monitor" | "emby_risk" => {
             "playback".to_owned()
         }
-        // System / payment / economy / hexpool / infra
+        // System / payment / economy / hexpool / infra / background jobs
         "system"
         | "payment"
         | "payment_anomaly"
@@ -1665,7 +1939,8 @@ pub fn canonical_notification_event(raw: &str) -> String {
         | "license"
         | "server"
         | "storage"
-        | "filemanager" => "system".to_owned(),
+        | "filemanager"
+        | "job_failed" => "system".to_owned(),
         _ => {
             if lower.starts_with("playback.")
                 || lower.starts_with("playback_")
@@ -1716,6 +1991,39 @@ pub fn canonical_notification_event(raw: &str) -> String {
             }
         }
     }
+}
+
+/// Normalize a media title + optional episode tag (e.g. `S01E11`) into a shared cross-path
+/// arrival deduplication key used between Hexgate `ArrivalCoalescer` and Emby `library.new`
+/// webhook notifications so standalone setups do not alert twice for the same episode/movie.
+pub fn normalize_arrival_dedupe_key(title: &str, episode: &str) -> Option<String> {
+    let mut cleaned = title.trim().to_owned();
+    // Strip trailing year in ASCII or full-width parentheses, e.g. `Title (2025)` / `标题（2025）`.
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if let Some(pos) = cleaned.rfind(open)
+            && cleaned.ends_with(close)
+        {
+            let inner = cleaned[pos + open.len_utf8()..cleaned.len() - close.len_utf8()].trim();
+            if inner.len() == 4 && inner.chars().all(|c| c.is_ascii_digit()) {
+                cleaned.truncate(pos);
+                cleaned = cleaned.trim().to_owned();
+            }
+        }
+    }
+    let norm_title: String = cleaned
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if norm_title.is_empty() {
+        return None;
+    }
+    let ep_upper = episode.trim().to_ascii_uppercase();
+    let norm_ep: String = ep_upper
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    Some(format!("arrival_cross:{norm_title}:{norm_ep}"))
 }
 
 /// Check `Notification.Events` whitelist using canonical Go event mapping
@@ -1772,28 +2080,65 @@ pub fn render_webhook_body(
     Ok(rendered.into_bytes())
 }
 
-/// Convert multi-line text into WeChat Work `textcard` HTML `<div class="normal">...</div>`
+fn wechat_work_card_div_class(line_index: usize, line: &str) -> &'static str {
+    let is_secondary = [
+        "媒体库：",
+        "来源：",
+        "设备：",
+        "IP：",
+        "路径：",
+        "大小：",
+        "码率：",
+        "字幕：",
+        "匹配：",
+        "处理 ",
+        "处理：",
+        "总耗时：",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix));
+    if is_secondary {
+        return "gray";
+    }
+    let is_highlight = line.starts_with("错误：")
+        || line.starts_with("失败")
+        || line.starts_with("异常")
+        || (line_index == 0
+            && (line.starts_with("已更新：")
+                || line.starts_with("第")
+                || line.starts_with("特别篇")
+                || line.starts_with('●')
+                || line.starts_with('○')
+                || line.starts_with('█')
+                || line.starts_with('░')
+                || line.contains("★ ")));
+    if is_highlight { "highlight" } else { "normal" }
+}
+
+/// Convert multi-line text into WeChat Work `textcard` HTML (`highlight` / `normal` / `gray`)
 /// strictly capped at 512 bytes without breaking UTF-8 codepoints or HTML entities.
 pub fn safe_wechat_work_card_description(text: &str) -> String {
     const LIMIT: usize = 512;
-    const OPEN: &str = r#"<div class="normal">"#;
     const CLOSE: &str = "</div>";
     let mut parts: Vec<String> = Vec::new();
     let mut used_len = 0usize;
 
-    for raw_line in text.split('\n') {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let overhead = OPEN.len() + CLOSE.len();
+    for (line_index, raw_line) in text
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .enumerate()
+    {
+        let css_class = wechat_work_card_div_class(line_index, raw_line);
+        let open = format!(r#"<div class="{css_class}">"#);
+        let overhead = open.len() + CLOSE.len();
         if used_len + overhead + 3 >= LIMIT {
             break;
         }
         let avail = LIMIT - used_len - overhead;
-        let mut escaped = html_escape(line);
+        let mut escaped = html_escape(raw_line);
         if escaped.len() > avail {
-            let mut chars: Vec<char> = line.chars().collect();
+            let mut chars: Vec<char> = raw_line.chars().collect();
             while !chars.is_empty() {
                 let cand: String = chars.iter().collect();
                 let esc = html_escape(&cand);
@@ -1807,7 +2152,7 @@ pub fn safe_wechat_work_card_description(text: &str) -> String {
                 escaped = "…".to_owned();
             }
         }
-        let block = format!("{OPEN}{escaped}{CLOSE}");
+        let block = format!("{open}{escaped}{CLOSE}");
         used_len += block.len();
         parts.push(block);
     }
@@ -2370,5 +2715,446 @@ mod tests {
         assert!(recorded[1].contains("access_token=tok_1"));
         assert!(recorded[3].contains("access_token=tok_2"));
         assert!(recorded[4].contains("access_token=tok_2"));
+    }
+
+    #[test]
+    fn coalesced_arrival_messages_beautify_single_and_multi_episodes_movies_and_overflow() {
+        let single_ep = build_coalesced_arrival_messages(&[ArrivalItem {
+            key: "tv:999".into(),
+            title: "古乐风华录".into(),
+            media_type: "tv".into(),
+            episode: "S01E11".into(),
+            image: "https://image.tmdb.org/t/p/w780/backdrop.jpg".into(),
+            link: "https://hexgate.example.com".into(),
+            year: Some(2026),
+            rating: Some(8.4),
+            overview: "一部古风音乐奇幻剧集。".into(),
+            quality: "2160P · DV · HEVC".into(),
+            source: "每日更新".into(),
+        }]);
+        assert_eq!(single_ep.len(), 1);
+        assert_eq!(single_ep[0].title, "📺 新剧入库 · 古乐风华录");
+        assert_eq!(
+            single_ep[0].image,
+            "https://image.tmdb.org/t/p/w780/backdrop.jpg"
+        );
+        assert_eq!(single_ep[0].link, "https://hexgate.example.com");
+        assert_eq!(
+            single_ep[0].content,
+            "第1季 第11集（S01E11）\n剧集 · 2026 · ★ 8.4 · 2160P · DV · HEVC\n来源：每日更新\n简介：一部古风音乐奇幻剧集。"
+        );
+
+        let multi_ep = build_coalesced_arrival_messages(&[
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E17".into(),
+                ..Default::default()
+            },
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E15".into(),
+                ..Default::default()
+            },
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E16".into(),
+                ..Default::default()
+            },
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E11".into(),
+                ..Default::default()
+            },
+            ArrivalItem {
+                key: "tv:999".into(),
+                title: "古乐风华录".into(),
+                media_type: "tv".into(),
+                episode: "S01E15".into(),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(multi_ep.len(), 1);
+        assert_eq!(multi_ep[0].title, "📺 新剧入库 · 古乐风华录（+4 集）");
+        assert!(
+            multi_ep[0]
+                .content
+                .starts_with("已更新：S01E11、S01E15–E17（共 4 集）")
+        );
+
+        let movie = build_coalesced_arrival_messages(&[ArrivalItem {
+            key: "movie:27205".into(),
+            title: "盗梦空间".into(),
+            media_type: "movie".into(),
+            year: Some(2010),
+            rating: Some(8.8),
+            overview: "盗梦团队深入潜意识。".into(),
+            image: "https://image.tmdb.org/t/p/w780/inception.jpg".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(movie.len(), 1);
+        assert_eq!(movie[0].title, "🎬 新片入库 · 盗梦空间（2010）");
+        assert_eq!(
+            movie[0].content,
+            "电影 · 2010 · ★ 8.8\n简介：盗梦团队深入潜意识。"
+        );
+
+        let overflow: Vec<ArrivalItem> = (1..=22)
+            .map(|i| ArrivalItem {
+                key: format!("movie:{i}"),
+                title: format!("作品 {i}"),
+                image: if i == 2 {
+                    "https://img.example/cover.jpg".into()
+                } else {
+                    String::new()
+                },
+                link: if i == 3 {
+                    "https://hexgate.example".into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let summary = build_coalesced_arrival_messages(&overflow);
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].title, "✨ 媒体入库汇总（22 部作品 · 22 个文件）");
+        assert_eq!(summary[0].image, "https://img.example/cover.jpg");
+        assert_eq!(summary[0].link, "https://hexgate.example");
+        assert!(summary[0].content.contains("· 作品 1"));
+        assert!(summary[0].content.contains("· … 等共 22 部作品"));
+    }
+
+    #[test]
+    fn wechat_work_card_description_styles_hierarchy_and_respects_byte_limit() {
+        let html = safe_wechat_work_card_description(
+            "第1季 第11集（S01E11）\n剧集 · 2026 · ★ 8.4\n来源：每日更新\n简介：测试 <script>&\"引号\"",
+        );
+        assert!(html.contains(r#"<div class="highlight">第1季 第11集（S01E11）</div>"#));
+        assert!(html.contains(r#"<div class="normal">剧集 · 2026 · ★ 8.4</div>"#));
+        assert!(html.contains(r#"<div class="gray">来源：每日更新</div>"#));
+        assert!(html.contains("&lt;script&gt;&amp;&quot;引号&quot;"));
+        assert!(html.len() <= 512);
+
+        let long_text = format!("第1季 第1集\n简介：{}", "中".repeat(400));
+        let truncated = safe_wechat_work_card_description(&long_text);
+        assert!(truncated.len() <= 512);
+        assert!(truncated.is_char_boundary(truncated.len()));
+
+        let cut = truncate_utf8_bytes("📺 新剧入库 · 古乐风华录", 16);
+        assert!(cut.len() <= 16);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn media_library_events_map_to_canonical_hexgate_event_categories() {
+        assert_eq!(canonical_notification_event("MEDIA_ADDED"), "emby");
+        assert_eq!(canonical_notification_event("MEDIA_REMOVED"), "emby");
+        assert_eq!(canonical_notification_event("SCAN_COMPLETED"), "emby");
+        assert_eq!(canonical_notification_event("SCAN_FAILED"), "emby");
+        assert_eq!(canonical_notification_event("METADATA_UPDATED"), "emby");
+        assert_eq!(canonical_notification_event("JOB_FAILED"), "system");
+        assert_eq!(canonical_notification_event("PLAYBACK_STARTED"), "playback");
+
+        let cfg = GoNotificationConfig {
+            enabled: true,
+            events: vec!["emby".into(), "playback".into(), "system".into()],
+            ..Default::default()
+        };
+        assert!(is_notification_event_enabled(&cfg, "MEDIA_ADDED"));
+        assert!(is_notification_event_enabled(&cfg, "METADATA_UPDATED"));
+        assert!(is_notification_event_enabled(&cfg, "JOB_FAILED"));
+        assert!(is_notification_event_enabled(&cfg, "PLAYBACK_STOPPED"));
+    }
+
+    #[test]
+    fn normalize_arrival_dedupe_key_matches_hexgate_and_emby_forms() {
+        assert_eq!(
+            normalize_arrival_dedupe_key("古乐风华录 (2026)", "S01E11"),
+            normalize_arrival_dedupe_key("古乐风华录", "s01e11")
+        );
+        assert_eq!(
+            normalize_arrival_dedupe_key("盗梦空间（2010）", ""),
+            normalize_arrival_dedupe_key("盗梦空间", "")
+        );
+        assert_ne!(
+            normalize_arrival_dedupe_key("古乐风华录", "S01E11"),
+            normalize_arrival_dedupe_key("古乐风华录", "S01E12")
+        );
+        assert!(normalize_arrival_dedupe_key("   ", "").is_none());
+    }
+
+    #[test]
+    fn wecom_news_article_always_uses_valid_url_and_omits_empty_picurl() {
+        let plain = build_wecom_news_article("停止播放", "第一行\n第二行", None, None);
+        assert_eq!(plain["title"], "停止播放");
+        assert_eq!(plain["description"], "第一行\n第二行");
+        assert_eq!(plain["url"], DEFAULT_WECOM_NEWS_URL);
+        assert!(plain.get("picurl").is_none());
+
+        let with_link = build_wecom_news_article(
+            "停止播放",
+            "第一行",
+            Some("https://hexgate.example.com/item/1"),
+            Some(""),
+        );
+        assert_eq!(with_link["url"], "https://hexgate.example.com/item/1");
+        assert!(with_link.get("picurl").is_none());
+
+        let with_image_only = build_wecom_news_article(
+            "新剧入库",
+            "更新 1 集",
+            None,
+            Some("https://image.tmdb.org/t/p/w780/backdrop.jpg"),
+        );
+        assert_eq!(
+            with_image_only["url"],
+            "https://image.tmdb.org/t/p/w780/backdrop.jpg"
+        );
+        assert_eq!(
+            with_image_only["picurl"],
+            "https://image.tmdb.org/t/p/w780/backdrop.jpg"
+        );
+
+        let empty_title = build_wecom_news_article("   ", "内容", None, None);
+        assert_eq!(empty_title["title"], "Hexgate 通知");
+    }
+
+    #[tokio::test]
+    async fn wecom_channels_and_app_always_send_news_format() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = captured.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                };
+                let Some(body_start) = header_end else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&raw[..body_start]).into_owned();
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < body_start + content_len {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let first_line = headers.lines().next().unwrap_or("");
+                let resp_body = if first_line.contains("/cgi-bin/gettoken") {
+                    r#"{"errcode":0,"errmsg":"ok","access_token":"tok-news-only","expires_in":7200}"#
+                } else {
+                    let kind = if first_line.contains("/cgi-bin/message/send") {
+                        "app"
+                    } else {
+                        "webhook"
+                    };
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(
+                        &raw[body_start..body_start + content_len],
+                    ) {
+                        cap_srv.lock().unwrap().push((kind.into(), v));
+                    }
+                    r#"{"errcode":0,"errmsg":"ok"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base = format!("http://{addr}");
+
+        let svc = NotificationService::new();
+        let wecom_app = WeChatWorkAppNotificationConfig {
+            enabled: true,
+            name: "qmby".into(),
+            corp_id: "ww123".into(),
+            agent_id: "1000002".into(),
+            secret: "sec".into(),
+            proxy_url: base.clone(),
+            ..Default::default()
+        };
+
+        // 1. WeCom self-built app without image or link -> news (never text bubble)
+        svc.send_wechat_work_app_to(
+            &wecom_app,
+            "@all",
+            &RichNotificationMessage {
+                title: "停止播放".into(),
+                content: "进度 4.3%".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. WeCom self-built app with link only -> news (never textcard)
+        svc.send_wechat_work_app_to(
+            &wecom_app,
+            "u1",
+            &RichNotificationMessage {
+                title: "扫描完成".into(),
+                content: "新增 3 项".into(),
+                link: "https://hexgate.example.com".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. WeCom group robot webhook plain send -> news
+        let hook = NotificationChannel::WeCom {
+            webhook_url: format!("{base}/wecom-webhook"),
+        };
+        svc.send(
+            &hook,
+            &NotificationMessage {
+                title: "普通通知".into(),
+                body: "纯文本内容".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 4. WeCom group robot webhook rich send without image -> news
+        svc.send_rich_to_channel(
+            &hook,
+            &RichNotificationPayload::new("系统告警", "无图内容").with_markdown(true),
+        )
+        .await
+        .unwrap();
+
+        server.abort();
+
+        let records = captured.lock().unwrap();
+        assert_eq!(records.len(), 4);
+        for (kind, payload) in records.iter() {
+            assert_eq!(
+                payload["msgtype"], "news",
+                "{kind} payload must always use news: {payload}"
+            );
+            let article = &payload["news"]["articles"][0];
+            assert!(
+                article["url"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://")),
+                "news article url must be valid http(s): {payload}"
+            );
+            assert!(
+                article.get("picurl").is_none(),
+                "picurl should be omitted when absent: {payload}"
+            );
+        }
+        assert_eq!(
+            records[1].1["news"]["articles"][0]["url"],
+            "https://hexgate.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn f33_redact_url_for_error_strips_tokens_and_post_errors_never_leak_secrets() {
+        let tg_secret = "123456:AAH-TG-TOP-SECRET-TOKEN";
+        let tg_url = format!("https://api.telegram.org/bot{tg_secret}/sendMessage?chat_id=1");
+        let tg_redacted = redact_url_for_error(&tg_url);
+        assert_eq!(tg_redacted, "https://api.telegram.org");
+        assert!(!tg_redacted.contains(tg_secret));
+
+        let sc_key = "SCT999888SERVERCHANSECRET";
+        let sc_url = format!("https://12345.push.ft07.com/send/{sc_key}.send");
+        let sc_redacted = redact_url_for_error(&sc_url);
+        assert_eq!(sc_redacted, "https://12345.push.ft07.com");
+        assert!(!sc_redacted.contains(sc_key));
+
+        let wecom_secret = "WECOM_SUPER_SECRET_XYZ";
+        let wecom_url = format!(
+            "https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=ww123&corpsecret={wecom_secret}"
+        );
+        let wecom_redacted = redact_url_for_error(&wecom_url);
+        assert_eq!(wecom_redacted, "https://qyapi.weixin.qq.com");
+        assert!(!wecom_redacted.contains(wecom_secret));
+
+        let custom_port_url =
+            format!("https://qyapi.weixin.qq.com:8443/cgi-bin/gettoken?corpsecret={wecom_secret}");
+        assert_eq!(
+            redact_url_for_error(&custom_port_url),
+            "https://qyapi.weixin.qq.com:8443"
+        );
+
+        // Verify malformed URL never echoes raw secrets either
+        assert_eq!(
+            redact_url_for_error("not-a-url?corpsecret=SECRET"),
+            "<redacted-url>"
+        );
+
+        // Verify HTTP error from `post_raw_json` redacts bot token from error string
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let svc = NotificationService::new();
+        let err = svc
+            .post_raw_json(
+                &format!("http://{addr}/bot{tg_secret}/sendMessage?corpsecret={wecom_secret}"),
+                b"{}".to_vec(),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains(tg_secret), "error leaked TG token: {msg}");
+        assert!(
+            !msg.contains(wecom_secret),
+            "error leaked WeCom secret: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("http://{addr}")),
+            "expected host in error: {msg}"
+        );
+        srv.abort();
     }
 }

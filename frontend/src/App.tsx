@@ -39,6 +39,7 @@ const DiscoverHub = lazyWithReload(() => import("@/pages/DiscoverHub"))
 const EmbyHub = lazyWithReload(() => import("@/pages/EmbyHub"))
 const AccountPage = lazyWithReload(() => import("@/pages/Account"))
 const PipelineHub = lazyWithReload(() => import("@/pages/PipelineHub"))
+const RulesPage = lazyWithReload(() => import("@/pages/Rules"))
 const DownloaderConsolePage = lazyWithReload(() => import("@/pages/DownloaderConsole"))
 const PaymentAdminPage = lazyWithReload(() => import("@/pages/PaymentAdmin"))
 const LogsPage = lazyWithReload(() => import("@/pages/Logs"))
@@ -101,6 +102,7 @@ export default function App() {
               <Route path="discover" element={<DiscoverHub />} />
               <Route path="storage" element={<AccountPage />} />
               <Route path="pipeline" element={<PipelineHub />} />
+              <Route path="rules" element={<RulesPage />} />
               <Route path="downloaders" element={<DownloaderConsolePage />} />
               <Route path="downloaders/:instanceId" element={<DownloaderConsolePage />} />
               <Route path="payments" element={<PaymentAdminPage />} />

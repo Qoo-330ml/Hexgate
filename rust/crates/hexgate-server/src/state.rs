@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,9 +43,9 @@ use hexgate_p115::{
 };
 use hexgate_services::{
     canonical_notification_event, is_notification_event_enabled, normalize_storage_id,
-    GraceRunReport, GraceWorker, NotificationChannel, NotificationMessage, NotificationService,
-    PaymentReconciler, ReconcileReport, RichNotificationMessage, RichNotificationPayload,
-    ServicesHub,
+    EmbyClientCache, EmbyHttpClient, GraceRunReport, GraceWorker, NotificationChannel,
+    NotificationMessage, NotificationService, PaymentReconciler, ReconcileReport,
+    RichNotificationMessage, RichNotificationPayload, ServicesHub,
 };
 use hexgate_sources::ptadapter::{parse_package_json, AdapterPackage};
 use hexgate_sources::ptcatalog::DRIVER_CUSTOM_SCRIPT;
@@ -95,6 +95,17 @@ pub struct CachedNon115Url {
     pub resolution: StreamResolution,
     pub created_at: Instant,
     pub expires_at: Instant,
+}
+
+/// Bounded in-memory cache entry for same-origin proxied 115 account avatars (`GET /api/115/avatar/{uid}`).
+#[derive(Debug, Clone)]
+pub struct CachedP115Avatar {
+    pub upstream_url: String,
+    pub bytes: Option<bytes::Bytes>,
+    pub content_type: Option<String>,
+    pub fetched_at: Option<Instant>,
+    pub failed_at: Option<Instant>,
+    pub touched_at: Instant,
 }
 
 /// Runtime tracking entry for manually submitted 115 offline downloads awaiting completion & organize.
@@ -191,6 +202,27 @@ pub struct HexPoolSyncTelemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_last_event_at: Option<String>,
 }
+
+/// Short-TTL cached Emby playback access status + full group membership list (H-2).
+#[derive(Debug, Clone)]
+pub(crate) struct CachedEmbyUserAccess {
+    pub(crate) status: crate::auth::EmbyUserAccessStatus,
+    pub(crate) group_ids: Vec<String>,
+    pub(crate) cached_at: Instant,
+}
+
+/// Precomputed per-target Emby proxy policy (`allowed_hosts`, `no_redirect_policy`) keyed by
+/// a fast config digest (H-12).
+#[derive(Debug, Clone)]
+pub(crate) struct CachedEmbyProxyPolicy {
+    pub(crate) config_digest: u64,
+    pub(crate) allowed_hosts: Arc<[String]>,
+    pub(crate) no_redirect_policy: bool,
+}
+
+pub(crate) const EMBY_USER_ACCESS_CACHE_TTL: Duration = Duration::from_secs(10);
+pub(crate) const EMBY_USER_ACCESS_CACHE_MAX_ENTRIES: usize = 4096;
+pub(crate) const PATH_PICKCODE_L1_MAX_ENTRIES: usize = 16_384;
 
 /// Pending OAuth2 PKCE state for third-party cloud storage plugin authorization flows.
 #[derive(Debug, Clone)]
@@ -699,6 +731,12 @@ pub struct AppState {
     pub(crate) emby_source_cache: Arc<DashMap<String, (String, Instant)>>,
     pub(crate) emby_item_user_cache: Arc<DashMap<String, (String, Instant)>>,
     pub(crate) emby_host_dns_cache: Arc<DashMap<String, (Vec<std::net::IpAddr>, Instant)>>,
+    pub(crate) emby_client_cache: EmbyClientCache,
+    pub(crate) emby_user_access_cache: Arc<DashMap<String, CachedEmbyUserAccess>>,
+    pub(crate) binding_generation_cache: Arc<AtomicI64>,
+    pub(crate) path_pickcode_cache: Arc<DashMap<String, (String, i64)>>,
+    pub(crate) emby_proxy_policy_cache: Arc<DashMap<String, CachedEmbyProxyPolicy>>,
+    pub(crate) p115_avatar_cache: Arc<DashMap<String, CachedP115Avatar>>,
     pub(crate) plugin_stream_modes: Arc<DashMap<String, String>>,
     pub(crate) proxy_http: reqwest::Client,
     pub(crate) cdn_http: reqwest::Client,
@@ -775,6 +813,24 @@ fn should_notify_system_log(entry: &SystemLogEntry) -> bool {
         return false;
     }
 
+    if !entry.metadata.trim().is_empty()
+        && let Ok(meta_val) = serde_json::from_str::<Value>(&entry.metadata)
+    {
+        if meta_val.get("skip_log_notify").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        if let Some(raw_action) = meta_val.get("action").and_then(Value::as_str)
+            && matches!(
+                raw_action,
+                "p115.daily_sign_in"
+                    | "filemanager.pending_deletion_guard"
+                    | "payment.reconcile_anomaly"
+            )
+        {
+            return false;
+        }
+    }
+
     if let Some(payload) = parse_hexlog_payload(&entry.metadata) {
         if payload.action.starts_with("115.debug.") {
             return false;
@@ -783,7 +839,10 @@ fn should_notify_system_log(entry: &SystemLogEntry) -> bool {
             "config.saved"
             | "server.started"
             | "organizer.download_triggered"
-            | "license.verified" => return false,
+            | "license.verified"
+            | "p115.daily_sign_in"
+            | "filemanager.pending_deletion_guard"
+            | "payment.reconcile_anomaly" => return false,
             "emby.shadow_sync"
                 if payload.data_i64("saved") == 0 && payload.data_i64("stale") == 0 =>
             {
@@ -992,6 +1051,72 @@ fn bind_debug_115_log_hook_for(logs: LogBatcher, events: EventBus) {
     })));
 }
 
+fn extract_management_port(listen_addr: &str) -> u16 {
+    let trimmed = listen_addr.trim();
+    if let Some((_, p)) = trimmed.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+        && port > 0
+    {
+        return port;
+    }
+    if let Ok(port) = trimmed.parse::<u16>()
+        && port > 0
+    {
+        return port;
+    }
+    2084
+}
+
+pub(crate) fn hexgate_public_base_url(cfg: &HexgateConfig) -> Option<String> {
+    let raw = if !cfg.system.public_host.trim().is_empty() {
+        cfg.system.public_host.trim()
+    } else {
+        cfg.system.host.trim()
+    };
+    let clean = raw.trim_end_matches('/');
+    if clean.is_empty() || clean.contains("请填写") {
+        return None;
+    }
+    if clean.starts_with("http://") || clean.starts_with("https://") {
+        return Some(clean.to_owned());
+    }
+    let has_port = if clean.starts_with('[') {
+        clean.contains("]:")
+    } else {
+        clean.matches(':').count() == 1
+    };
+    if has_port {
+        Some(format!("http://{clean}"))
+    } else {
+        let port = extract_management_port(&cfg.server.listen_addr);
+        if clean.contains(':') {
+            Some(format!("http://[{clean}]:{port}"))
+        } else {
+            Some(format!("http://{clean}:{port}"))
+        }
+    }
+}
+
+fn system_log_category_label(category: &str) -> &str {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "115" | "p115" | "115open" => "115 网盘",
+        "organizer" => "媒体整理",
+        "strm" => "STRM 同步",
+        "subscription" | "subscriptions" | "resource_subscriber" => "自动追更",
+        "emby" => "媒体服务器",
+        "upload" => "云盘上传",
+        "filemanager" => "文件管理",
+        "payment" => "支付系统",
+        "economy" => "积分系统",
+        "hexpool" => "HexPool",
+        "pt" | "downloader" => "下载与做种",
+        "backup" => "数据备份",
+        "account" | "cookie" | "cookiesync" | "cookiecloud" => "账号与凭证",
+        "system" | "server" | "config" | "" => "系统服务",
+        _ => category.trim(),
+    }
+}
+
 fn build_anomaly_notification_hook(
     config: Arc<RwLock<HexgateConfig>>,
     notifications: NotificationService,
@@ -1005,12 +1130,13 @@ fn build_anomaly_notification_hook(
             }
             let level = entry.level.trim().to_ascii_lowercase();
             let event_name = notification_event_for_system_log(&entry);
-            let (enabled, go_cfg, rust_channels) = {
+            let (enabled, go_cfg, rust_channels, fallback_link) = {
                 let cfg = config.read();
                 (
                     cfg.notifications_enabled(),
                     cfg.notification.clone(),
                     cfg.notifications.channels.clone(),
+                    hexgate_public_base_url(&cfg).unwrap_or_default(),
                 )
             };
             if !enabled {
@@ -1030,8 +1156,12 @@ fn build_anomaly_notification_hook(
             let fingerprint =
                 build_log_anomaly_fingerprint(&entry.category, &action, &entry.message);
 
-            let prefix = if level == "success" { "✅" } else { "❌" };
-            let title = format!("{prefix} [Hexgate · {}]", entry.category);
+            let cat_label = system_log_category_label(&entry.category);
+            let title = if level == "success" {
+                format!("✅ {cat_label}完成")
+            } else {
+                format!("❌ {cat_label}异常")
+            };
             let mut body = entry.message.clone();
 
             // Apply 10-minute anomaly throttling strictly to `error` events so `success`
@@ -1059,6 +1189,7 @@ fn build_anomaly_notification_hook(
                 let rich = RichNotificationMessage {
                     title: title.clone(),
                     content: body.clone(),
+                    link: fallback_link,
                     ..Default::default()
                 };
                 let _ = notifications
@@ -3429,6 +3560,12 @@ impl AppState {
             emby_source_cache: Arc::new(DashMap::new()),
             emby_item_user_cache: Arc::new(DashMap::new()),
             emby_host_dns_cache: Arc::new(DashMap::new()),
+            emby_client_cache: EmbyClientCache::new(),
+            emby_user_access_cache: Arc::new(DashMap::new()),
+            binding_generation_cache: Arc::new(AtomicI64::new(0)),
+            path_pickcode_cache: Arc::new(DashMap::new()),
+            emby_proxy_policy_cache: Arc::new(DashMap::new()),
+            p115_avatar_cache: Arc::new(DashMap::new()),
             plugin_stream_modes: Arc::new(DashMap::new()),
             proxy_http,
             cdn_http,
@@ -4573,6 +4710,64 @@ impl AppState {
         }
     }
 
+    /// Record the authoritative upstream avatar URL for a 115 UID in the bounded in-memory cache.
+    ///
+    /// Invalidates cached image bytes when the upstream URL changes so avatar updates propagate
+    /// immediately without waiting for TTL expiry.
+    pub(crate) fn remember_p115_avatar_url(&self, uid: &str, raw_face_url: &str) {
+        const MAX_P115_AVATAR_CACHE_ENTRIES: usize = 128;
+
+        let clean_uid = uid.trim();
+        if clean_uid.is_empty()
+            || clean_uid.len() > 20
+            || !clean_uid.bytes().all(|b| b.is_ascii_digit())
+        {
+            return;
+        }
+        let trimmed_url = raw_face_url.trim();
+        let normalized_url = if trimmed_url.starts_with("//") {
+            format!("https:{trimmed_url}")
+        } else {
+            trimmed_url.to_owned()
+        };
+        if !(normalized_url.starts_with("http://") || normalized_url.starts_with("https://")) {
+            return;
+        }
+
+        let now = Instant::now();
+        if !self.p115_avatar_cache.contains_key(clean_uid)
+            && self.p115_avatar_cache.len() >= MAX_P115_AVATAR_CACHE_ENTRIES
+            && let Some(oldest_key) = self
+                .p115_avatar_cache
+                .iter()
+                .min_by_key(|entry| entry.value().touched_at)
+                .map(|entry| entry.key().clone())
+        {
+            self.p115_avatar_cache.remove(&oldest_key);
+        }
+
+        self.p115_avatar_cache
+            .entry(clean_uid.to_owned())
+            .and_modify(|existing| {
+                if existing.upstream_url != normalized_url {
+                    existing.upstream_url = normalized_url.clone();
+                    existing.bytes = None;
+                    existing.content_type = None;
+                    existing.fetched_at = None;
+                }
+                existing.failed_at = None;
+                existing.touched_at = now;
+            })
+            .or_insert_with(|| CachedP115Avatar {
+                upstream_url: normalized_url,
+                bytes: None,
+                content_type: None,
+                fetched_at: None,
+                failed_at: None,
+                touched_at: now,
+            });
+    }
+
     /// Clean up the cancellation token once an organizer task finishes.
     pub fn finish_organizer_cancel_token(&self, task_index: usize) {
         self.organizer_cancels.remove(&task_index);
@@ -4873,7 +5068,7 @@ impl AppState {
                 continue;
             }
             let name = if acct.name.trim().is_empty() {
-                format!("游客账号 #{}", idx + 1)
+                format!("客号 #{}", idx + 1)
             } else {
                 acct.name.trim().to_owned()
             };
@@ -5032,18 +5227,19 @@ impl AppState {
             for (scope, new_gen) in &bumped {
                 let _ = self
                     .store
-                    .reset_cursor_for_generation(scope, *new_gen)
+                    .invalidate_existing_cursor_for_generation(scope, *new_gen)
                     .await;
             }
             for (drv_name, new_gen) in &bumped_driver_names {
                 let _ = self
                     .store
-                    .reset_cursor_for_generation(drv_name, *new_gen)
+                    .invalidate_existing_cursor_for_generation(drv_name, *new_gen)
                     .await;
             }
             for baseline_key in &bumped_baseline_keys {
                 let _ = self.store.delete_strm_baseline(baseline_key).await;
             }
+            self.set_cached_binding_generation(high_water);
             self.pool115.clear_direct_cache();
 
             let scopes_text = bumped
@@ -5079,9 +5275,148 @@ impl AppState {
                 "playback",
                 json!({ "binding_generation": high_water, "reason": reason }),
             );
+        } else {
+            let current_gen = self
+                .store
+                .get_binding_generation(BINDING_GENERATION_GLOBAL_SCOPE)
+                .await
+                .unwrap_or(1)
+                .max(1);
+            self.set_cached_binding_generation(current_gen);
         }
 
         bumped
+    }
+
+    /// Return a cached `Arc<EmbyHttpClient>` for the active `config.emby` (rebuilt only when
+    /// `(base_url, api_key)` changes).
+    pub fn shared_emby_client(&self) -> Option<Arc<EmbyHttpClient>> {
+        let emby_cfg = self.config.read().emby.clone();
+        self.emby_client_cache.get_or_build(&emby_cfg)
+    }
+
+    /// Return a cached `Arc<EmbyHttpClient>` for an explicit `EmbyConfig` snapshot.
+    pub fn shared_emby_client_for(
+        &self,
+        cfg: &hexgate_core::config::EmbyConfig,
+    ) -> Option<Arc<EmbyHttpClient>> {
+        self.emby_client_cache.get_or_build(cfg)
+    }
+
+    /// Invalidate cached `(EmbyUserAccessStatus, group_ids)` entries (specific user or all users).
+    pub fn invalidate_emby_user_access_cache(&self, user_key: Option<&str>) {
+        let Some(raw) = user_key.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.emby_user_access_cache.clear();
+            return;
+        };
+        let needle_lower = raw.to_ascii_lowercase();
+        self.emby_user_access_cache.retain(|k, entry| {
+            if k.eq_ignore_ascii_case(&needle_lower) {
+                return false;
+            }
+            let (uid, uname) = match &entry.status {
+                crate::auth::EmbyUserAccessStatus::Allowed {
+                    user_id, user_name, ..
+                }
+                | crate::auth::EmbyUserAccessStatus::Banned {
+                    user_id, user_name, ..
+                }
+                | crate::auth::EmbyUserAccessStatus::Expired {
+                    user_id, user_name, ..
+                } => (user_id.as_str(), user_name.as_str()),
+            };
+            !uid.eq_ignore_ascii_case(raw) && !uname.eq_ignore_ascii_case(raw)
+        });
+    }
+
+    /// Read the cached global 115 binding generation (falling back to SQLite once on cold start).
+    pub(crate) async fn cached_binding_generation(&self) -> i64 {
+        let cached = self.binding_generation_cache.load(Ordering::Acquire);
+        if cached > 0 {
+            return cached;
+        }
+        let fresh = self
+            .store
+            .get_binding_generation(BINDING_GENERATION_GLOBAL_SCOPE)
+            .await
+            .unwrap_or(1)
+            .max(1);
+        self.binding_generation_cache
+            .store(fresh, Ordering::Release);
+        fresh
+    }
+
+    /// Update the cached global 115 binding generation and invalidate the L1 `path_pickcode` cache
+    /// whenever the generation advances.
+    pub(crate) fn set_cached_binding_generation(&self, next_gen: i64) {
+        let clean = next_gen.max(1);
+        let prev = self.binding_generation_cache.swap(clean, Ordering::AcqRel);
+        if prev != 0 && prev != clean {
+            self.path_pickcode_cache.clear();
+        }
+    }
+
+    /// Look up `path_pickcode` via the bounded L1 `DashMap` before querying SQLite.
+    pub(crate) async fn get_pickcode_by_path_cached(
+        &self,
+        normalized_path: &str,
+        binding_gen: i64,
+    ) -> Option<String> {
+        if normalized_path.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.path_pickcode_cache.get(normalized_path) {
+            if entry.1 >= binding_gen && !entry.0.is_empty() {
+                return Some(entry.0.clone());
+            }
+            drop(entry);
+            self.path_pickcode_cache.remove(normalized_path);
+        }
+        if let Ok(Some(pc)) = self
+            .store
+            .get_pickcode_by_path(normalized_path, binding_gen)
+            .await
+        {
+            self.put_path_pickcode_cache(normalized_path.to_owned(), pc.clone(), binding_gen);
+            return Some(pc);
+        }
+        None
+    }
+
+    /// Insert or refresh a bounded L1 `path_pickcode` entry.
+    pub(crate) fn put_path_pickcode_cache(
+        &self,
+        normalized_path: String,
+        pick_code: String,
+        binding_gen: i64,
+    ) {
+        if normalized_path.is_empty() || pick_code.is_empty() {
+            return;
+        }
+        if self.path_pickcode_cache.len() >= PATH_PICKCODE_L1_MAX_ENTRIES
+            && !self.path_pickcode_cache.contains_key(&normalized_path)
+        {
+            let to_drop: Vec<String> = self
+                .path_pickcode_cache
+                .iter()
+                .take(PATH_PICKCODE_L1_MAX_ENTRIES / 4)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in to_drop {
+                self.path_pickcode_cache.remove(&k);
+            }
+        }
+        self.path_pickcode_cache
+            .insert(normalized_path, (pick_code, binding_gen));
+    }
+
+    /// Invalidate a single path or all entries in the L1 `path_pickcode` cache.
+    pub(crate) fn invalidate_path_pickcode_cache(&self, normalized_path: Option<&str>) {
+        if let Some(path) = normalized_path {
+            self.path_pickcode_cache.remove(path);
+        } else {
+            self.path_pickcode_cache.clear();
+        }
     }
 
     /// Drain newly auto-disabled 115 accounts from `Pool115` and atomically persist `enabled = false`
@@ -5110,7 +5445,8 @@ impl AppState {
                     || (acct.name.trim().is_empty()
                         && (format!("admin#{}", idx + 1).eq_ignore_ascii_case(target)
                             || format!("main-{}", idx + 1).eq_ignore_ascii_case(target)
-                            || format!("主账号 #{}", idx + 1).eq_ignore_ascii_case(target)));
+                            || format!("主账号 #{}", idx + 1).eq_ignore_ascii_case(target)
+                            || format!("管理员账号 #{}", idx + 1).eq_ignore_ascii_case(target)));
                 if slot_matches {
                     acct.enabled = false;
                     matched = true;
@@ -5542,6 +5878,8 @@ impl AppState {
     pub fn sync_runtime_from_config(&self) -> Result<usize> {
         let _sync_guard = self.runtime_sync_lock.lock();
         self.runtime_sync_count.fetch_add(1, Ordering::Relaxed);
+        self.emby_proxy_policy_cache.clear();
+        self.emby_client_cache.clear();
         let cfg = self.config.read().clone();
         let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
 
@@ -6470,7 +6808,7 @@ impl AppState {
         &self,
         msg: &NotificationMessage,
     ) -> (usize, Vec<String>) {
-        let (go_cfg, channels) = {
+        let (go_cfg, channels, fallback_link) = {
             let cfg = self.config.read();
             let list: Vec<(String, NotificationChannel)> = cfg
                 .notifications
@@ -6489,7 +6827,8 @@ impl AppState {
                     Some((label, ch))
                 })
                 .collect();
-            (cfg.notification.clone(), list)
+            let fallback_link = hexgate_public_base_url(&cfg).unwrap_or_default();
+            (cfg.notification.clone(), list, fallback_link)
         };
 
         if channels.is_empty() && !go_cfg.enabled {
@@ -6522,7 +6861,10 @@ impl AppState {
             }
         }
         if go_cfg.enabled {
-            let rich = RichNotificationMessage::from(msg);
+            let mut rich = RichNotificationMessage::from(msg);
+            if rich.link.trim().is_empty() && !fallback_link.is_empty() {
+                rich.link = fallback_link;
+            }
             match self
                 .services
                 .notifications
@@ -6531,6 +6873,68 @@ impl AppState {
             {
                 Ok(n) => delivered += n,
                 Err(e) => errors.push(format!("go_notification: {e}")),
+            }
+        }
+        (delivered, errors)
+    }
+
+    /// Dispatch a notification strictly to enabled Rust channels (`cfg.notifications.channels`),
+    /// without re-sending `cfg.notification` (Go config). Used by callers that already dispatched
+    /// `send_go_config` directly (such as `deliver_rich_notification`) so Go channels never fire twice.
+    pub async fn notify_rust_channels_only(
+        &self,
+        msg: &NotificationMessage,
+    ) -> (usize, Vec<String>) {
+        let channels = {
+            let cfg = self.config.read();
+            if !cfg.notifications.enabled {
+                return (0, Vec::new());
+            }
+            cfg.notifications
+                .channels
+                .iter()
+                .filter(|c| c.enabled)
+                .filter_map(|c| {
+                    let ch = Self::build_notification_channel(c)?;
+                    let label = if !c.name.is_empty() {
+                        c.name.clone()
+                    } else if !c.id.is_empty() {
+                        c.id.clone()
+                    } else {
+                        c.kind.clone()
+                    };
+                    Some((label, ch))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        if channels.is_empty() {
+            return (0, Vec::new());
+        }
+
+        if let Some(key) = msg
+            .throttle_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            && self
+                .services
+                .notifications
+                .should_suppress(key, msg.throttle_secs.max(60))
+        {
+            return (0, Vec::new());
+        }
+
+        let mut dispatch_msg = msg.clone();
+        dispatch_msg.throttle_key = None;
+
+        let mut delivered = 0usize;
+        let mut errors = Vec::new();
+        for (label, ch) in channels {
+            match self.services.notifications.send(&ch, &dispatch_msg).await {
+                Ok(true) => delivered += 1,
+                Ok(false) => {}
+                Err(e) => errors.push(format!("{label}: {e}")),
             }
         }
         (delivered, errors)
@@ -7343,6 +7747,36 @@ mod tests {
             "shadow sync",
             &shadow_changed
         )));
+
+        // Dedicated alert call sites opt out of duplicate SystemLogHook firing
+        assert!(!should_notify_system_log(&mk(
+            "error",
+            "115",
+            "每日自动签到失败",
+            r#"{"action":"p115.daily_sign_in","skip_log_notify":true}"#
+        )));
+        assert!(!should_notify_system_log(&mk(
+            "error",
+            "filemanager",
+            "延迟删片安全熔断",
+            r#"{"action":"filemanager.pending_deletion_guard","skip_log_notify":true}"#
+        )));
+        assert!(!should_notify_system_log(&mk(
+            "error",
+            "payment",
+            "支付对账异常",
+            r#"{"action":"payment.reconcile_anomaly","skip_log_notify":true}"#
+        )));
+        assert!(!should_notify_system_log(&mk(
+            "error",
+            "custom",
+            "custom error",
+            r#"{"skip_log_notify":true}"#
+        )));
+
+        assert_eq!(system_log_category_label("115"), "115 网盘");
+        assert_eq!(system_log_category_label("organizer"), "媒体整理");
+        assert_eq!(system_log_category_label("payment"), "支付系统");
     }
 
     #[tokio::test]

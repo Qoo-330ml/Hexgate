@@ -9204,6 +9204,27 @@ fn installed_package_source_url(state: &AppState, plugin_id: &str) -> Option<Str
         .filter(|url| !url.is_empty())
 }
 
+fn extract_safe_package_icon_url(manifest: &Value) -> Option<String> {
+    let raw = manifest
+        .get("icon_url")
+        .or_else(|| manifest.get("iconUrl"))
+        .or_else(|| manifest.get("icon"))
+        .or_else(|| manifest.get("ui_entry").and_then(|ui| ui.get("icon")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if raw.len() > 256 || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return None;
+    }
+    if raw.starts_with('/') {
+        if raw.starts_with("//") || raw.contains('\\') || raw.split('/').any(|seg| seg == "..") {
+            return None;
+        }
+        return Some(raw.to_owned());
+    }
+    None
+}
+
 #[derive(Deserialize, Default)]
 struct ListPackagesQuery {
     #[serde(default)]
@@ -9418,6 +9439,7 @@ async fn fetch_store_registries(
                             display_name: man.display_name.clone(),
                             version: man.version.clone(),
                             description: man.description.clone(),
+                            icon_url: man.icon_url.clone(),
                             compatible_editions: man.compatible_editions.clone(),
                             manifest_url: url.clone(),
                             artifact_sha256: inspected
@@ -9564,46 +9586,50 @@ async fn list_plugin_packages(
             "store"
         };
 
-        pkg_map.insert(
-            id.clone(),
-            json!({
-                "id": id,
-                "category": category,
-                "display_name": display_name,
-                "name": display_name,
-                "version": ver,
-                "api_version": api_version,
-                "description": description,
-                "source": source,
-                "host": mode,
-                "mode": mode,
-                "running": installed && !disabled,
-                "ready": installed && !disabled,
-                "installed": installed,
-                "enabled": enabled,
-                "disabled": disabled,
-                "configured": configured,
-                "instance_count": instance_count,
-                "active_instance_count": active_instance_count,
-                "core": is_core,
-                "builtin": is_core,
-                "embedded": true,
-                "removable": installed && !is_core,
-                "has_builtin_fallback": false,
-                "can_upgrade": false,
-                "compatible_editions": [HEXGATE_EDITION_TAG, "lux-hexgate"],
-                "compatible": true,
-                "install_method": if is_core { "builtin" } else if installed { "embedded_catalog" } else { "" },
-                "source_url": "",
-                "sha256": "",
-                "installed_at": "",
-                "updated_at": "",
-                "binary_path": if is_core { "builtin_static" } else { "embedded_catalog" },
-                "socket_path": "",
-                "status": status,
-                "manifest": manifest,
-            }),
-        );
+        let icon_url = extract_safe_package_icon_url(&manifest);
+        let mut builtin_pkg = json!({
+            "id": id,
+            "category": category,
+            "display_name": display_name,
+            "name": display_name,
+            "version": ver,
+            "api_version": api_version,
+            "description": description,
+            "source": source,
+            "host": mode,
+            "mode": mode,
+            "running": installed && !disabled,
+            "ready": installed && !disabled,
+            "installed": installed,
+            "enabled": enabled,
+            "disabled": disabled,
+            "configured": configured,
+            "instance_count": instance_count,
+            "active_instance_count": active_instance_count,
+            "core": is_core,
+            "builtin": is_core,
+            "embedded": true,
+            "removable": installed && !is_core,
+            "has_builtin_fallback": false,
+            "can_upgrade": false,
+            "compatible_editions": [HEXGATE_EDITION_TAG, "lux-hexgate"],
+            "compatible": true,
+            "install_method": if is_core { "builtin" } else if installed { "embedded_catalog" } else { "" },
+            "source_url": "",
+            "sha256": "",
+            "installed_at": "",
+            "updated_at": "",
+            "binary_path": if is_core { "builtin_static" } else { "embedded_catalog" },
+            "socket_path": "",
+            "status": status,
+            "manifest": manifest,
+        });
+        if let Some(url) = icon_url
+            && let Some(obj) = builtin_pkg.as_object_mut()
+        {
+            obj.insert("icon_url".into(), json!(url));
+        }
+        pkg_map.insert(id.clone(), builtin_pkg);
     }
 
     let mut ext_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -9758,6 +9784,7 @@ async fn list_plugin_packages(
             "disabled"
         };
 
+        let icon_url = extract_safe_package_icon_url(&manifest);
         let mut pkg_val = json!({
             "id": id,
             "category": category,
@@ -9795,6 +9822,11 @@ async fn list_plugin_packages(
             "status": status,
             "manifest": manifest,
         });
+        if let Some(url) = icon_url
+            && let Some(obj) = pkg_val.as_object_mut()
+        {
+            obj.insert("icon_url".into(), json!(url));
+        }
         if let Some(record) = rec
             && let Some(obj) = pkg_val.as_object_mut()
         {
@@ -10039,7 +10071,21 @@ async fn get_plugin_store(
             }
         }
 
-        items.push(json!({
+        let store_icon_url = snap
+            .and_then(|s| extract_safe_package_icon_url(&s.manifest))
+            .or_else(|| {
+                catalog
+                    .and_then(|c| c.get("manifest"))
+                    .and_then(extract_safe_package_icon_url)
+            })
+            .or_else(|| {
+                remote
+                    .map(|(_, e)| e.icon_url.trim())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|raw| extract_safe_package_icon_url(&json!({ "icon_url": raw })))
+            });
+
+        let mut store_item = json!({
             "id": id,
             "category": category,
             "display_name": display_name,
@@ -10071,7 +10117,13 @@ async fn get_plugin_store(
             "artifact_sha256": artifact_sha256,
             "registry_source": registry_source,
             "can_upgrade": has_update || (rec.is_some_and(|r| r.install_method == "manifest_url" && !r.source_url.trim().is_empty())),
-        }));
+        });
+        if let Some(url) = store_icon_url
+            && let Some(obj) = store_item.as_object_mut()
+        {
+            obj.insert("icon_url".into(), json!(url));
+        }
+        items.push(store_item);
     }
 
     api_ok(json!({
@@ -18492,5 +18544,32 @@ srv.serve_forever()
             normalize_store_source_url("https://github.com/Qoo-330ml/Lux-plugins").unwrap(),
             "https://raw.githubusercontent.com/Qoo-330ml/Lux-plugins/main/index.json"
         );
+    }
+
+    #[test]
+    fn extract_safe_package_icon_url_accepts_relative_paths_and_rejects_unsafe_values() {
+        assert_eq!(
+            extract_safe_package_icon_url(
+                &json!({ "ui_entry": { "icon": "/api/plugins/demo/ui/icon.svg" } }),
+            ),
+            Some("/api/plugins/demo/ui/icon.svg".to_owned())
+        );
+        assert_eq!(
+            extract_safe_package_icon_url(&json!({ "icon_url": "/source-icons/pansou.png" })),
+            Some("/source-icons/pansou.png".to_owned())
+        );
+        for unsafe_val in [
+            "//evil.example/icon.png",
+            "/source-icons/../secret.png",
+            "javascript:alert(1)",
+            "https://evil.example/icon.png",
+            "/source-icons/bad\nicon.png",
+        ] {
+            assert_eq!(
+                extract_safe_package_icon_url(&json!({ "icon": unsafe_val })),
+                None,
+                "expected {unsafe_val:?} to be rejected"
+            );
+        }
     }
 }

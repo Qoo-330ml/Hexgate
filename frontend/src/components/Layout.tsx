@@ -38,7 +38,7 @@ type SidebarItem = {
   end?: boolean
 }
 
-const OPS_SUB_PREFIXES = ["/emby", "/storage", "/pipeline", "/downloaders", "/payments", "/logs"]
+const OPS_SUB_PREFIXES = ["/emby", "/storage", "/pipeline", "/rules", "/downloaders", "/payments", "/logs"]
 
 const ROUTE_LABELS: Array<{ prefix: string; label: string; exact?: boolean }> = [
   { prefix: "/", label: "主页", exact: true },
@@ -46,6 +46,7 @@ const ROUTE_LABELS: Array<{ prefix: string; label: string; exact?: boolean }> = 
   { prefix: "/discover", label: "资源订阅" },
   { prefix: "/storage", label: "存储与文件" },
   { prefix: "/pipeline", label: "媒体管线" },
+  { prefix: "/rules", label: "分类与命名" },
   { prefix: "/downloaders", label: "下载器" },
   { prefix: "/payments", label: "支付与积分" },
   { prefix: "/logs", label: "系统日志" },

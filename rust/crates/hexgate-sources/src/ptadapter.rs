@@ -44,7 +44,12 @@ pub const MAX_LOOP_ITERATIONS: u64 = 200_000;
 
 const MAX_COMPILED_SELECTORS: usize = 512;
 const MAX_HTML_NODES: usize = 65_536;
+const MAX_HTML_DOCS: usize = 32;
+const MAX_HTML_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
+const MAX_JSON_NODES: usize = 50_000;
+const MAX_JSON_ARRAY_LEN: usize = 20_000;
+const MAX_JSON_STRING_BYTES: usize = 4 * 1024 * 1024;
 
 pub const VALID_OPERATIONS: &[&str] = &["latest", "search", "rss", "download", "profile", "messages"];
 pub const PREVIEW_OPS: &[&str] = &["latest", "search", "rss", "profile"];
@@ -489,6 +494,8 @@ pub struct SandboxHttpClient {
     primary_set: HashSet<String>,
     network_set: HashSet<String>,
     cred_set: HashSet<String>,
+    allow_http_local_ports: bool,
+    has_custom_client: bool,
     req_count: AtomicU32,
     http: reqwest::Client,
 }
@@ -501,17 +508,119 @@ fn effective_exec_timeout(raw: Duration) -> Duration {
     }
 }
 
+fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    if hexgate_core::is_private_or_local_ip(ip) || ip.is_multicast() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_broadcast(),
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_multicast() || v4.is_broadcast()),
+    }
+}
+
+fn is_disallowed_ssrf_url(url: &reqwest::Url) -> bool {
+    if hexgate_core::is_private_or_local_url(url.as_str()) {
+        return true;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return true;
+    };
+    let trimmed = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let host_no_zone = trimmed
+        .split_once("%25")
+        .or_else(|| trimmed.split_once('%'))
+        .map_or(trimmed, |(h, _)| h);
+    let low = host_no_zone.to_ascii_lowercase();
+    if low == "localhost"
+        || low.ends_with(".localhost")
+        || low == "host.docker.internal"
+        || low.ends_with(".local")
+        || low.ends_with(".internal")
+        || low.ends_with(".lan")
+    {
+        return true;
+    }
+    if let Ok(ip) = host_no_zone.parse::<std::net::IpAddr>() {
+        return is_disallowed_ssrf_ip(ip);
+    }
+    false
+}
+
+#[derive(Debug)]
+struct SsrfDnsBlockedError(String);
+
+impl std::fmt::Display for SsrfDnsBlockedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SsrfDnsBlockedError {}
+
+/// Custom `reqwest::dns::Resolve` that validates every resolved IP against SSRF rules
+/// directly inside the connector so `SandboxHttpClient` reuses one pooled `reqwest::Client`
+/// across requests and redirects without DNS-rebinding TOCTOU gaps.
+struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            let addrs: Vec<std::net::SocketAddr> = resolved.collect();
+            if addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS lookup returned no addresses for {host:?}"),
+                ));
+                return Err(err);
+            }
+            if addrs.iter().any(|addr| is_disallowed_ssrf_ip(addr.ip())) {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(SsrfDnsBlockedError(
+                    format!("host {host:?} resolved to a disallowed private or local address"),
+                ));
+                return Err(err);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn find_ssrf_dns_blocked_error<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a str> {
+    let mut current: Option<&'a (dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if let Some(blocked) = e.downcast_ref::<SsrfDnsBlockedError>() {
+            return Some(blocked.0.as_str());
+        }
+        current = e.source();
+    }
+    None
+}
+
 impl SandboxHttpClient {
     pub fn new(pkg: &AdapterPackage, opts: &RuntimeOptions) -> Result<Self> {
         let timeout = effective_exec_timeout(opts.timeout);
         // Disable automatic redirects so every hop is manually validated and stripped on cross-domain.
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
+            .timeout(timeout);
+        if !opts.allow_http_local_ports {
+            builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
+        }
+        let http = builder
             .build()
             .map_err(|e| HexError::Network(e.to_string()))?;
 
-        Self::new_with_client(pkg, opts, http)
+        Self::new_inner(pkg, opts, http, false)
     }
 
     /// Construct a sandbox HTTP client backed by a caller-provided `reqwest::Client`
@@ -521,6 +630,15 @@ impl SandboxHttpClient {
         pkg: &AdapterPackage,
         opts: &RuntimeOptions,
         http: reqwest::Client,
+    ) -> Result<Self> {
+        Self::new_inner(pkg, opts, http, true)
+    }
+
+    fn new_inner(
+        pkg: &AdapterPackage,
+        opts: &RuntimeOptions,
+        http: reqwest::Client,
+        has_custom_client: bool,
     ) -> Result<Self> {
         let base_url = if opts.base_url.trim().is_empty() {
             pkg.primary_base_url()
@@ -558,6 +676,8 @@ impl SandboxHttpClient {
             primary_set,
             network_set,
             cred_set,
+            allow_http_local_ports: opts.allow_http_local_ports,
+            has_custom_client,
             req_count: AtomicU32::new(0),
             http,
         })
@@ -610,6 +730,11 @@ impl SandboxHttpClient {
         if !self.is_host_allowed(host) {
             return Err(HexError::RiskBlocked(format!(
                 "host {host:?} is not in adapter domain allowlist"
+            )));
+        }
+        if !self.allow_http_local_ports && is_disallowed_ssrf_url(url) {
+            return Err(HexError::RiskBlocked(format!(
+                "host {host:?} is a disallowed private or local address"
             )));
         }
         Ok(())
@@ -749,13 +874,66 @@ impl SandboxHttpClient {
                 return Err(HexError::Other("execution timeout or cancelled".into()));
             }
             self.validate_target_url(&cur_url)?;
+            // For caller-supplied custom clients (which don't carry `SsrfSafeDnsResolver`),
+            // keep explicit pre-connect DNS validation; for default clients, `self.http`
+            // enforces SSRF validation directly during DNS resolution inside the connector.
+            if !self.allow_http_local_ports && self.has_custom_client {
+                let raw_host = cur_url.host_str().unwrap_or("");
+                let lookup_host_str = raw_host
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                let port = cur_url
+                    .port_or_known_default()
+                    .ok_or_else(|| HexError::InvalidInput("missing URL port".into()))?;
+                let lookup_fut = tokio::net::lookup_host((lookup_host_str, port));
+                let resolved = if let Some(dl) = deadline {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(HexError::Other("execution timeout or cancelled".into()));
+                    }
+                    tokio::time::timeout(rem, lookup_fut)
+                        .await
+                        .map_err(|_| HexError::Other("execution timeout or cancelled".into()))?
+                        .map_err(|e| {
+                            HexError::Network(format!("DNS lookup failed for {raw_host:?}: {e}"))
+                        })?
+                } else {
+                    lookup_fut.await.map_err(|e| {
+                        HexError::Network(format!("DNS lookup failed for {raw_host:?}: {e}"))
+                    })?
+                };
+                let addrs: Vec<std::net::SocketAddr> = resolved.collect();
+                if addrs.is_empty() {
+                    return Err(HexError::Network(format!(
+                        "DNS lookup returned no addresses for {raw_host:?}"
+                    )));
+                }
+                if addrs.iter().any(|addr| is_disallowed_ssrf_ip(addr.ip())) {
+                    return Err(HexError::RiskBlocked(format!(
+                        "host {raw_host:?} resolved to a disallowed private or local address"
+                    )));
+                }
+            }
             let headers = self.build_headers_for_url(&cur_url, extra_headers, auth_mode)?;
-            let req_method = reqwest::Method::from_bytes(cur_method.as_bytes())
-                .map_err(|_| HexError::InvalidInput(format!("invalid HTTP method: {cur_method}")))?;
-            let mut req = self.http.request(req_method, cur_url.clone()).headers(headers);
+            let req_method = reqwest::Method::from_bytes(cur_method.as_bytes()).map_err(|_| {
+                HexError::InvalidInput(format!("invalid HTTP method: {cur_method}"))
+            })?;
+            let mut req = self
+                .http
+                .request(req_method, cur_url.clone())
+                .headers(headers);
             if let Some(ref b) = cur_body {
                 req = req.body(b.clone());
             }
+
+            let map_send_err = |e: reqwest::Error| {
+                if let Some(msg) = find_ssrf_dns_blocked_error(&e) {
+                    HexError::RiskBlocked(msg.to_owned())
+                } else {
+                    HexError::Network(format!("HTTP request failed: {}", e.without_url()))
+                }
+            };
 
             let send_fut = req.send();
             let mut resp = if let Some(dl) = deadline {
@@ -766,13 +944,9 @@ impl SandboxHttpClient {
                 tokio::time::timeout(rem, send_fut)
                     .await
                     .map_err(|_| HexError::Other("execution timeout or cancelled".into()))?
-                    .map_err(|e| {
-                        HexError::Network(format!("HTTP request failed: {}", e.without_url()))
-                    })?
+                    .map_err(map_send_err)?
             } else {
-                send_fut.await.map_err(|e| {
-                    HexError::Network(format!("HTTP request failed: {}", e.without_url()))
-                })?
+                send_fut.await.map_err(map_send_err)?
             };
 
             let status = resp.status();
@@ -1074,6 +1248,7 @@ struct SandboxRuntimeState {
     rt: tokio::runtime::Handle,
     deadline: Instant,
     html_docs: RefCell<Vec<scraper::Html>>,
+    html_total_bytes: RefCell<usize>,
     html_nodes: RefCell<Vec<HtmlNodeEntry>>,
 }
 
@@ -1166,7 +1341,10 @@ fn build_html_selection_array(
     paths: Vec<Vec<usize>>,
 ) -> JsResult<JsValue> {
     let mut vals = Vec::with_capacity(paths.len());
-    for p in paths {
+    for (idx, p) in paths.into_iter().enumerate() {
+        if idx.is_multiple_of(256) {
+            check_sandbox_deadline(ctx)?;
+        }
         let obj = build_html_node_object(ctx, doc_idx, p)?;
         vals.push(obj.into());
     }
@@ -1280,17 +1458,67 @@ fn html_node_select(node_id: usize, args: &[JsValue], ctx: &mut Context) -> JsRe
     build_html_selection_array(ctx, doc_idx, paths)
 }
 
+struct JsonConvertBudget {
+    nodes: usize,
+    string_bytes: usize,
+    ops: usize,
+}
+
+impl JsonConvertBudget {
+    fn new() -> Self {
+        Self {
+            nodes: 0,
+            string_bytes: 0,
+            ops: 0,
+        }
+    }
+
+    fn consume_node(&mut self, ctx: &Context) -> JsResult<()> {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > MAX_JSON_NODES {
+            return Err(JsNativeError::range()
+                .with_message(format!(
+                    "maximum JSON node count exceeded (max {MAX_JSON_NODES})"
+                ))
+                .into());
+        }
+        self.tick(ctx)
+    }
+
+    fn consume_string(&mut self, bytes: usize) -> JsResult<()> {
+        self.string_bytes = self.string_bytes.saturating_add(bytes);
+        if self.string_bytes > MAX_JSON_STRING_BYTES {
+            return Err(JsNativeError::range()
+                .with_message(format!(
+                    "maximum JSON string size exceeded (max {MAX_JSON_STRING_BYTES} bytes)"
+                ))
+                .into());
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, ctx: &Context) -> JsResult<()> {
+        self.ops = self.ops.saturating_add(1);
+        if self.ops.is_multiple_of(256) {
+            check_sandbox_deadline(ctx)?;
+        }
+        Ok(())
+    }
+}
+
 /// Convert any Boa `JsValue` into `serde_json::Value`, invoking own property getters
 /// and omitting `undefined` / callable values consistently with ECMAScript JSON rules.
 fn js_value_to_json(val: &JsValue, ctx: &mut Context) -> JsResult<Option<Value>> {
     let mut seen = HashSet::new();
-    js_value_to_json_inner(val, ctx, &mut seen, 0)
+    let mut budget = JsonConvertBudget::new();
+    js_value_to_json_inner(val, ctx, &mut seen, &mut budget, 0)
 }
 
 fn js_value_to_json_inner(
     val: &JsValue,
     ctx: &mut Context,
     seen: &mut HashSet<JsObject>,
+    budget: &mut JsonConvertBudget,
     depth: usize,
 ) -> JsResult<Option<Value>> {
     if depth > MAX_JSON_DEPTH {
@@ -1298,11 +1526,23 @@ fn js_value_to_json_inner(
             .with_message("maximum JSON nesting depth exceeded")
             .into());
     }
+    budget.consume_node(ctx)?;
     match val.variant() {
         JsVariant::Undefined | JsVariant::Symbol(_) => Ok(None),
         JsVariant::Null => Ok(Some(Value::Null)),
         JsVariant::Boolean(b) => Ok(Some(Value::Bool(b))),
-        JsVariant::String(s) => Ok(Some(Value::String(s.to_std_string_escaped()))),
+        JsVariant::String(s) => {
+            if budget.string_bytes.saturating_add(s.len()) > MAX_JSON_STRING_BYTES {
+                return Err(JsNativeError::range()
+                    .with_message(format!(
+                        "maximum JSON string size exceeded (max {MAX_JSON_STRING_BYTES} bytes)"
+                    ))
+                    .into());
+            }
+            let owned = s.to_std_string_escaped();
+            budget.consume_string(owned.len())?;
+            Ok(Some(Value::String(owned)))
+        }
         JsVariant::Integer32(i) => Ok(Some(Value::Number(i.into()))),
         JsVariant::Float64(f) => {
             if !f.is_finite() {
@@ -1317,7 +1557,11 @@ fn js_value_to_json_inner(
                 ))
             }
         }
-        JsVariant::BigInt(bi) => Ok(Some(Value::String(bi.to_string()))),
+        JsVariant::BigInt(bi) => {
+            let owned = bi.to_string();
+            budget.consume_string(owned.len())?;
+            Ok(Some(Value::String(owned)))
+        }
         JsVariant::Object(obj) => {
             if obj.is_callable() {
                 return Ok(None);
@@ -1328,9 +1572,9 @@ fn js_value_to_json_inner(
                     return Ok(Some(Value::Null));
                 }
                 let iso = js_date.to_iso_string(ctx)?;
-                return Ok(Some(Value::String(
-                    iso.to_string(ctx)?.to_std_string_escaped(),
-                )));
+                let owned = iso.to_string(ctx)?.to_std_string_escaped();
+                budget.consume_string(owned.len())?;
+                return Ok(Some(Value::String(owned)));
             }
             if !seen.insert(obj.clone()) {
                 return Err(JsNativeError::typ()
@@ -1340,17 +1584,36 @@ fn js_value_to_json_inner(
             let out = if obj.is_array() {
                 let js_arr = JsArray::from_object(obj.clone())?;
                 let len = js_arr.length(ctx)?;
+                if len > MAX_JSON_ARRAY_LEN as u64 {
+                    seen.remove(&obj);
+                    return Err(JsNativeError::range()
+                        .with_message(format!(
+                            "maximum JSON array length exceeded (max {MAX_JSON_ARRAY_LEN})"
+                        ))
+                        .into());
+                }
                 let mut arr = Vec::with_capacity((len as usize).min(4096));
                 for idx in 0..len {
+                    if (idx as usize).is_multiple_of(256) {
+                        check_sandbox_deadline(ctx)?;
+                    }
                     let elem = obj.get(idx, ctx)?;
-                    let v = js_value_to_json_inner(&elem, ctx, seen, depth + 1)?
+                    let v = js_value_to_json_inner(&elem, ctx, seen, budget, depth + 1)?
                         .unwrap_or(Value::Null);
                     arr.push(v);
                 }
                 Ok(Some(Value::Array(arr)))
             } else {
                 let keys = obj.own_property_keys(ctx)?;
-                let mut enum_keys = Vec::with_capacity(keys.len());
+                if keys.len() > MAX_JSON_NODES {
+                    seen.remove(&obj);
+                    return Err(JsNativeError::range()
+                        .with_message(format!(
+                            "maximum JSON object key count exceeded (max {MAX_JSON_NODES})"
+                        ))
+                        .into());
+                }
+                let mut enum_keys = Vec::with_capacity(keys.len().min(4096));
                 {
                     let borrowed = obj.borrow();
                     let props = borrowed.properties();
@@ -1367,15 +1630,21 @@ fn js_value_to_json_inner(
                         }
                     }
                 }
-                let mut map = serde_json::Map::with_capacity(enum_keys.len());
-                for key in enum_keys {
+                let mut map = serde_json::Map::with_capacity(enum_keys.len().min(4096));
+                for (idx, key) in enum_keys.into_iter().enumerate() {
+                    if idx.is_multiple_of(256) {
+                        check_sandbox_deadline(ctx)?;
+                    }
                     let key_str = match &key {
                         PropertyKey::String(s) => s.to_std_string_escaped(),
                         PropertyKey::Index(i) => i.get().to_string(),
                         PropertyKey::Symbol(_) => continue,
                     };
+                    budget.consume_string(key_str.len())?;
                     let prop_val = obj.get(key, ctx)?;
-                    if let Some(jv) = js_value_to_json_inner(&prop_val, ctx, seen, depth + 1)? {
+                    if let Some(jv) =
+                        js_value_to_json_inner(&prop_val, ctx, seen, budget, depth + 1)?
+                    {
                         map.insert(key_str, jv);
                     }
                 }
@@ -1588,6 +1857,27 @@ fn js_html_select(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRes
     let selector_str = args[1].to_string(ctx)?.to_std_string_escaped();
     let selector = compile_css_selector(&selector_str)
         .map_err(|msg| JsNativeError::error().with_message(msg))?;
+    {
+        let st = ctx.get_data::<SandboxRuntimeState>().ok_or_else(|| {
+            JsNativeError::error().with_message("sandbox runtime state unavailable")
+        })?;
+        if st.html_docs.borrow().len() >= MAX_HTML_DOCS {
+            return Err(JsNativeError::range()
+                .with_message(format!(
+                    "HTML document limit exceeded (max {MAX_HTML_DOCS})"
+                ))
+                .into());
+        }
+        let next_total = st.html_total_bytes.borrow().saturating_add(raw_html.len());
+        if next_total > MAX_HTML_TOTAL_BYTES {
+            return Err(JsNativeError::range()
+                .with_message(format!(
+                    "HTML total input byte limit exceeded (max {MAX_HTML_TOTAL_BYTES})"
+                ))
+                .into());
+        }
+        *st.html_total_bytes.borrow_mut() = next_total;
+    }
     let doc = scraper::Html::parse_document(&raw_html);
     let paths = collect_matching_html_paths(&doc, None, &selector);
     let doc_idx = {
@@ -2035,7 +2325,11 @@ fn sanitize_script_error(err: JsError, ctx: &mut Context, creds: &AdapterCredent
 
     let clean = redact_and_truncate(&raw_msg, creds, 200);
     let low = clean.to_ascii_lowercase();
-    if low.contains("forbidden") || low.contains("allowlist") {
+    if low.contains("forbidden")
+        || low.contains("allowlist")
+        || low.contains("disallowed")
+        || low.contains("private or local")
+    {
         HexError::RiskBlocked(format!("脚本执行异常: {clean}"))
     } else if low.contains("quota exceeded") {
         HexError::RateLimited(format!("脚本执行异常: {clean}"))
@@ -2100,6 +2394,7 @@ async fn execute_js_operation(
             rt,
             deadline,
             html_docs: RefCell::new(Vec::new()),
+            html_total_bytes: RefCell::new(0),
             html_nodes: RefCell::new(Vec::new()),
         });
         if let Err(e) = register_sandbox_builtins(&mut js_ctx) {
@@ -3481,6 +3776,7 @@ function latest(ctx) {
         };
         let opts = RuntimeOptions {
             base_url,
+            allow_http_local_ports: true,
             ..Default::default()
         };
         let items = execute_items(&pkg, "latest", &ExecutionInput::default(), &opts)
@@ -3591,5 +3887,148 @@ function latest(ctx) {
         assert_eq!(sel_items[0].title, "outer,inner");
         assert_eq!(sel_items[0].subtitle, "1:link-txt");
         assert_eq!(sel_items[0].category, "1:inner-txt");
+    }
+
+    #[tokio::test]
+    async fn js_sandbox_rejects_sparse_array_and_html_doc_dos() {
+        let make_pkg = |id: &str, script: &str| AdapterPackage {
+            format_version: 1,
+            id: id.into(),
+            name: id.into(),
+            domains: vec!["example-pt.org".into()],
+            operations: vec!["latest".into()],
+            script: script.into(),
+            ..Default::default()
+        };
+        let opts = RuntimeOptions {
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+
+        // 1. Returning a huge sparse array (`new Array(0xFFFFFFFF)`) must fail swiftly without OOM.
+        let pkg_sparse = make_pkg(
+            "sparse-arr",
+            "function latest(ctx) { return new Array(0xFFFFFFFF); }",
+        );
+        let started = Instant::now();
+        let err = execute_items(&pkg_sparse, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("maximum JSON array length exceeded"),
+            "expected array length budget error, got: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "sparse array rejection took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 2. `json_stringify(new Array(0xFFFFFFFF))` must also be rejected swiftly.
+        let pkg_stringify = make_pkg(
+            "sparse-stringify",
+            "function latest(ctx) { json_stringify(new Array(0xFFFFFFFF)); return []; }",
+        );
+        let err = execute_items(&pkg_stringify, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("maximum JSON array length exceeded"),
+            "expected json_stringify array length error, got: {err:?}"
+        );
+
+        // 3. Exceeding `MAX_HTML_DOCS` in `html_select` must be rejected.
+        let pkg_html = make_pkg(
+            "html-doc-cap",
+            r#"
+function latest(ctx) {
+  for (var i = 0; i < 40; i++) {
+    html_select("<div>ok</div>", "div");
+  }
+  return [];
+}
+"#,
+        );
+        let err = execute_items(&pkg_html, "latest", &ExecutionInput::default(), &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("HTML document limit exceeded"),
+            "expected HTML doc cap error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn ssrf_guard_rejects_private_and_local_targets_when_disallowed() {
+        let disallowed_targets = [
+            ("127.0.0.1", "http://127.0.0.1:8080/api"),
+            ("localhost", "http://localhost:8080/api"),
+            ("sub.localhost", "http://sub.localhost/api"),
+            (
+                "169.254.169.254",
+                "http://169.254.169.254/latest/meta-data/",
+            ),
+            ("10.0.0.1", "http://10.0.0.1/admin"),
+            ("[::1]", "http://[::1]:8080/api"),
+            (
+                "100.100.100.200",
+                "http://100.100.100.200/latest/meta-data/",
+            ),
+            (
+                "[fd00:ec2::254]",
+                "http://[fd00:ec2::254]/latest/meta-data/",
+            ),
+            ("[fe80::1]", "http://[fe80::1]/"),
+            ("0.0.0.0", "http://0.0.0.0/"),
+            ("224.0.0.1", "http://224.0.0.1/"),
+        ];
+
+        for (domain, raw_url) in disallowed_targets {
+            let pkg = AdapterPackage {
+                format_version: 1,
+                id: "ssrf-test".into(),
+                name: "SSRF Test".into(),
+                domains: vec![domain.into()],
+                operations: vec!["latest".into()],
+                script: "function latest(ctx) { return []; }".into(),
+                ..Default::default()
+            };
+            let url = reqwest::Url::parse(raw_url).unwrap();
+
+            // Disallowed by default (`allow_http_local_ports == false`)
+            let strict_client = SandboxHttpClient::new(&pkg, &RuntimeOptions::default()).unwrap();
+            let err = strict_client.validate_target_url(&url).unwrap_err();
+            assert!(
+                matches!(err, HexError::RiskBlocked(_)),
+                "expected RiskBlocked for {raw_url}, got: {err:?}"
+            );
+
+            // Allowed when `allow_http_local_ports == true`
+            let local_opts = RuntimeOptions {
+                allow_http_local_ports: true,
+                ..Default::default()
+            };
+            let relaxed_client = SandboxHttpClient::new(&pkg, &local_opts).unwrap();
+            assert!(
+                relaxed_client.validate_target_url(&url).is_ok(),
+                "expected {raw_url} to be allowed when allow_http_local_ports=true"
+            );
+        }
+
+        // Public allowlisted host still passes validation when allow_http_local_ports=false
+        let pub_pkg = AdapterPackage {
+            format_version: 1,
+            id: "pub-pt".into(),
+            name: "Public PT".into(),
+            domains: vec!["example-pt.org".into()],
+            operations: vec!["latest".into()],
+            script: "function latest(ctx) { return []; }".into(),
+            ..Default::default()
+        };
+        let pub_client = SandboxHttpClient::new(&pub_pkg, &RuntimeOptions::default()).unwrap();
+        let pub_url = reqwest::Url::parse("https://example-pt.org/torrents.php").unwrap();
+        assert!(pub_client.validate_target_url(&pub_url).is_ok());
     }
 }

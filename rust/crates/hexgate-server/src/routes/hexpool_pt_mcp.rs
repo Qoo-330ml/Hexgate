@@ -459,8 +459,9 @@ fn build_hexpool_accounts_115(state: &AppState, cfg: &hexgate_core::HexgateConfi
         if !c.enabled || c.cookie.trim().is_empty() {
             continue;
         }
-        let name = if c.name.trim().is_empty() {
-            format!("访客账号 #{}", idx + 1)
+        let is_unnamed = c.name.trim().is_empty();
+        let name = if is_unnamed {
+            format!("客号 #{}", idx + 1)
         } else {
             c.name.trim().to_owned()
         };
@@ -468,13 +469,17 @@ fn build_hexpool_accounts_115(state: &AppState, cfg: &hexgate_core::HexgateConfi
         if !seen_ids.insert(name.to_ascii_lowercase()) {
             continue;
         }
+        let mut aliases = vec![name.clone()];
+        if is_unnamed {
+            aliases.push(format!("访客账号 #{}", idx + 1));
+        }
         accounts_115.push(json!({
             "id": name,
             "name": name,
             "role": "guest",
             "uid": uid,
             "cookie_count": 1,
-            "aliases": [name],
+            "aliases": aliases,
         }));
     }
 
@@ -7404,21 +7409,41 @@ async fn preview_custom_pt_adapter_by_id(
     run_adapter_preview(&state, &pkg, req, Some(stored_settings), matched_inst.as_ref()).await
 }
 
+#[cfg(test)]
+fn test_allowed_local_preview_states() -> &'static std::sync::Mutex<HashSet<usize>> {
+    static ALLOWED: std::sync::OnceLock<std::sync::Mutex<HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    ALLOWED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+#[cfg(test)]
+fn allow_http_local_ports_for_preview(state: &AppState) -> bool {
+    let key = std::sync::Arc::as_ptr(&state.config) as usize;
+    test_allowed_local_preview_states()
+        .lock()
+        .map(|set| set.contains(&key))
+        .unwrap_or(false)
+}
+
+#[cfg(not(test))]
+fn allow_http_local_ports_for_preview(_state: &AppState) -> bool {
+    false
+}
+
 fn build_pt_adapter_preview_http_client(
     state: &AppState,
     matched_inst: Option<&PluginInstanceConfig>,
     target_url: &str,
 ) -> Option<reqwest::Client> {
+    let allow_local = allow_http_local_ports_for_preview(state);
+    // Preview runs with `allow_http_local_ports: false` in production; never bypass proxy to reach private/local URLs.
+    if !allow_local && hexgate_core::is_private_or_local_url(target_url) {
+        return None;
+    }
     let global_proxy = state.config.read().system.proxy.clone();
     let effective_proxy = match matched_inst {
         Some(inst) => effective_proxy_for_pt_rss(inst, target_url, &global_proxy),
-        None => {
-            if hexgate_core::is_private_or_local_url(target_url) {
-                Some("direct".to_owned())
-            } else {
-                None
-            }
-        }
+        None => None,
     };
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -7467,7 +7492,7 @@ async fn run_adapter_preview(
         base_url: req.base_url.trim().to_owned(),
         credentials: req.credentials,
         timeout: Duration::from_secs(15),
-        allow_http_local_ports: false,
+        allow_http_local_ports: allow_http_local_ports_for_preview(state),
     };
     let effective_target = if !opts.base_url.is_empty() {
         opts.base_url.clone()
@@ -13429,7 +13454,7 @@ async fn dispatch_mcp_tool(
                     continue;
                 }
                 let name = if c.name.trim().is_empty() {
-                    format!("访客账号 #{}", idx + 1)
+                    format!("客号 #{}", idx + 1)
                 } else {
                     c.name.trim().to_owned()
                 };
@@ -14188,7 +14213,7 @@ async fn dispatch_mcp_tool(
                             .unwrap_or_default(),
                         genre_ids: fetched_details
                             .as_ref()
-                            .map(|d| d.genre_ids.iter().map(|&g| g as i32).collect())
+                            .map(|d| d.genre_ids.clone())
                             .unwrap_or_default(),
                         ..Default::default()
                     };
@@ -16024,6 +16049,20 @@ function download(ctx) {
     #[tokio::test]
     async fn custom_pt_adapter_preview_executes_js_flat_fields_fallback_and_errors() {
         let (_dir, state, app, tok) = setup_test_app().await;
+        let state_key = std::sync::Arc::as_ptr(&state.config) as usize;
+        test_allowed_local_preview_states()
+            .lock()
+            .unwrap()
+            .insert(state_key);
+        struct ClearLocalPreview(usize);
+        impl Drop for ClearLocalPreview {
+            fn drop(&mut self) {
+                if let Ok(mut set) = test_allowed_local_preview_states().lock() {
+                    set.remove(&self.0);
+                }
+            }
+        }
+        let _local_preview_guard = ClearLocalPreview(state_key);
 
         let mock_srv = Router::new()
             .route(

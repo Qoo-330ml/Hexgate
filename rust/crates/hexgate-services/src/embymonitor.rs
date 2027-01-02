@@ -31,7 +31,7 @@ use sqlx::FromRow;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::emby_client::{EmbyHttpClient, EmbyRawSession, StopSessionResult};
+use crate::emby_client::{EmbyClientCache, EmbyHttpClient, EmbyRawSession, StopSessionResult};
 use crate::iplocation::IpLocationService;
 
 const USER_HANDLED_COOLDOWN: Duration = Duration::from_secs(10 * 60);
@@ -243,6 +243,7 @@ pub struct EmbyMonitorService {
     session_ttl: Duration,
     monitor_cfg: Arc<RwLock<EmbyMonitorConfig>>,
     emby_cfg: Arc<RwLock<Option<EmbyConfig>>>,
+    emby_client_cache: EmbyClientCache,
     iplocation: Arc<RwLock<Option<IpLocationService>>>,
     handled_users: Arc<DashMap<String, Instant>>,
     handled_risks: Arc<DashMap<String, Instant>>,
@@ -258,6 +259,7 @@ impl EmbyMonitorService {
             session_ttl: Duration::from_secs(180),
             monitor_cfg: Arc::new(RwLock::new(EmbyMonitorConfig::default())),
             emby_cfg: Arc::new(RwLock::new(None)),
+            emby_client_cache: EmbyClientCache::new(),
             iplocation: Arc::new(RwLock::new(None)),
             handled_users: Arc::new(DashMap::new()),
             handled_risks: Arc::new(DashMap::new()),
@@ -337,6 +339,7 @@ impl EmbyMonitorService {
     /// Override the inter-step verification wait in `stop_session_verified` (useful for fast unit tests).
     pub fn with_stop_verify_delay(mut self, delay: Duration) -> Self {
         self.stop_verify_delay = delay;
+        self.emby_client_cache.clear();
         self
     }
 
@@ -357,6 +360,7 @@ impl EmbyMonitorService {
         if let Ok(mut g) = self.emby_cfg.write() {
             *g = cfg;
         }
+        self.emby_client_cache.clear();
     }
 
     pub fn set_iplocation(&self, svc: Option<IpLocationService>) {
@@ -365,10 +369,12 @@ impl EmbyMonitorService {
         }
     }
 
-    fn build_emby_client(&self) -> Option<EmbyHttpClient> {
+    fn build_emby_client(&self) -> Option<Arc<EmbyHttpClient>> {
         let cfg = self.emby_cfg.read().ok()?.clone()?;
-        EmbyHttpClient::from_config(&cfg)
-            .map(|c| c.with_stop_delays(self.stop_verify_delay, Duration::from_millis(50)))
+        let delay = self.stop_verify_delay;
+        self.emby_client_cache.get_or_build_with(&cfg, |c| {
+            c.with_stop_delays(delay, Duration::from_millis(50))
+        })
     }
 
     async fn resolve_ip_location_label(&self, ip: &str) -> String {
@@ -1464,6 +1470,22 @@ impl EmbyMonitorService {
             .fetch_optional(self.store.pool())
             .await
             .map_err(|e| HexError::Other(e.to_string()))
+    }
+
+    /// Batch-fetch `emby_user_accounts` rows keyed by `emby_user_id`.
+    pub async fn get_users_by_ids(
+        &self,
+        user_ids: &[String],
+    ) -> Result<HashMap<String, EmbyUserAccountRow>> {
+        self.store.get_emby_users_by_ids(user_ids).await
+    }
+
+    /// Batch-fetch the earliest primary `group_id` for each `user_id`.
+    pub async fn primary_group_ids_for_users(
+        &self,
+        user_ids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        self.store.primary_group_ids_for_users(user_ids).await
     }
 
     async fn sync_local_user_disabled_state(

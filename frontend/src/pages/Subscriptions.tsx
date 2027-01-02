@@ -2,7 +2,6 @@ import { Suspense, lazy, useCallback, useState, type ReactNode } from "react"
 import { useNavigate } from "react-router-dom"
 import {
   AlertTriangle,
-  Calendar,
   Pause,
   Plus,
   ShieldAlert,
@@ -178,38 +177,39 @@ export default function SubscriptionsPage({ settingsAction }: SubscriptionsPageP
       <div className="flex items-center justify-between gap-2.5">
         <div className="min-w-0 max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           <SegmentedControl<WorkspaceTab>
+            variant="underline"
             value={activeTab}
             onChange={setActiveTab}
+            className="w-full md:w-auto md:border-b-0"
             options={[
               {
                 value: "subs",
                 label: (
-                  <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-flex items-baseline gap-1.5">
                     追更列表
-                    <span className="rounded-full bg-primary/12 px-1.5 py-0.2 text-[10.5px] font-semibold text-primary tabular-nums">
-                      {ws.subscriptions.length}
-                    </span>
+                    {ws.subscriptions.length > 0 && (
+                      <span className="text-[11.5px] font-medium text-muted-foreground tabular-nums">
+                        {ws.subscriptions.length}
+                      </span>
+                    )}
                   </span>
                 ),
               },
               {
                 value: "schedule",
-                label: (
-                  <span className="inline-flex items-center gap-1">
-                    <Calendar className="h-3.5 w-3.5" />
-                    更新日历
-                  </span>
-                ),
+                label: "更新日历",
               },
               { value: "candidates", label: "候选池" },
               {
                 value: "strategy",
                 label: (
-                  <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-flex items-baseline gap-1.5">
                     策略规则
-                    <span className="rounded-full bg-secondary px-1.5 text-[10px] text-muted-foreground tabular-nums">
-                      {ws.rules.length}
-                    </span>
+                    {ws.rules.length > 0 && (
+                      <span className="text-[11.5px] font-medium text-muted-foreground tabular-nums">
+                        {ws.rules.length}
+                      </span>
+                    )}
                   </span>
                 ),
               },

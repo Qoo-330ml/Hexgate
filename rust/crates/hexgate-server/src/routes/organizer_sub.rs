@@ -17,7 +17,9 @@ use axum::{Json, Router};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::future::join_all;
 use hexgate_core::config::{
-    OrganizerTaskConfig, PluginInstanceConfig, DEFAULT_TRANSFER_INBOX_DIR,
+    CategoryPolicyConfig, NamingPolicyConfig, OrganizerTaskConfig, PluginInstanceConfig,
+    classic_movie_policy, classic_tv_policy, default_movie_policy, default_tv_policy,
+    nested_movie_policy, nested_tv_policy, DEFAULT_TRANSFER_INBOX_DIR,
 };
 use hexgate_core::{normalize_cloud_path, HexError, HexgateConfig, StorageDriver, VfsKind};
 use hexgate_db::{
@@ -28,11 +30,12 @@ use hexgate_db::{
 };
 use hexgate_organizer::parser::{is_ignored_sample_or_extra, is_video_file};
 use hexgate_organizer::{
-    build_download_episode_plan, enrich_episode_plan_rows, parse_media_filename,
-    plan_direct_targets, summarize_episode_plan_rows, summarize_single_episode_plan,
-    DirectTargetInput, EpisodePlanBuildInput, EpisodePlanFileInput, LocalOrganizer,
-    LocalOrganizerOptions, ManualReorganizeRequest, OrganizeRunOptions, OrganizerEngine,
-    TmdbDiscoverItem, MEDIA_ERROR_SNAPSHOT_MISSING,
+    build_download_episode_plan, enrich_episode_plan_rows, evaluate_category_policy,
+    parse_media_filename, plan_direct_targets, resolve_task_target_path_with_naming,
+    summarize_episode_plan_rows, summarize_single_episode_plan, DirectTargetInput,
+    EpisodePlanBuildInput, EpisodePlanFileInput, LocalOrganizer, LocalOrganizerOptions,
+    ManualReorganizeRequest, OrganizeRunOptions, OrganizerEngine, TmdbDiscoverItem, TmdbMatch,
+    MEDIA_ERROR_SNAPSHOT_MISSING,
 };
 use hexgate_services::{BrowseQuery, HexPoolGatewayClient};
 use hexgate_sources::{
@@ -116,6 +119,11 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/organizer/direct-plan",
             post(direct_plan_preview),
+        )
+        .route("/api/organizer/rules/presets", get(organizer_rules_presets))
+        .route(
+            "/api/organizer/rules/preview",
+            post(organizer_rules_preview),
         )
         .route(
             "/api/organizer/direct-plan/preview",
@@ -1827,12 +1835,14 @@ fn build_local_organizer(state: &AppState) -> LocalOrganizer {
     let tmdb = state
         .shared_tmdb_client()
         .unwrap_or_else(|| Arc::new(state.tmdb_client()));
+    let naming = state.config_snapshot().organizer.naming;
     LocalOrganizer::new(
         state.store.clone(),
         state.events.clone(),
         tmdb,
         state.shared_douban_client(),
     )
+    .with_naming_policy(naming)
 }
 
 async fn run_organizer(
@@ -3275,6 +3285,7 @@ async fn build_direct_plan_inner(
 
     let input = DirectTargetInput {
         task,
+        naming_policy: cfg.organizer.naming.clone(),
         movie_policy: cfg.movie,
         tv_policy: cfg.tv,
         tmdb_api_key: cfg.organizer.tmdb_api_key.clone(),
@@ -3303,6 +3314,327 @@ async fn direct_plan_preview(
     match build_direct_plan_inner(&state, &req).await {
         Ok(plan) => api_ok(json!({ "ok": true, "plan": plan, "data": plan })),
         Err(resp) => resp,
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RulesPreviewReq {
+    #[serde(default)]
+    media_type: String,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    original_title: String,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(default)]
+    tmdb_id: i64,
+    #[serde(default)]
+    imdb_id: String,
+    #[serde(default)]
+    genre_ids: Vec<i32>,
+    #[serde(default)]
+    origin_country: Vec<String>,
+    #[serde(default)]
+    original_language: String,
+    #[serde(default)]
+    vote_average: f64,
+    #[serde(default)]
+    season: Option<i32>,
+    #[serde(default)]
+    episode: Option<i32>,
+    #[serde(default)]
+    episode_end: Option<i32>,
+    #[serde(default)]
+    movie_dest_path: String,
+    #[serde(default)]
+    tv_dest_path: String,
+    #[serde(default)]
+    movie_policy: Option<CategoryPolicyConfig>,
+    #[serde(default)]
+    tv_policy: Option<CategoryPolicyConfig>,
+    #[serde(default)]
+    naming: Option<NamingPolicyConfig>,
+}
+
+async fn organizer_rules_presets(_auth: AdminAuth) -> Response {
+    let fine_movie = default_movie_policy();
+    let fine_tv = default_tv_policy();
+    let classic_movie = classic_movie_policy();
+    let classic_tv = classic_tv_policy();
+    let nested_movie = nested_movie_policy();
+    let nested_tv = nested_tv_policy();
+
+    let naming_presets = vec![
+        json!({
+            "id": "standard",
+            "label": "Hexgate / Emby 标准命名",
+            "description": "清晰平衡：作品名 (年份) / Season 1 / 剧名 - S01E01 - 分辨率 - 编码",
+            "naming": NamingPolicyConfig {
+                mode: "fields".into(),
+                separator: " - ".into(),
+                season_dir_format: "season".into(),
+                include_tmdb_id: false,
+                tmdb_id_format: "tmdb".into(),
+                include_original_title: false,
+                tv_filename_include_year: false,
+                extras_dir_name: "extras".into(),
+                movie_fields: vec!["quality".into(), "video_codec".into()],
+                tv_fields: vec!["quality".into(), "video_codec".into()],
+                ..Default::default()
+            }
+        }),
+        json!({
+            "id": "tmdb_tagged",
+            "label": "防错配推荐（带 TMDB ID）",
+            "description": "目录自动附带 {tmdb-12345}，刮削零误判；文件名含画质/HDR/编码/制作组",
+            "naming": NamingPolicyConfig {
+                mode: "fields".into(),
+                separator: " - ".into(),
+                season_dir_format: "season_pad".into(),
+                include_tmdb_id: true,
+                tmdb_id_format: "tmdb".into(),
+                include_original_title: false,
+                tv_filename_include_year: false,
+                extras_dir_name: "extras".into(),
+                movie_fields: vec![
+                    "quality".into(),
+                    "hdr".into(),
+                    "video_codec".into(),
+                    "audio_codec".into(),
+                    "release_group".into(),
+                ],
+                tv_fields: vec![
+                    "quality".into(),
+                    "hdr".into(),
+                    "video_codec".into(),
+                    "release_group".into(),
+                ],
+                ..Default::default()
+            }
+        }),
+        json!({
+            "id": "bilingual_detail",
+            "label": "双语完整参数（收藏级）",
+            "description": "作品目录附带原名与 {tmdbid-12345}，文件名展示片源/HDR/音轨/声道/字幕",
+            "naming": NamingPolicyConfig {
+                mode: "fields".into(),
+                separator: " - ".into(),
+                season_dir_format: "season_pad".into(),
+                include_tmdb_id: true,
+                tmdb_id_format: "tmdbid".into(),
+                include_original_title: true,
+                tv_filename_include_year: true,
+                extras_dir_name: "extras".into(),
+                movie_fields: vec![
+                    "quality".into(),
+                    "source".into(),
+                    "hdr".into(),
+                    "video_codec".into(),
+                    "audio_codec".into(),
+                    "audio_channels".into(),
+                    "subtitle".into(),
+                    "release_group".into(),
+                ],
+                tv_fields: vec![
+                    "quality".into(),
+                    "source".into(),
+                    "hdr".into(),
+                    "video_codec".into(),
+                    "audio_codec".into(),
+                    "release_group".into(),
+                ],
+                ..Default::default()
+            }
+        }),
+        json!({
+            "id": "clean_minimal",
+            "label": "极简纯净命名",
+            "description": "不附加画质/编码等技术标签，仅保留片名、年份与季集号",
+            "naming": NamingPolicyConfig {
+                mode: "fields".into(),
+                separator: " - ".into(),
+                season_dir_format: "season".into(),
+                include_tmdb_id: false,
+                tmdb_id_format: "tmdb".into(),
+                include_original_title: false,
+                tv_filename_include_year: false,
+                extras_dir_name: "extras".into(),
+                movie_fields: Vec::new(),
+                tv_fields: Vec::new(),
+                ..Default::default()
+            }
+        }),
+        json!({
+            "id": "custom_template",
+            "label": "高级模板示例（方括号标签）",
+            "description": "自由控制完整路径与方括号格式，适合个性化媒体库结构",
+            "naming": NamingPolicyConfig {
+                mode: "template".into(),
+                separator: " ".into(),
+                season_dir_format: "season_pad".into(),
+                include_tmdb_id: true,
+                tmdb_id_format: "tmdb".into(),
+                include_original_title: false,
+                tv_filename_include_year: false,
+                extras_dir_name: "extras".into(),
+                movie_fields: vec!["quality".into(), "hdr".into(), "video_codec".into()],
+                tv_fields: vec!["quality".into(), "hdr".into(), "video_codec".into()],
+                movie_template: "{title} ({year}) {tmdb_tag}/{title} ({year}) [{media_tags}]{ext}".into(),
+                tv_template: "{title} ({year}) {tmdb_tag}/{season_dir}/{title} - {episode_code} [{media_tags}]{ext}".into(),
+                tv_extra_template: "{title} ({year}) {tmdb_tag}/extras/{title} - {custom}{ext}".into(),
+                ..Default::default()
+            }
+        }),
+    ];
+
+    api_ok(json!({
+        "ok": true,
+        "category_presets": [
+            {
+                "id": "fine",
+                "label": "精细地区预设（默认）",
+                "description": "细分为港台剧、国产剧、美剧、英剧、欧洲剧、日剧、韩剧、东南亚剧、欧美动画、日本/华语/欧美动画电影等",
+                "movie": fine_movie.rules(),
+                "tv": fine_tv.rules(),
+            },
+            {
+                "id": "classic",
+                "label": "经典简洁预设",
+                "description": "保留旧版精简分类：电影分动画/华语/外语，剧集分国漫/日番/纪录片/儿童/综艺/国产/欧美/日韩",
+                "movie": classic_movie.rules(),
+                "tv": classic_tv.rules(),
+            },
+            {
+                "id": "nested",
+                "label": "多级目录 + 4K 专区预设",
+                "description": "自动分流 4K 专区，并使用多级目录（如 动画电影/日本动画、动漫/日番、剧集/欧美/美剧）",
+                "movie": nested_movie.rules(),
+                "tv": nested_tv.rules(),
+            }
+        ],
+        "naming_presets": naming_presets,
+    }))
+}
+
+async fn organizer_rules_preview(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<RulesPreviewReq>,
+) -> Response {
+    let cfg = state.config_snapshot();
+    let movie_policy = req.movie_policy.unwrap_or_else(|| cfg.movie.clone());
+    let tv_policy = req.tv_policy.unwrap_or_else(|| cfg.tv.clone());
+    let mut naming = req.naming.unwrap_or_else(|| cfg.organizer.naming.clone());
+    naming.normalize();
+
+    let file_name = if req.file_name.trim().is_empty() {
+        if req.media_type.trim().eq_ignore_ascii_case("movie") {
+            "Sample.Movie.2024.2160p.WEB-DL.DV.HEVC.DDP5.1-GRP.mkv".to_owned()
+        } else {
+            "Sample.Show.S01E01.2160p.WEB-DL.HEVC.DDP5.1-GRP.mkv".to_owned()
+        }
+    } else {
+        req.file_name.trim().to_owned()
+    };
+
+    let mut parsed = parse_media_filename(&file_name);
+    if let Some(s) = req.season {
+        parsed.season = Some(s);
+        parsed.season_explicit = true;
+    }
+    if let Some(e) = req.episode {
+        parsed.episode = Some(e);
+    }
+    if let Some(ee) = req.episode_end {
+        parsed.episode_end = Some(ee);
+    }
+
+    let media_type = match req.media_type.trim().to_ascii_lowercase().as_str() {
+        "movie" => "movie",
+        "tv" => "tv",
+        _ => {
+            if parsed.season.is_some() || parsed.episode.is_some() {
+                "tv"
+            } else {
+                "movie"
+            }
+        }
+    };
+
+    let effective_title = if !req.title.trim().is_empty() {
+        req.title.trim().to_owned()
+    } else if !parsed.title.trim().is_empty() {
+        parsed.title.clone()
+    } else {
+        "示例作品".to_owned()
+    };
+    let effective_year = req.year.or(parsed.year);
+    let tmdb = TmdbMatch {
+        tmdb_id: req.tmdb_id,
+        title: effective_title,
+        original_title: req.original_title.trim().to_owned(),
+        year: effective_year,
+        media_type: media_type.to_owned(),
+        imdb_id: req.imdb_id.trim().to_owned(),
+        genre_ids: req.genre_ids,
+        origin_country: req.origin_country,
+        original_language: req.original_language.trim().to_owned(),
+        vote_average: req.vote_average,
+        ..Default::default()
+    };
+
+    let movie_dest = if !req.movie_dest_path.trim().is_empty() {
+        req.movie_dest_path.trim().to_owned()
+    } else if !cfg.organizer.movie_target_dir.trim().is_empty() {
+        cfg.organizer.movie_target_dir.clone()
+    } else {
+        "/Media/Movies".to_owned()
+    };
+    let tv_dest = if !req.tv_dest_path.trim().is_empty() {
+        req.tv_dest_path.trim().to_owned()
+    } else if !cfg.organizer.tv_target_dir.trim().is_empty() {
+        cfg.organizer.tv_target_dir.clone()
+    } else {
+        "/Media/TV".to_owned()
+    };
+
+    let dummy_task = OrganizerTaskConfig {
+        name: "preview".into(),
+        movie_dest_path: movie_dest,
+        tv_dest_path: tv_dest,
+        naming_mode: "global".into(),
+        ..Default::default()
+    };
+
+    let policy = if media_type == "tv" {
+        &tv_policy
+    } else {
+        &movie_policy
+    };
+    let (matched_category, trace) = evaluate_category_policy(Some(&tmdb), Some(&parsed), policy);
+
+    match resolve_task_target_path_with_naming(
+        &dummy_task,
+        &naming,
+        &movie_policy,
+        &tv_policy,
+        media_type,
+        &parsed,
+        Some(&tmdb),
+        &file_name,
+    ) {
+        Ok(plan) => api_ok(json!({
+            "ok": true,
+            "media_type": media_type,
+            "parsed": parsed,
+            "matched_category": matched_category,
+            "trace": trace,
+            "plan": plan,
+        })),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
@@ -9263,6 +9595,8 @@ async fn hydrate_subscription_summaries(
 struct ListSubsQuery {
     #[serde(default)]
     status: String,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 async fn list_subscriptions(
@@ -9275,7 +9609,7 @@ async fn list_subscriptions(
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let status_filter = q.status.trim().to_ascii_lowercase();
-    let filtered: Vec<SubscriptionRow> = rows
+    let mut filtered: Vec<SubscriptionRow> = rows
         .into_iter()
         .filter(|row| {
             status_filter.is_empty()
@@ -9283,6 +9617,9 @@ async fn list_subscriptions(
                 || row.status.eq_ignore_ascii_case(&status_filter)
         })
         .collect();
+    if let Some(limit) = q.limit.filter(|&limit| limit > 0) {
+        filtered.truncate(limit);
+    }
     let searching_ids = state.searching_subscription_ids();
     let items = hydrate_subscription_summaries(&state, &filtered, &searching_ids).await;
     api_ok(json!({
@@ -10197,7 +10534,7 @@ async fn create_subscription(
                 year: media.year as i32,
                 original_language: req.original_language.trim().to_owned(),
                 origin_countries: req.origin_countries.clone(),
-                genre_ids: req.genre_ids.iter().map(|&g| g as i32).collect(),
+                genre_ids: req.genre_ids.clone(),
                 ..Default::default()
             };
             match hexgate_subscription::pick_rule_set(&pick_identity, &rules) {
@@ -10739,7 +11076,7 @@ async fn update_subscription(
             year: media_for_pick.as_ref().map(|m| m.year as i32).unwrap_or(0),
             original_language: meta_for_pick.original_language,
             origin_countries: meta_for_pick.origin_countries,
-            genre_ids: meta_for_pick.genre_ids.iter().map(|&g| g as i32).collect(),
+            genre_ids: meta_for_pick.genre_ids,
             ..Default::default()
         };
         match hexgate_subscription::pick_rule_set(&pick_identity, &rules) {

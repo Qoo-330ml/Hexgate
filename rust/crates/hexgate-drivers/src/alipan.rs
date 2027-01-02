@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -1092,10 +1092,22 @@ impl AlipanDriver {
     }
 
     async fn list_by_parent_raw(&self, parent_id: &str, parent_path: &str) -> Result<Vec<VfsFile>> {
+        const MAX_PAGES: usize = 10_000;
         let drive_id = self.ensure_drive_id().await?;
         let mut out = Vec::new();
         let mut marker = String::new();
+        let mut seen_markers: HashSet<String> = HashSet::new();
+        let mut pages = 0usize;
         loop {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(HexError::Upstream {
+                    code: 0,
+                    message: format!(
+                        "alipan openFile/list pagination exceeded max pages ({MAX_PAGES})"
+                    ),
+                });
+            }
             let val = self
                 .api_post(
                     "/adrive/v1.0/openFile/list",
@@ -1119,6 +1131,14 @@ impl AlipanDriver {
             marker = json_str(val.get("next_marker"));
             if marker.is_empty() {
                 break;
+            }
+            if !seen_markers.insert(marker.clone()) {
+                return Err(HexError::Upstream {
+                    code: 0,
+                    message: format!(
+                        "alipan openFile/list pagination repeated next_marker at page {pages}"
+                    ),
+                });
             }
         }
         out.sort_by(|a, b| {
@@ -1298,21 +1318,15 @@ impl StorageDriver for AlipanDriver {
     ) -> Result<Vec<VfsFile>> {
         let start_id = self.normalize_ref_to_id(dir_id).await?;
         let start_path = normalize_cloud_path(root_path);
-        let mut queue = VecDeque::from([(start_id, start_path)]);
-        let mut out = Vec::new();
-        while let Some((cid, cpath)) = queue.pop_front() {
-            for mut entry in self.list_by_parent_raw(&cid, &cpath).await? {
-                if entry.path.is_empty() {
-                    entry.path = normalize_cloud_path(&format!("{cpath}/{}", entry.name));
-                }
-                if entry.is_dir {
-                    queue.push_back((entry.id, entry.path));
-                } else {
-                    out.push(entry);
-                }
-            }
-        }
-        Ok(out)
+        crate::util::walk_flat_tree_concurrent(
+            start_id,
+            start_path,
+            crate::util::FLAT_TREE_CONCURRENCY_CLOUD,
+            crate::util::FLAT_TREE_DEFAULT_MAX_DEPTH,
+            |cid, cpath| async move { self.list_by_parent_raw(&cid, &cpath).await },
+            |entry| Some(entry.id.clone()),
+        )
+        .await
     }
 
     async fn resolve_download(&self, pick_code: &str, _user_agent: &str) -> Result<DownloadInfo> {
@@ -2124,5 +2138,50 @@ mod tests {
         assert_eq!(qr_cfg.client_secret, "wrapped-csec");
         assert!(!qr_cfg.use_online_api);
         assert!(qr_cfg.insecure_tls);
+    }
+
+    #[tokio::test]
+    async fn m22_list_by_parent_raw_aborts_on_repeated_next_marker() {
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = list_hits.clone();
+        let server = MockServer::start(move |req| match req.path.as_str() {
+            "/adrive/v1.0/user/getDriveInfo" => MockResponse::json(
+                200,
+                json!({ "default_drive_id": "drv-1", "user_id": "u-1" }),
+            ),
+            "/adrive/v1.0/openFile/list" => {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                MockResponse::json(
+                    200,
+                    json!({
+                        "items": [{
+                            "file_id": "f1",
+                            "name": "Movie.mkv",
+                            "type": "file",
+                            "size": 1024
+                        }],
+                        "next_marker": "stuck-marker"
+                    }),
+                )
+            }
+            _ => MockResponse::json(404, json!({ "code": "NotFound" })),
+        })
+        .await;
+
+        let drv = AlipanDriver::new_with_config(AlipanConfig {
+            id: "ali-loop".into(),
+            name: "ali-loop".into(),
+            base_url: server.base_url.clone(),
+            access_token: "at-ok".into(),
+            ..Default::default()
+        });
+
+        let err = drv.list_by_parent_raw("root", "/").await.unwrap_err();
+        assert!(matches!(err, HexError::Upstream { .. }), "got: {err:?}");
+        assert_eq!(
+            list_hits.load(Ordering::SeqCst),
+            2,
+            "should abort on second page when next_marker repeats"
+        );
     }
 }

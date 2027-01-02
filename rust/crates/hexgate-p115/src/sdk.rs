@@ -1312,7 +1312,7 @@ impl Pan115Client {
         } else {
             ("普通用户".to_owned(), 0, false)
         };
-        let face = json_str(data, &["face"]).unwrap_or_default();
+        let face = extract_user_face_url(data);
         Ok(UserInfo {
             user_id,
             user_name: json_str(data, &["user_name", "name"]).unwrap_or_default(),
@@ -1689,17 +1689,39 @@ impl Pan115Client {
 
     /// High-throughput recursive folder hierarchy pull (`proapi/downfolders`, 5000/page).
     pub async fn download_dir_folders(&self, root_pick_code: &str) -> Result<Vec<DownFolderItem>> {
+        const MAX_PAGES: usize = 10_000;
         let mut all = Vec::new();
-        let mut page = 1usize;
-        loop {
+        let mut seen_fids: HashSet<String> = HashSet::new();
+        for page in 1..=MAX_PAGES {
             let (items, has_next) = self.download_dir_folders_page(root_pick_code, page).await?;
-            all.extend(items);
-            if !has_next {
-                break;
+            let mut added_new = 0usize;
+            for item in items {
+                if seen_fids.insert(item.fid.clone()) {
+                    all.push(item);
+                    added_new += 1;
+                }
             }
-            page += 1;
+            if !has_next {
+                return Ok(all);
+            }
+            if added_new == 0 {
+                tracing::warn!(
+                    root_pick_code = %root_pick_code,
+                    page = page,
+                    "115 downfolders pagination made zero progress while claiming has_next; stopping"
+                );
+                return Err(HexError::Upstream {
+                    code: 0,
+                    message: format!(
+                        "115 downfolders pagination stalled at page {page} with repeated folder IDs"
+                    ),
+                });
+            }
         }
-        Ok(all)
+        Err(HexError::Upstream {
+            code: 0,
+            message: format!("115 downfolders pagination exceeded max pages ({MAX_PAGES})"),
+        })
     }
 
     /// Lightweight single-file/directory info lookup (`GET /files/get_info?file_id=<id>`).
@@ -2793,7 +2815,7 @@ impl Pan115Client {
                         ),
                     })
                 }
-                Err(check_err) if matches!(check_err, HexError::Auth(_)) => {
+                Err(HexError::Auth(_)) => {
                     // `cookie_check()` already observed the auth error and fired
                     // `notify_cookie_failure`; return the original points_sign auth error.
                     Err(err)
@@ -3076,6 +3098,69 @@ impl Pan115Client {
         sha1_hex: &str,
         mut reader: Option<&mut R>,
     ) -> Result<UploadInitResult> {
+        self.rapid_upload_init_inner(
+            file_size,
+            file_name,
+            dir_id,
+            sha1_hex,
+            reader.is_some(),
+            |sign_check| {
+                let res = match reader.as_deref_mut() {
+                    Some(r) => digest::compute_range_sha1(r, &sign_check),
+                    None => Err(HexError::Other("missing rapid upload reader".into())),
+                };
+                async move { res }
+            },
+        )
+        .await
+    }
+
+    /// Execute 115 v4.0 ECDH-encrypted rapid upload (`initupload.php`) for a local file path,
+    /// offloading `File::open` + `digest::compute_range_sha1` onto `tokio::task::spawn_blocking`
+    /// so status=7 range challenges never stall Tokio core workers.
+    pub async fn rapid_upload_init_for_path(
+        &self,
+        file_size: u64,
+        file_name: &str,
+        dir_id: &str,
+        sha1_hex: &str,
+        local_path: &Path,
+    ) -> Result<UploadInitResult> {
+        let path_owned = local_path.to_path_buf();
+        self.rapid_upload_init_inner(
+            file_size,
+            file_name,
+            dir_id,
+            sha1_hex,
+            true,
+            move |sign_check| {
+                let p = path_owned.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut file = std::fs::File::open(&p)?;
+                        digest::compute_range_sha1(&mut file, &sign_check)
+                    })
+                    .await
+                    .map_err(|e| HexError::Other(format!("range sha1 task join error: {e}")))?
+                }
+            },
+        )
+        .await
+    }
+
+    async fn rapid_upload_init_inner<F, Fut>(
+        &self,
+        file_size: u64,
+        file_name: &str,
+        dir_id: &str,
+        sha1_hex: &str,
+        has_challenge_source: bool,
+        mut compute_challenge: F,
+    ) -> Result<UploadInitResult>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
         let (user_id, user_key, size_limit) = self.ensure_upload_meta().await?;
         if size_limit > 0 && file_size > size_limit {
             return Err(HexError::InvalidInput(format!(
@@ -3167,7 +3252,7 @@ impl Pan115Client {
             }
 
             if init_status == 7 {
-                let Some(ref mut r) = reader else {
+                if !has_challenge_source {
                     return Ok(UploadInitResult {
                         status: 7,
                         pick_code: String::new(),
@@ -3175,7 +3260,7 @@ impl Pan115Client {
                         sign_check: resp_sign_check,
                         oss_params: None,
                     });
-                };
+                }
                 if attempt == 5 {
                     return Err(HexError::Upstream {
                         code: 7,
@@ -3183,7 +3268,7 @@ impl Pan115Client {
                     });
                 }
                 sign_key = resp_sign_key;
-                sign_val = digest::compute_range_sha1(*r, &resp_sign_check)?;
+                sign_val = compute_challenge(resp_sign_check).await?;
                 continue;
             }
 
@@ -3243,9 +3328,8 @@ impl Pan115Client {
         .await
         .map_err(|e| HexError::Other(format!("digest task join error: {e}")))??;
 
-        let mut file = std::fs::File::open(local_path)?;
         let init = self
-            .rapid_upload_init(dig.size, remote_name, dir_id, &dig.quick_id, Some(&mut file))
+            .rapid_upload_init_for_path(dig.size, remote_name, dir_id, &dig.quick_id, local_path)
             .await?;
 
         if init.status == 2 {
@@ -3301,6 +3385,10 @@ impl Pan115Client {
                 )
                 .await?
         } else {
+            let path_for_open = local_path.to_path_buf();
+            let mut file = tokio::task::spawn_blocking(move || std::fs::File::open(&path_for_open))
+                .await
+                .map_err(|e| HexError::Other(format!("file open task join error: {e}")))??;
             let client_ref = self.clone();
             uploader
                 .upload_file_multipart_with_recovery(
@@ -3524,6 +3612,52 @@ fn json_str(v: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+fn normalize_face_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn extract_user_face_url(data: &Value) -> String {
+    if let Some(direct) = json_str(
+        data,
+        &[
+            "face",
+            "face_l",
+            "face_m",
+            "face_s",
+            "user_face_l",
+            "user_face_m",
+            "user_face_s",
+        ],
+    ) {
+        return normalize_face_url(&direct);
+    }
+    if let Some(face_obj) = data.get("face").filter(|v| v.is_object())
+        && let Some(nested) = json_str(
+            face_obj,
+            &[
+                "face_l",
+                "face_m",
+                "face_s",
+                "user_face_l",
+                "user_face_m",
+                "user_face_s",
+                "url",
+            ],
+        )
+    {
+        return normalize_face_url(&nested);
+    }
+    String::new()
 }
 
 fn json_status_i32(v: &Value) -> i32 {
@@ -4004,6 +4138,35 @@ mod tests {
         assert_eq!(free_user.vip_expire, 0);
         assert_eq!(free_user.effective_vip_expire_at(), Some(0));
         assert_eq!(parse_sso_ent_from_cookie("UID=10086_d1_123; CID=c; SEID=s"), "D1");
+    }
+
+    #[test]
+    fn extract_user_face_url_normalizes_protocol_relative_and_fallback_shapes() {
+        let direct = serde_json::json!({ "face": "  //photo.115.com/avatar/1.jpg  " });
+        assert_eq!(
+            extract_user_face_url(&direct),
+            "https://photo.115.com/avatar/1.jpg"
+        );
+
+        let open_style = serde_json::json!({ "user_face_m": "http://thirdwx.qlogo.cn/mmopen/abc" });
+        assert_eq!(
+            extract_user_face_url(&open_style),
+            "http://thirdwx.qlogo.cn/mmopen/abc"
+        );
+
+        let nested = serde_json::json!({
+            "face": {
+                "face_s": "//face.115.com/s.png",
+                "face_l": "//face.115.com/l.png"
+            }
+        });
+        assert_eq!(
+            extract_user_face_url(&nested),
+            "https://face.115.com/l.png"
+        );
+
+        let empty = serde_json::json!({ "face": "   " });
+        assert_eq!(extract_user_face_url(&empty), "");
     }
 
     #[tokio::test]
@@ -4591,6 +4754,54 @@ mod tests {
             "failing appversion endpoint must back off for 5 minutes"
         );
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn m22_download_dir_folders_aborts_on_zero_progress_pagination_loop() {
+        use axum::{Json, Router, routing::get};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let app = Router::new().route(
+            "/downfolders",
+            get(move || {
+                let h = hits_srv.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "state": true,
+                        "data": {
+                            "has_next_page": true,
+                            "list": [
+                                { "fid": "101", "pid": "0", "fn": "Movies" }
+                            ]
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cli = Pan115Client::from_cookie("UID=1_A1_1; CID=2; SEID=3", None).unwrap();
+        cli.set_api_endpoints(ApiEndpoints {
+            downfolders: format!("http://{addr}/downfolders"),
+            ..Default::default()
+        });
+
+        let err = cli.download_dir_folders("rootpc").await.unwrap_err();
+        assert!(matches!(err, HexError::Upstream { .. }), "got: {err:?}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "should abort on second page when 0 new folder IDs are added"
+        );
         srv.abort();
     }
 }

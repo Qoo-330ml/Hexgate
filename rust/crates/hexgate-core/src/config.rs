@@ -1285,6 +1285,10 @@ pub struct OrganizerTaskConfig {
     pub movie_naming_fields: Vec<String>,
     #[serde(default)]
     pub tv_naming_fields: Vec<String>,
+    /// Naming inheritance mode: `""` (auto/legacy: use task fields when non-empty, else follow global),
+    /// `"global"` (always follow `organizer.naming`), or `"custom"` (always use task's own fields).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub naming_mode: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -1309,6 +1313,7 @@ impl Default for OrganizerTaskConfig {
             min_video_size_mb: default_organizer_min_video_size_mb(),
             movie_naming_fields: Vec::new(),
             tv_naming_fields: Vec::new(),
+            naming_mode: String::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -1318,6 +1323,102 @@ impl OrganizerTaskConfig {
     /// Return the explicit STRM task index if `strm_task_index >= 0`, or `None` for `-1` (auto-match).
     pub fn explicit_strm_task_index(&self) -> Option<usize> {
         usize::try_from(self.strm_task_index).ok()
+    }
+}
+
+/// Global organizer naming policy shared by all tasks unless a task explicitly overrides it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamingPolicyConfig {
+    /// `"fields"` (building-block mode) or `"template"` (custom path template mode).
+    #[serde(default = "default_naming_mode")]
+    pub mode: String,
+    /// Separator used between naming parts in `"fields"` mode (default `" - "`).
+    #[serde(default = "default_naming_separator")]
+    pub separator: String,
+    /// Default movie media-tag fields in order.
+    #[serde(default)]
+    pub movie_fields: Vec<String>,
+    /// Default TV media-tag fields in order.
+    #[serde(default)]
+    pub tv_fields: Vec<String>,
+    /// Season directory format: `"season"` (`Season 1`), `"season_pad"` (`Season 01`), or `"s_pad"` (`S01`).
+    #[serde(default = "default_season_dir_format")]
+    pub season_dir_format: String,
+    /// Append TMDB ID tag to work folder name (e.g. `流浪地球2 (2023) {tmdb-842675}`).
+    #[serde(default)]
+    pub include_tmdb_id: bool,
+    /// Format when `include_tmdb_id` is enabled: `"tmdb"` (`{tmdb-123}`), `"tmdbid"` (`{tmdbid-123}`), or `"bracket"` (`[tmdbid=123]`).
+    #[serde(default = "default_tmdb_id_format")]
+    pub tmdb_id_format: String,
+    /// Include original title in work folder when different from localized title.
+    #[serde(default)]
+    pub include_original_title: bool,
+    /// Include release year in TV episode filename (`标题 (2022) - S01E01`).
+    #[serde(default)]
+    pub tv_filename_include_year: bool,
+    /// Subfolder name for TV extras/variants (default `"extras"`).
+    #[serde(default = "default_extras_dir_name")]
+    pub extras_dir_name: String,
+    /// Custom movie path template when `mode == "template"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub movie_template: String,
+    /// Custom TV episode path template when `mode == "template"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tv_template: String,
+    /// Custom TV extras path template when `mode == "template"` (optional).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tv_extra_template: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+impl Default for NamingPolicyConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_naming_mode(),
+            separator: default_naming_separator(),
+            movie_fields: Vec::new(),
+            tv_fields: Vec::new(),
+            season_dir_format: default_season_dir_format(),
+            include_tmdb_id: false,
+            tmdb_id_format: default_tmdb_id_format(),
+            include_original_title: false,
+            tv_filename_include_year: false,
+            extras_dir_name: default_extras_dir_name(),
+            movie_template: String::new(),
+            tv_template: String::new(),
+            tv_extra_template: String::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl NamingPolicyConfig {
+    pub fn normalize(&mut self) {
+        let mode = self.mode.trim().to_ascii_lowercase();
+        self.mode = if mode == "template" {
+            "template".to_owned()
+        } else {
+            default_naming_mode()
+        };
+        if self.separator.is_empty() {
+            self.separator = default_naming_separator();
+        }
+        let sfmt = self.season_dir_format.trim().to_ascii_lowercase();
+        self.season_dir_format = match sfmt.as_str() {
+            "season_pad" | "s_pad" => sfmt,
+            _ => default_season_dir_format(),
+        };
+        let tid_fmt = self.tmdb_id_format.trim().to_ascii_lowercase();
+        self.tmdb_id_format = match tid_fmt.as_str() {
+            "tmdbid" | "bracket" => tid_fmt,
+            _ => default_tmdb_id_format(),
+        };
+        if self.extras_dir_name.trim().is_empty() {
+            self.extras_dir_name = default_extras_dir_name();
+        } else {
+            self.extras_dir_name = self.extras_dir_name.trim().to_owned();
+        }
     }
 }
 
@@ -1346,6 +1447,8 @@ pub struct OrganizerConfig {
     #[serde(default)]
     pub share_transfer: OrganizerShareTransferConfig,
     #[serde(default)]
+    pub naming: NamingPolicyConfig,
+    #[serde(default)]
     pub tasks: Vec<OrganizerTaskConfig>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
@@ -1363,36 +1466,153 @@ impl Default for OrganizerConfig {
             tv_target_dir: String::new(),
             anime_target_dir: String::new(),
             share_transfer: OrganizerShareTransferConfig::default(),
+            naming: NamingPolicyConfig::default(),
             tasks: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CategoryRuleConfig {
     #[serde(default)]
     pub name: String,
+    /// Optional target subfolder path (supports multi-level paths such as `动漫/国漫`).
+    /// When empty, `name` is used as the subfolder name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub genre_ids: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub original_language: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin_country: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exclude_genre_ids: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exclude_original_language: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exclude_origin_country: String,
+    /// Year or comma-separated years / ranges (e.g. `2020-2026`, `1990-1999,2005`, `2024-`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub year: String,
+    /// Minimum TMDB `vote_average` (e.g. `7.5`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vote_average_min: String,
+    /// Maximum TMDB `vote_average` (e.g. `10`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vote_average_max: String,
+    /// Comma-separated resolutions (e.g. `2160p,4K`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolution: String,
+    /// Comma-separated HDR formats or `any` (e.g. `Dolby Vision,HDR10+`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hdr: String,
+    /// Comma-separated release type / source / edition tags (e.g. `Remux,WEB-DL`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_type: String,
+    /// Comma-separated title/filename keywords or `/regex/` patterns.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub keywords: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl Default for CategoryRuleConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            folder: String::new(),
+            enabled: true,
+            genre_ids: String::new(),
+            original_language: String::new(),
+            origin_country: String::new(),
+            exclude_genre_ids: String::new(),
+            exclude_original_language: String::new(),
+            exclude_origin_country: String::new(),
+            year: String::new(),
+            vote_average_min: String::new(),
+            vote_average_max: String::new(),
+            resolution: String::new(),
+            hdr: String::new(),
+            release_type: String::new(),
+            keywords: String::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl CategoryRuleConfig {
+    /// Effective target subfolder path (`folder` when set, otherwise `name`).
+    pub fn target_folder(&self) -> &str {
+        let folder = self.folder.trim();
+        if folder.is_empty() {
+            self.name.trim()
+        } else {
+            folder
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CategoryRuleBody {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    folder: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    enabled: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     genre_ids: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     original_language: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     origin_country: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    exclude_genre_ids: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    exclude_original_language: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    exclude_origin_country: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    year: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    vote_average_min: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    vote_average_max: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    resolution: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    hdr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    release_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    keywords: String,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+impl Default for CategoryRuleBody {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            enabled: true,
+            genre_ids: String::new(),
+            original_language: String::new(),
+            origin_country: String::new(),
+            exclude_genre_ids: String::new(),
+            exclude_original_language: String::new(),
+            exclude_origin_country: String::new(),
+            year: String::new(),
+            vote_average_min: String::new(),
+            vote_average_max: String::new(),
+            resolution: String::new(),
+            hdr: String::new(),
+            release_type: String::new(),
+            keywords: String::new(),
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 /// Ordered category policy rules (`movie:` / `tv:` in Go `config.yaml`).
@@ -1411,6 +1631,31 @@ impl CategoryPolicyConfig {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Self-heal a legacy bug where `GET/PUT /api/config` passed `HexgateConfig` through
+    /// `serde_json::Value` (`BTreeMap`), scrambling the default category rules into strict
+    /// UTF-8 alphabetical order (e.g., putting `国产剧` ahead of `国漫` and `未分类` ahead of
+    /// `欧美剧`/`纪录片`/`综艺`).
+    ///
+    /// Only restores `canonical` when `self` contains the exact same set of rules as
+    /// `canonical` (identical names and conditions) AND is currently sorted strictly by rule
+    /// name — never overriding custom rules or intentional non-alphabetical user ordering.
+    pub fn repair_legacy_sorted_default(&mut self, canonical: &CategoryPolicyConfig) -> bool {
+        if self.0.len() != canonical.0.len() || self.0 == canonical.0 || self.0.len() < 2 {
+            return false;
+        }
+        let strictly_sorted_by_name = self.0.windows(2).all(|w| w[0].name < w[1].name);
+        if !strictly_sorted_by_name {
+            return false;
+        }
+        let mut expected_sorted = canonical.0.clone();
+        expected_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        if self.0 == expected_sorted {
+            self.0 = canonical.0.clone();
+            return true;
+        }
+        false
+    }
 }
 
 impl Serialize for CategoryPolicyConfig {
@@ -1422,9 +1667,21 @@ impl Serialize for CategoryPolicyConfig {
                 continue;
             }
             let body = CategoryRuleBody {
+                folder: rule.folder.clone(),
+                enabled: rule.enabled,
                 genre_ids: rule.genre_ids.clone(),
                 original_language: rule.original_language.clone(),
                 origin_country: rule.origin_country.clone(),
+                exclude_genre_ids: rule.exclude_genre_ids.clone(),
+                exclude_original_language: rule.exclude_original_language.clone(),
+                exclude_origin_country: rule.exclude_origin_country.clone(),
+                year: rule.year.clone(),
+                vote_average_min: rule.vote_average_min.clone(),
+                vote_average_max: rule.vote_average_max.clone(),
+                resolution: rule.resolution.clone(),
+                hdr: rule.hdr.clone(),
+                release_type: rule.release_type.clone(),
+                keywords: rule.keywords.clone(),
                 extra: rule.extra.clone(),
             };
             map.serialize_entry(name, &body)?;
@@ -1468,13 +1725,27 @@ impl<'de> Deserialize<'de> for CategoryPolicyConfig {
                 mut map: A,
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut rules = Vec::new();
-                while let Some((key, body)) = map.next_entry::<String, Option<CategoryRuleBody>>()? {
+                while let Some((key, body)) =
+                    map.next_entry::<String, Option<CategoryRuleBody>>()?
+                {
                     let body = body.unwrap_or_default();
                     rules.push(CategoryRuleConfig {
                         name: key.trim().to_owned(),
+                        folder: body.folder,
+                        enabled: body.enabled,
                         genre_ids: body.genre_ids,
                         original_language: body.original_language,
                         origin_country: body.origin_country,
+                        exclude_genre_ids: body.exclude_genre_ids,
+                        exclude_original_language: body.exclude_original_language,
+                        exclude_origin_country: body.exclude_origin_country,
+                        year: body.year,
+                        vote_average_min: body.vote_average_min,
+                        vote_average_max: body.vote_average_max,
+                        resolution: body.resolution,
+                        hdr: body.hdr,
+                        release_type: body.release_type,
+                        keywords: body.keywords,
                         extra: body.extra,
                     });
                 }
@@ -2993,10 +3264,18 @@ fn strip_http_schemes(input: &str) -> (&'static str, &str) {
     let mut scheme = "http://";
     let mut rest = input.trim();
     loop {
-        if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://") {
+        if rest
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+        {
             scheme = "https://";
             rest = &rest[8..];
-        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://") {
+        } else if rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+        {
             scheme = "http://";
             rest = &rest[7..];
         } else {
@@ -3375,6 +3654,7 @@ impl HexgateConfig {
         if self.organizer.share_transfer.save_path.trim().is_empty() {
             self.organizer.share_transfer.save_path = default_transfer_inbox_dir();
         }
+        self.organizer.naming.normalize();
         for task in &mut self.organizer.tasks {
             if task.task_type.trim().is_empty() {
                 task.task_type = default_organizer_task_type();
@@ -3388,12 +3668,25 @@ impl HexgateConfig {
             if task.min_video_size_mb == 0 {
                 task.min_video_size_mb = default_organizer_min_video_size_mb();
             }
+            let nm = task.naming_mode.trim().to_ascii_lowercase();
+            task.naming_mode = match nm.as_str() {
+                "global" | "custom" => nm,
+                _ => String::new(),
+            };
         }
         if self.movie.is_empty() {
             self.movie = default_movie_policy();
+        } else if !self
+            .movie
+            .repair_legacy_sorted_default(&default_movie_policy())
+        {
+            self.movie
+                .repair_legacy_sorted_default(&classic_movie_policy());
         }
         if self.tv.is_empty() {
             self.tv = default_tv_policy();
+        } else if !self.tv.repair_legacy_sorted_default(&default_tv_policy()) {
+            self.tv.repair_legacy_sorted_default(&classic_tv_policy());
         }
 
         // Subscription & bidirectional `pt_cookie_sync` synchronization
@@ -4713,6 +5006,24 @@ pub fn parse_sso_ent_from_uid(uid: &str) -> Option<String> {
 fn default_true() -> bool {
     true
 }
+fn is_true(v: &bool) -> bool {
+    *v
+}
+fn default_naming_mode() -> String {
+    "fields".to_owned()
+}
+fn default_naming_separator() -> String {
+    " - ".to_owned()
+}
+fn default_season_dir_format() -> String {
+    "season".to_owned()
+}
+fn default_tmdb_id_format() -> String {
+    "tmdb".to_owned()
+}
+fn default_extras_dir_name() -> String {
+    "extras".to_owned()
+}
 fn default_listen_addr() -> String {
     "0.0.0.0:2084".to_owned()
 }
@@ -5025,7 +5336,151 @@ fn default_local_roots() -> Vec<LocalRootConfig> {
         },
     ]
 }
+/// Default fine-grained regional movie category policy (ordered top-down).
 pub fn default_movie_policy() -> CategoryPolicyConfig {
+    CategoryPolicyConfig(vec![
+        CategoryRuleConfig {
+            name: "日本动画电影".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "JP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "华语动画电影".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "CN,HK,TW".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "欧美动画电影".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "US,GB,UK,FR,DE,CA,AU,ES,IT,IE,BE,NL,DK,SE,NO,FI,NZ".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "动画电影".to_owned(),
+            genre_ids: "16".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "纪录电影".to_owned(),
+            genre_ids: "99".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "华语电影".to_owned(),
+            original_language: "zh,cn,bo,za".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "日韩电影".to_owned(),
+            origin_country: "JP,KR,KP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "欧美电影".to_owned(),
+            origin_country: "US,GB,UK,CA,AU,NZ,FR,DE,ES,IT,NL,BE,PT,SE,NO,DK,FI,IE,CH,AT,PL,CZ,RU"
+                .to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "外语电影".to_owned(),
+            ..Default::default()
+        },
+    ])
+}
+
+/// Default fine-grained regional TV category policy (ordered top-down).
+pub fn default_tv_policy() -> CategoryPolicyConfig {
+    CategoryPolicyConfig(vec![
+        CategoryRuleConfig {
+            name: "国漫".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "CN,TW,HK".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "日番".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "JP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "欧美动画".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "US,GB,UK,CA,AU,FR,DE,ES,IT,IE,BE,NL,SE,NO,DK,FI,NZ".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "其他动画".to_owned(),
+            genre_ids: "16".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "纪录片".to_owned(),
+            genre_ids: "99".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "儿童".to_owned(),
+            genre_ids: "10762".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "综艺".to_owned(),
+            genre_ids: "10764,10767".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "港台剧".to_owned(),
+            origin_country: "HK,TW".to_owned(),
+            exclude_origin_country: "CN".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "国产剧".to_owned(),
+            origin_country: "CN,TW,HK".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "美剧".to_owned(),
+            origin_country: "US,CA".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "英剧".to_owned(),
+            origin_country: "GB,UK,IE,AU,NZ".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "欧洲剧".to_owned(),
+            origin_country: "FR,DE,ES,IT,NL,BE,PT,RU,SE,NO,DK,FI,PL,CH,AT,CZ,TR".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "日剧".to_owned(),
+            origin_country: "JP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "韩剧".to_owned(),
+            origin_country: "KR,KP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "东南亚剧".to_owned(),
+            origin_country: "TH,SG,MY,ID,VN,PH,IN".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "未分类".to_owned(),
+            ..Default::default()
+        },
+    ])
+}
+
+/// Classic compact movie category policy (original 3-category preset).
+pub fn classic_movie_policy() -> CategoryPolicyConfig {
     CategoryPolicyConfig(vec![
         CategoryRuleConfig {
             name: "动画电影".to_owned(),
@@ -5043,7 +5498,9 @@ pub fn default_movie_policy() -> CategoryPolicyConfig {
         },
     ])
 }
-pub fn default_tv_policy() -> CategoryPolicyConfig {
+
+/// Classic compact TV category policy (original 9-category preset).
+pub fn classic_tv_policy() -> CategoryPolicyConfig {
     CategoryPolicyConfig(vec![
         CategoryRuleConfig {
             name: "国漫".to_owned(),
@@ -5085,6 +5542,172 @@ pub fn default_tv_policy() -> CategoryPolicyConfig {
         CategoryRuleConfig {
             name: "日韩剧".to_owned(),
             origin_country: "JP,KP,KR,TH,IN,SG".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "未分类".to_owned(),
+            ..Default::default()
+        },
+    ])
+}
+
+/// Multi-level nested + 4K quality movie category preset.
+pub fn nested_movie_policy() -> CategoryPolicyConfig {
+    CategoryPolicyConfig(vec![
+        CategoryRuleConfig {
+            name: "4K 电影专区".to_owned(),
+            folder: "4K电影".to_owned(),
+            resolution: "2160p,4K".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "日本动画电影".to_owned(),
+            folder: "动画电影/日本动画".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "JP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "华语动画电影".to_owned(),
+            folder: "动画电影/华语动画".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "CN,HK,TW".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "其他动画电影".to_owned(),
+            folder: "动画电影/欧美及其他".to_owned(),
+            genre_ids: "16".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "纪录电影".to_owned(),
+            folder: "纪录电影".to_owned(),
+            genre_ids: "99".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "华语电影".to_owned(),
+            folder: "华语电影".to_owned(),
+            original_language: "zh,cn,bo,za".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "欧美电影".to_owned(),
+            folder: "外语电影/欧美".to_owned(),
+            origin_country: "US,GB,UK,CA,AU,NZ,FR,DE,ES,IT,NL,BE,PT,SE,NO,DK,FI,IE,CH,AT,PL,CZ,RU"
+                .to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "日韩电影".to_owned(),
+            folder: "外语电影/日韩".to_owned(),
+            origin_country: "JP,KR,KP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "其他外语电影".to_owned(),
+            folder: "外语电影/其他".to_owned(),
+            ..Default::default()
+        },
+    ])
+}
+
+/// Multi-level nested TV category preset (grouping anime / dramas / docs cleanly).
+pub fn nested_tv_policy() -> CategoryPolicyConfig {
+    CategoryPolicyConfig(vec![
+        CategoryRuleConfig {
+            name: "国漫".to_owned(),
+            folder: "动漫/国漫".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "CN,TW,HK".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "日番".to_owned(),
+            folder: "动漫/日番".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "JP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "欧美动画".to_owned(),
+            folder: "动漫/欧美动画".to_owned(),
+            genre_ids: "16".to_owned(),
+            origin_country: "US,GB,UK,CA,AU,FR,DE,ES,IT,IE,BE,NL,SE,NO,DK,FI,NZ".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "其他动画".to_owned(),
+            folder: "动漫/其他动画".to_owned(),
+            genre_ids: "16".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "纪录片".to_owned(),
+            folder: "纪录与综艺/纪录片".to_owned(),
+            genre_ids: "99".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "综艺".to_owned(),
+            folder: "纪录与综艺/综艺".to_owned(),
+            genre_ids: "10764,10767".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "儿童".to_owned(),
+            folder: "儿童".to_owned(),
+            genre_ids: "10762".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "港台剧".to_owned(),
+            folder: "华语剧/港台剧".to_owned(),
+            origin_country: "HK,TW".to_owned(),
+            exclude_origin_country: "CN".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "国产剧".to_owned(),
+            folder: "华语剧/国产剧".to_owned(),
+            origin_country: "CN,TW,HK".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "美剧".to_owned(),
+            folder: "欧美剧/美剧".to_owned(),
+            origin_country: "US,CA".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "英剧".to_owned(),
+            folder: "欧美剧/英剧".to_owned(),
+            origin_country: "GB,UK,IE,AU,NZ".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "欧洲剧".to_owned(),
+            folder: "欧美剧/欧洲剧".to_owned(),
+            origin_country: "FR,DE,ES,IT,NL,BE,PT,RU,SE,NO,DK,FI,PL,CH,AT,CZ,TR".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "日剧".to_owned(),
+            folder: "亚洲剧/日剧".to_owned(),
+            origin_country: "JP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "韩剧".to_owned(),
+            folder: "亚洲剧/韩剧".to_owned(),
+            origin_country: "KR,KP".to_owned(),
+            ..Default::default()
+        },
+        CategoryRuleConfig {
+            name: "东南亚剧".to_owned(),
+            folder: "亚洲剧/东南亚剧".to_owned(),
+            origin_country: "TH,SG,MY,ID,VN,PH,IN".to_owned(),
             ..Default::default()
         },
         CategoryRuleConfig {
@@ -6580,5 +7203,112 @@ payment:
         };
         assert_eq!(clamped.effective_expire_seconds(), 300);
         assert_eq!(clamped.effective_query_interval_seconds(), 15);
+    }
+
+    #[test]
+    fn category_policy_repairs_legacy_alphabetized_default_without_touching_custom() {
+        for canonical in [default_tv_policy(), classic_tv_policy()] {
+            let mut alphabetized = canonical.clone();
+            alphabetized.0.sort_by(|a, b| a.name.cmp(&b.name));
+            assert_ne!(alphabetized, canonical);
+
+            let mut cfg = HexgateConfig {
+                tv: alphabetized,
+                ..Default::default()
+            };
+            cfg.normalize_legacy_fields();
+            assert_eq!(
+                cfg.tv, canonical,
+                "alphabetically scrambled default/classic tv policy must self-heal to canonical order"
+            );
+        }
+
+        let canonical = default_tv_policy();
+        // Intentional custom non-alphabetical reorder of default rules must be preserved
+        let mut custom_order = canonical.clone();
+        custom_order.0.swap(0, 1); // 日番 before 国漫
+        let expected_custom = custom_order.clone();
+        let mut cfg_custom = HexgateConfig {
+            tv: custom_order,
+            ..Default::default()
+        };
+        cfg_custom.normalize_legacy_fields();
+        assert_eq!(cfg_custom.tv, expected_custom);
+
+        // Custom rule set (even if alphabetically sorted) must be preserved
+        let custom_rules = CategoryPolicyConfig(vec![
+            CategoryRuleConfig {
+                name: "A剧".into(),
+                origin_country: "CN".into(),
+                ..Default::default()
+            },
+            CategoryRuleConfig {
+                name: "B剧".into(),
+                ..Default::default()
+            },
+        ]);
+        let expected_rules = custom_rules.clone();
+        let mut cfg_custom_rules = HexgateConfig {
+            tv: custom_rules,
+            ..Default::default()
+        };
+        cfg_custom_rules.normalize_legacy_fields();
+        assert_eq!(cfg_custom_rules.tv, expected_rules);
+    }
+
+    #[test]
+    fn extended_category_rule_and_naming_policy_roundtrip() {
+        let policy = CategoryPolicyConfig(vec![CategoryRuleConfig {
+            name: "港台剧".into(),
+            folder: "华语剧/港台剧".into(),
+            enabled: true,
+            origin_country: "HK,TW".into(),
+            exclude_origin_country: "CN".into(),
+            year: "2000-2026".into(),
+            vote_average_min: "7.0".into(),
+            resolution: "2160p,1080p".into(),
+            hdr: "Dolby Vision".into(),
+            keywords: "TVB".into(),
+            ..Default::default()
+        }]);
+        let json = serde_json::to_string(&policy).unwrap();
+        let decoded: CategoryPolicyConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, policy);
+        assert_eq!(decoded.0[0].target_folder(), "华语剧/港台剧");
+
+        let mut naming = NamingPolicyConfig {
+            mode: "TEMPLATE".into(),
+            separator: "".into(),
+            season_dir_format: "SEASON_PAD".into(),
+            tmdb_id_format: "TMDBID".into(),
+            extras_dir_name: " ".into(),
+            ..Default::default()
+        };
+        naming.normalize();
+        assert_eq!(naming.mode, "template");
+        assert_eq!(naming.separator, " - ");
+        assert_eq!(naming.season_dir_format, "season_pad");
+        assert_eq!(naming.tmdb_id_format, "tmdbid");
+        assert_eq!(naming.extras_dir_name, "extras");
+    }
+
+    #[test]
+    fn m25_strip_http_schemes_is_utf8_safe_on_non_ascii() {
+        assert_eq!(
+            strip_http_schemes("中文域名.测试"),
+            ("http://", "中文域名.测试")
+        );
+        assert_eq!(
+            strip_http_schemes("a中文://host"),
+            ("http://", "a中文://host")
+        );
+        assert_eq!(
+            strip_http_schemes("HTTPS://example.com"),
+            ("https://", "example.com")
+        );
+        assert_eq!(
+            strip_http_schemes("http://HTTPS://example.com"),
+            ("https://", "example.com")
+        );
     }
 }

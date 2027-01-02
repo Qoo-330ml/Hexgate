@@ -5368,7 +5368,10 @@ pub fn extract_portal_token(raw: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("cookie:") {
+    if s.as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"cookie:"))
+    {
         s = s[7..].trim();
     }
     if !s.contains('=') {
@@ -8501,5 +8504,15 @@ extra:
         assert_eq!(si_res.points_balance, 888);
         assert_eq!(si_res.consecutive_signin, 9);
         si_srv.abort();
+    }
+
+    #[test]
+    fn m25_extract_portal_token_is_utf8_safe_on_non_ascii() {
+        assert_eq!(extract_portal_token("中文令牌测试"), "中文令牌测试");
+        assert_eq!(extract_portal_token("c中文:portal_token=abc"), "");
+        assert_eq!(
+            extract_portal_token("Cookie: portal_token=tok123"),
+            "tok123"
+        );
     }
 }

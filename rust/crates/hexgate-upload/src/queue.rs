@@ -1949,7 +1949,7 @@ impl UploadQueue {
             && !fatal_flag.load(Ordering::Acquire)
             && let Some(ref prober) = active_prober
         {
-            manifest.save_atomic();
+            manifest.save_atomic_async().await;
             self.process_deferred_rapid_queue(
                 &driver,
                 prober,
@@ -1972,7 +1972,7 @@ impl UploadQueue {
         }
 
         // Flush manifest atomically on completion/cancellation so no computed hashes are lost
-        manifest.save_atomic();
+        manifest.save_atomic_async().await;
         progress_tracker.finish(summary.cancelled, summary.errors.last().cloned());
 
         if let Some(ref handle) = task_handle {
@@ -2540,7 +2540,7 @@ impl UploadQueue {
                     } else {
                         false
                     };
-                    manifest.save_atomic();
+                    manifest.save_atomic_async().await;
                     return Ok(UploadJobResult {
                         local_path: local_file.to_string_lossy().into_owned(),
                         remote_path: remote_full_path,
@@ -2983,7 +2983,7 @@ impl UploadQueue {
                         &pick_code,
                         "uploaded",
                     );
-                    manifest.save_atomic();
+                    manifest.save_atomic_async().await;
                 }
 
                 self.events.publish(
@@ -3243,7 +3243,7 @@ async fn execute_single_upload_job(
                 &pick_code,
                 "uploaded",
             );
-            manifest.maybe_flush();
+            manifest.maybe_flush_async().await;
             let _ = store
                 .insert_upload_record(&UploadRecordRow {
                     id: 0,
@@ -3291,7 +3291,7 @@ async fn execute_single_upload_job(
                 "",
                 "skipped",
             );
-            manifest.maybe_flush();
+            manifest.maybe_flush_async().await;
             let _ = store
                 .insert_upload_record(&UploadRecordRow {
                     id: 0,
@@ -3599,7 +3599,7 @@ async fn finalize_upload_success(
         &pick_code,
         "uploaded",
     );
-    manifest.maybe_flush();
+    manifest.maybe_flush_async().await;
 
     events.publish(
         "upload.completed",

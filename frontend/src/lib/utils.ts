@@ -6,6 +6,21 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+export function safeHttpUrl(raw?: string | null): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const url = new URL(trimmed)
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      return url.href
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
 const TOKEN_KEY = "hexgate_token"
 const THEME_KEY = "hexgate_theme"
 const UI_THEME_KEY = "hexgate_ui_theme"

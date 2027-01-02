@@ -55,7 +55,23 @@ pub const SWR_WINDOW_RATIO_PCT: u64 = 15;
 struct InflightErr {
     message: String,
     failover_eligible: bool,
+    should_auto_disable: bool,
     not_found: bool,
+}
+
+fn classify_inflight_error(err: &HexError) -> InflightErr {
+    let is_hard = err.is_rate_limited_or_risk() || err.is_auth();
+    let is_budget_or_cooldown = matches!(
+        err,
+        HexError::DailyBudgetExceeded { .. } | HexError::RateLimitCooldown { .. }
+    );
+    let failover_eligible = is_hard || is_budget_or_cooldown;
+    InflightErr {
+        message: err.to_string(),
+        failover_eligible,
+        should_auto_disable: is_hard,
+        not_found: matches!(err, HexError::NotFound(_)),
+    }
 }
 
 type InflightSender = broadcast::Sender<std::result::Result<StreamResolution, InflightErr>>;
@@ -749,6 +765,155 @@ fn entry_uid_string(entry: &PoolEntry) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyntheticSlotIndexKind {
+    /// Raw config array index (1-based), e.g. `主账号 #2`, `客号 #2`, `游客账号 #2`, `115-main-2`.
+    RawSlot,
+    /// Active UID-grouped logical index (1-based) emitted by legacy UI / files API,
+    /// e.g. `管理员账号 #1`, `访客账号 #1`.
+    LogicalGroup,
+    /// Legacy compact shorthand (`admin#N`, `guest#N`) used with both active-group and raw-slot indices.
+    Shorthand,
+}
+
+fn parse_positive_usize(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+fn strip_hash_number(rest: &str) -> Option<usize> {
+    let trimmed = rest.trim();
+    let after_hash = trimmed.strip_prefix('#')?;
+    parse_positive_usize(after_hash)
+}
+
+/// Parse synthetic unnamed-slot aliases generated across backend/UI for unnamed 115 cookies.
+fn parse_synthetic_115_slot_ref(clean: &str) -> Option<(bool, usize, SyntheticSlotIndexKind)> {
+    let trimmed = clean.trim();
+    if let Some(rest) = trimmed.strip_prefix("主账号")
+        && let Some(n) = strip_hash_number(rest)
+    {
+        return Some((false, n, SyntheticSlotIndexKind::RawSlot));
+    }
+    if let Some(rest) = trimmed.strip_prefix("管理员账号")
+        && let Some(n) = strip_hash_number(rest)
+    {
+        return Some((false, n, SyntheticSlotIndexKind::LogicalGroup));
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "admin")
+        && let Some(n) = strip_hash_number(rest)
+    {
+        return Some((false, n, SyntheticSlotIndexKind::Shorthand));
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "115-main-")
+        .or_else(|| strip_ascii_prefix_ci(trimmed, "main-"))
+        && let Some(n) = parse_positive_usize(rest)
+    {
+        return Some((false, n, SyntheticSlotIndexKind::RawSlot));
+    }
+    if let Some(rest) = trimmed.strip_prefix("客号")
+        && let Some(n) = strip_hash_number(rest)
+    {
+        return Some((true, n, SyntheticSlotIndexKind::RawSlot));
+    }
+    if let Some(rest) = trimmed.strip_prefix("游客账号")
+        && let Some(n) = strip_hash_number(rest)
+    {
+        return Some((true, n, SyntheticSlotIndexKind::RawSlot));
+    }
+    if let Some(rest) = trimmed.strip_prefix("访客账号")
+        && let Some(n) = strip_hash_number(rest)
+    {
+        return Some((true, n, SyntheticSlotIndexKind::LogicalGroup));
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "guest")
+        && let Some(n) = strip_hash_number(rest)
+    {
+        return Some((true, n, SyntheticSlotIndexKind::Shorthand));
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "115-guest-")
+        .or_else(|| strip_ascii_prefix_ci(trimmed, "guest-"))
+        && let Some(n) = parse_positive_usize(rest)
+    {
+        return Some((true, n, SyntheticSlotIndexKind::RawSlot));
+    }
+    None
+}
+
+fn is_synthetic_unnamed_slot_name(name: &str, is_guest: bool) -> bool {
+    let trimmed = name.trim();
+    if is_guest {
+        trimmed
+            .strip_prefix("客号")
+            .and_then(strip_hash_number)
+            .is_some()
+    } else {
+        trimmed
+            .strip_prefix("主账号")
+            .and_then(strip_hash_number)
+            .is_some()
+    }
+}
+
+fn find_preferred_entry_for_role(
+    entries: &[Arc<PoolEntry>],
+    want_guest: bool,
+    predicate: impl Fn(&PoolEntry) -> bool,
+) -> Option<&Arc<PoolEntry>> {
+    let now = Instant::now();
+    entries
+        .iter()
+        .find(|e| e.is_guest == want_guest && e.is_available(now) && predicate(e))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.is_guest == want_guest && predicate(e))
+        })
+}
+
+fn find_synthetic_logical_group_entry(
+    entries: &[Arc<PoolEntry>],
+    want_guest: bool,
+    slot_num: usize,
+) -> Option<Arc<PoolEntry>> {
+    if slot_num == 0 {
+        return None;
+    }
+    let now = Instant::now();
+    let mut groups: Vec<Vec<&Arc<PoolEntry>>> = Vec::new();
+    let mut uid_to_group: HashMap<String, usize> = HashMap::new();
+    for entry in entries.iter().filter(|e| e.is_guest == want_guest) {
+        if let Some(uid) = entry_uid_string(entry) {
+            let key = uid.to_ascii_lowercase();
+            if let Some(&gidx) = uid_to_group.get(&key) {
+                groups[gidx].push(entry);
+            } else {
+                uid_to_group.insert(key, groups.len());
+                groups.push(vec![entry]);
+            }
+        } else {
+            groups.push(vec![entry]);
+        }
+    }
+    let group = groups.get(slot_num - 1)?;
+    // Strict guard: only match unnamed synthetic slots (never silently hijack a named account).
+    let unnamed_group = group
+        .iter()
+        .all(|e| is_synthetic_unnamed_slot_name(&e.name, want_guest));
+    if !unnamed_group {
+        return None;
+    }
+    group
+        .iter()
+        .copied()
+        .find(|e| e.is_available(now))
+        .or_else(|| group.first().copied())
+        .cloned()
 }
 
 fn find_preferred_entry(
@@ -1652,6 +1817,33 @@ impl Pool115 {
             })
         {
             return Some(entry.clone());
+        }
+
+        // 4) Synthetic unnamed-slot alias match (`管理员账号 #N`, `访客账号 #N`, `游客账号 #N`,
+        //    `admin#N`, `guest#N`, `115-main-N`, `115-guest-N`, etc.) strictly bound to unnamed
+        //    pool slots (`主账号 #*` / `客号 #*`) so legacy saved configs resolve without ever
+        //    silently falling back to an unrelated or explicitly named account.
+        if let Some((want_guest, slot_num, index_kind)) = parse_synthetic_115_slot_ref(clean) {
+            let canonical_name = if want_guest {
+                format!("客号 #{slot_num}")
+            } else {
+                format!("主账号 #{slot_num}")
+            };
+            let canonical_match = || {
+                find_preferred_entry_for_role(&entries, want_guest, |e| {
+                    e.name.trim().eq_ignore_ascii_case(&canonical_name)
+                })
+                .cloned()
+            };
+            let group_match = || find_synthetic_logical_group_entry(&entries, want_guest, slot_num);
+            let matched = match index_kind {
+                SyntheticSlotIndexKind::LogicalGroup => group_match(),
+                SyntheticSlotIndexKind::RawSlot => canonical_match(),
+                SyntheticSlotIndexKind::Shorthand => group_match().or_else(canonical_match),
+            };
+            if let Some(entry) = matched {
+                return Some(entry);
+            }
         }
 
         None
@@ -2891,17 +3083,25 @@ impl Pool115 {
                 Ok(Ok(res)) => return Ok(res),
                 Ok(Err(inflight_err)) => {
                     if inflight_err.failover_eligible {
-                        // Atomically disable with strict last-main-account protection.
-                        let disabled = self.auto_disable_account(
-                            &entry.name,
-                            &inflight_err.message,
-                            Some(RUNTIME_DISABLE_TTL),
-                        );
-                        if disabled {
+                        if inflight_err.should_auto_disable {
+                            // Atomically disable with strict last-main-account protection.
+                            let disabled = self.auto_disable_account(
+                                &entry.name,
+                                &inflight_err.message,
+                                Some(RUNTIME_DISABLE_TTL),
+                            );
+                            if disabled {
+                                tracing::warn!(
+                                    account = %entry.name,
+                                    error = %inflight_err.message,
+                                    "115 main account hit rate-limit/risk/auth; temporarily disabling 15m and failing over"
+                                );
+                            }
+                        } else {
                             tracing::warn!(
                                 account = %entry.name,
                                 error = %inflight_err.message,
-                                "115 main account hit rate-limit/risk/auth; temporarily disabling 15m and failing over"
+                                "115 account hit budget/cooldown limit; failing over without auto-disabling"
                             );
                         }
                         if idx + 1 < candidates.len() {
@@ -3139,19 +3339,13 @@ impl Pool115 {
                                     err.to_string(),
                                 ));
                             }
-                            let failover_eligible =
-                                err.is_rate_limited_or_risk() || err.is_auth();
-                            let not_found = matches!(err, HexError::NotFound(_));
-                            let _ = tx.send(Err(InflightErr {
-                                message: err.to_string(),
-                                failover_eligible,
-                                not_found,
-                            }));
+                            let _ = tx.send(Err(classify_inflight_error(&err)));
                         }
                         Err(_) => {
                             let _ = tx.send(Err(InflightErr {
                                 message: "115 singleflight resolve timed out".into(),
                                 failover_eligible: false,
+                                should_auto_disable: false,
                                 not_found: false,
                             }));
                         }
@@ -3310,6 +3504,7 @@ impl Pool115 {
                             let _ = tx.send(Err(InflightErr {
                                 message: err.to_string(),
                                 failover_eligible: false,
+                                should_auto_disable: false,
                                 not_found,
                             }));
                         }
@@ -3317,6 +3512,7 @@ impl Pool115 {
                             let _ = tx.send(Err(InflightErr {
                                 message: "115 open singleflight resolve timed out".into(),
                                 failover_eligible: false,
+                                should_auto_disable: false,
                                 not_found: false,
                             }));
                         }
@@ -3555,16 +3751,13 @@ impl Pool115 {
                                 }
                                 neg_cache.insert(lookup_key_clone, now + PATH_FAILURE_CACHE_TTL);
                             }
-                            let _ = tx.send(Err(InflightErr {
-                                message: err.to_string(),
-                                failover_eligible: err.is_rate_limited_or_risk() || err.is_auth(),
-                                not_found,
-                            }));
+                            let _ = tx.send(Err(classify_inflight_error(&err)));
                         }
                         Err(_) => {
                             let _ = tx.send(Err(InflightErr {
                                 message: "115 path lookup timed out".into(),
                                 failover_eligible: false,
+                                should_auto_disable: false,
                                 not_found: false,
                             }));
                         }
@@ -5102,6 +5295,144 @@ mod tests {
         assert!(!pool.is_known_account_ref("MyWebDAV"));
         assert!(!pool.is_known_account_ref("cookie:uid:99999"));
         assert!(!pool.is_known_account_ref(""));
+        // Strict guard: synthetic unnamed aliases must NEVER hijack explicitly named accounts.
+        assert!(pool.driver_by_name("管理员账号 #1").is_none());
+        assert!(pool.driver_by_name("访客账号 #1").is_none());
+    }
+
+    #[test]
+    fn pool_driver_by_name_resolves_unnamed_synthetic_aliases_strictly_without_cross_account_mixup()
+    {
+        use hexgate_core::config::{CookieAccount, CookiesConfig};
+
+        // Case 1: disabled slot 0 + multi-cookie same-UID group (slots 1 & 2 -> UID 11111)
+        //         + distinct unnamed UID 22222 (slot 3) + unnamed guest (slot 0 -> UID 33333)
+        let pool = Pool115::new(AccountBudgetRegistry::new());
+        let cookies = CookiesConfig {
+            main_cookies: vec![
+                CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=99999_A1_1; CID=c0; SEID=s0".into(),
+                    enabled: false,
+                    ..Default::default()
+                },
+                CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=11111_A1_1; CID=c1; SEID=s1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=11111_W1_2; CID=c2; SEID=s2".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=22222_A1_3; CID=c3; SEID=s3".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            guest_cookies: vec![CookieAccount {
+                name: String::new(),
+                cookie: "UID=33333_A1_4; CID=c4; SEID=s4".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        pool.sync_cookies_config(&cookies, None).unwrap();
+
+        // Canonical slot names
+        assert_eq!(
+            pool.driver_by_name("主账号 #2").unwrap().quota_key(),
+            "uid:11111"
+        );
+        assert_eq!(
+            pool.driver_by_name("主账号 #4").unwrap().quota_key(),
+            "uid:22222"
+        );
+        assert_eq!(
+            pool.driver_by_name("客号 #1").unwrap().quota_key(),
+            "uid:33333"
+        );
+
+        // Legacy UI / files API logical-group labels resolve to the RIGHT UID group (no 串号!)
+        assert_eq!(
+            pool.driver_by_name("管理员账号 #1").unwrap().quota_key(),
+            "uid:11111"
+        );
+        assert_eq!(
+            pool.driver_by_name("storage:管理员账号 #1")
+                .unwrap()
+                .quota_key(),
+            "uid:11111"
+        );
+        assert_eq!(
+            pool.driver_by_name("admin#1").unwrap().quota_key(),
+            "uid:11111"
+        );
+        // Logical group #2 is UID 22222 (`主账号 #4`), NOT slot 2 (`主账号 #3` / UID 11111)!
+        assert_eq!(
+            pool.driver_by_name("管理员账号 #2").unwrap().quota_key(),
+            "uid:22222"
+        );
+        assert_eq!(
+            pool.driver_by_name("访客账号 #1").unwrap().quota_key(),
+            "uid:33333"
+        );
+        assert_eq!(
+            pool.driver_by_name("游客账号 #1").unwrap().quota_key(),
+            "uid:33333"
+        );
+        assert_eq!(
+            pool.driver_by_name("guest#1").unwrap().quota_key(),
+            "uid:33333"
+        );
+        assert_eq!(
+            pool.driver_by_name("115-guest-1").unwrap().quota_key(),
+            "uid:33333"
+        );
+
+        // Out-of-range synthetic aliases remain strictly rejected
+        assert!(pool.driver_by_name("管理员账号 #3").is_none());
+        assert!(pool.driver_by_name("访客账号 #2").is_none());
+
+        // Case 2: Mixed named + unnamed accounts: group #1 is named ("张三"), group #2 is unnamed
+        let mixed_pool = Pool115::new(AccountBudgetRegistry::new());
+        let mixed_cookies = CookiesConfig {
+            main_cookies: vec![
+                CookieAccount {
+                    name: "张三".into(),
+                    cookie: "UID=44444_A1_1; CID=c1; SEID=s1".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                CookieAccount {
+                    name: String::new(),
+                    cookie: "UID=55555_A1_2; CID=c2; SEID=s2".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        mixed_pool
+            .sync_cookies_config(&mixed_cookies, None)
+            .unwrap();
+
+        // Group #1 is named -> `管理员账号 #1` must NOT hijack "张三"
+        assert!(mixed_pool.driver_by_name("管理员账号 #1").is_none());
+        // Group #2 is unnamed (`主账号 #2`) -> `管理员账号 #2` resolves strictly to UID 55555
+        assert_eq!(
+            mixed_pool
+                .driver_by_name("管理员账号 #2")
+                .unwrap()
+                .quota_key(),
+            "uid:55555"
+        );
     }
 
     #[tokio::test]
@@ -5679,5 +6010,42 @@ mod tests {
             u2_guests[0].name, "GuestB",
             "a different concurrent user must spread to the idle guest account"
         );
+    }
+
+    #[test]
+    fn m23_budget_and_cooldown_errors_failover_without_auto_disabling() {
+        let budget_err = HexError::DailyBudgetExceeded {
+            account: "main-1".into(),
+            used: 1000,
+            limit: 1000,
+        };
+        let classified_budget = classify_inflight_error(&budget_err);
+        assert!(classified_budget.failover_eligible);
+        assert!(!classified_budget.should_auto_disable);
+        assert!(!classified_budget.not_found);
+
+        let cooldown_err = HexError::RateLimitCooldown {
+            account: "main-1".into(),
+            until: "2027-01-01T00:05:00Z".into(),
+        };
+        let classified_cooldown = classify_inflight_error(&cooldown_err);
+        assert!(classified_cooldown.failover_eligible);
+        assert!(!classified_cooldown.should_auto_disable);
+
+        let rate_err = HexError::RateLimited("429".into());
+        let classified_rate = classify_inflight_error(&rate_err);
+        assert!(classified_rate.failover_eligible);
+        assert!(classified_rate.should_auto_disable);
+
+        let auth_err = HexError::Auth("cookie expired".into());
+        let classified_auth = classify_inflight_error(&auth_err);
+        assert!(classified_auth.failover_eligible);
+        assert!(classified_auth.should_auto_disable);
+
+        let not_found_err = HexError::NotFound("missing".into());
+        let classified_nf = classify_inflight_error(&not_found_err);
+        assert!(!classified_nf.failover_eligible);
+        assert!(!classified_nf.should_auto_disable);
+        assert!(classified_nf.not_found);
     }
 }

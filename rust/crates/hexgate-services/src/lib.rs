@@ -36,9 +36,10 @@ pub use economy::{
     WalletTypeBreakdown, BAN_REASON_EXPIRED_GRACE, ECONOMY_SETTINGS_KEY, ERR_ALREADY_CHECKED_IN,
 };
 pub use emby_client::{
-    extract_primary_image_tag, join_emby_endpoint, EmbyAuthUser, EmbyEpisodeItem, EmbyHttpClient,
-    EmbyItemDetail, EmbyItemDetailMeta, EmbyMediaFolder, EmbyRawSession, EmbyRemoteUser,
-    EmbySeriesItem, EmbyUser, StopSessionAttempt, StopSessionResult,
+    extract_primary_image_tag, join_emby_endpoint, EmbyAuthUser, EmbyClientCache,
+    EmbyEpisodeItem, EmbyHttpClient, EmbyItemDetail, EmbyItemDetailMeta, EmbyMediaFolder,
+    EmbyRawSession, EmbyRemoteUser, EmbySeriesItem, EmbyUser, StopSessionAttempt,
+    StopSessionResult,
 };
 pub use embymonitor::{
     extract_ip, format_episode_display_title, match_client_control_violation, network_key,
@@ -87,10 +88,11 @@ pub use notification::{
     build_coalesced_arrival_messages, canonical_notification_event, decrypt_wechat_work_callback,
     decrypt_wechat_work_callback_with_corp_id, encrypt_wechat_work_callback,
     extract_serverchan3_uid, extract_wechat_work_xml_encrypt, is_notification_event_enabled,
-    render_webhook_body, safe_wechat_work_card_description, serverchan3_endpoint,
-    verify_wechat_work_signature, wechat_work_to_user, ArrivalCoalescer, ArrivalItem,
-    NotificationChannel, NotificationMessage, NotificationService, RichNotificationMessage,
-    RichNotificationPayload, TestNotificationRequest, TestNotificationResult, WeChatWorkArticle,
+    normalize_arrival_dedupe_key, render_webhook_body, safe_wechat_work_card_description,
+    serverchan3_endpoint, verify_wechat_work_signature, wechat_work_to_user, ArrivalCoalescer,
+    ArrivalItem, NotificationChannel, NotificationMessage, NotificationService,
+    RichNotificationMessage, RichNotificationPayload, TestNotificationRequest,
+    TestNotificationResult, WeChatWorkArticle,
 };
 pub use payment::{
     alipay_deeplink, build_epay_pay_url, cents_to_yuan, csv_safe_cell,

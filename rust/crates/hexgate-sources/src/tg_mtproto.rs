@@ -262,7 +262,11 @@ pub fn parse_single_channel_target(raw: &str) -> Option<TgChannelTarget> {
         s
     };
     user = user.trim_start_matches('@');
-    if user.len() >= 2 && user[..2].eq_ignore_ascii_case("s/") {
+    if user
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"s/"))
+    {
         user = &user[2..];
     }
     let user = user.split('/').next().unwrap_or("").trim_matches(['/', ' ', '@']);
@@ -3721,5 +3725,18 @@ mod tests {
         let mut echo = [0u8; 4];
         s.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, b"PING");
+    }
+
+    #[test]
+    fn m25_parse_single_channel_target_is_utf8_safe_on_non_ascii() {
+        let t = parse_single_channel_target("中文频道").unwrap();
+        assert_eq!(t.username, "中文频道");
+        assert_eq!(t.canon_key, "public:中文频道");
+
+        let t2 = parse_single_channel_target("@资源分享").unwrap();
+        assert_eq!(t2.username, "资源分享");
+
+        let t3 = parse_single_channel_target("S/Lsp115").unwrap();
+        assert_eq!(t3.canon_key, "public:lsp115");
     }
 }
