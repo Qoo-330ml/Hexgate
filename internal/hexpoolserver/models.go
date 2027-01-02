@@ -160,6 +160,25 @@ type GatewayTMDBSearchCache struct {
 
 func (GatewayTMDBSearchCache) TableName() string { return "hexpool_tmdb_search_cache" }
 
+// GatewayFFProbeCache stores anonymized, content-addressed FFprobe media metadata
+// keyed solely by 40-char uppercase SHA-1. It is intentionally decoupled from
+// hexpool_resources and never stores PickCodes, file paths, URLs, or user PII.
+type GatewayFFProbeCache struct {
+	SHA1           string `gorm:"primaryKey;size:40" json:"sha1"`
+	FileSize       int64  `gorm:"not null" json:"file_size"`
+	SchemaVersion  int    `gorm:"not null;default:1" json:"schema_version"`
+	PayloadGzip    []byte `gorm:"not null" json:"-"`
+	PayloadHash    string `gorm:"not null;size:64" json:"payload_hash"`
+	QualityScore   int    `gorm:"not null;default:0" json:"quality_score"`
+	ConfirmCount   int    `gorm:"not null;default:1" json:"confirm_count"`
+	ConfirmedNodes string `gorm:"not null;default:'';size:256" json:"-"`
+	LastNodeID     string `gorm:"not null;size:64" json:"-"`
+	CreatedAt      int64  `gorm:"not null" json:"created_at"`
+	UpdatedAt      int64  `gorm:"not null;index:idx_gw_ffprobe_updated_at" json:"updated_at"`
+}
+
+func (GatewayFFProbeCache) TableName() string { return "hexpool_ffprobe_cache" }
+
 func openGatewayDB(dbPath string) (*gorm.DB, error) {
 	dbPath = strings.TrimSpace(dbPath)
 	if dbPath == "" {
@@ -193,6 +212,7 @@ func openGatewayDB(dbPath string) (*gorm.DB, error) {
 		&GatewaySetting{},
 		&GatewayTMDBCache{},
 		&GatewayTMDBSearchCache{},
+		&GatewayFFProbeCache{},
 	); err != nil {
 		return nil, fmt.Errorf("migrate gateway db: %w", err)
 	}

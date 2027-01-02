@@ -38,29 +38,38 @@ const (
 )
 
 type Options struct {
-	DBPath                string
-	AdminToken            string
-	AdminUsername         string
-	AdminPassword         string
-	ResetAdminPassword    bool
-	LoginMaxFailures      int
-	LoginWindow           time.Duration
-	ApplyMaxRequests      int
-	ApplyWindow           time.Duration
-	PerHolderTimeout      time.Duration
-	TotalChallengeTime    time.Duration
-	ChallengeCooldown     time.Duration
-	NodeCheckInterval     time.Duration
-	NodeProbeTimeout      time.Duration
-	MinUploadedResources  int // 0 defaults to DefaultMinUploadedResources (1); < 0 disables the requirement
-	WebhookHTTPClient     *http.Client
-	AllowPrivateCallbacks bool
-	TMDBAPIKey            string
-	TMDBAPIBase           string
-	TMDBImageBase         string
-	TMDBProxy             string
-	TMDBHTTPClient        *http.Client
-	TMDBFetchDelay        time.Duration
+	DBPath                  string
+	AdminToken              string
+	AdminUsername           string
+	AdminPassword           string
+	ResetAdminPassword      bool
+	LoginMaxFailures        int
+	LoginWindow             time.Duration
+	ApplyMaxRequests        int
+	ApplyWindow             time.Duration
+	PerHolderTimeout        time.Duration
+	TotalChallengeTime      time.Duration
+	ChallengeCooldown       time.Duration
+	NodeCheckInterval       time.Duration
+	NodeProbeTimeout        time.Duration
+	MinUploadedResources    int // 0 defaults to DefaultMinUploadedResources (1); < 0 disables the requirement
+	WebhookHTTPClient       *http.Client
+	AllowPrivateCallbacks   bool
+	TMDBAPIKey              string
+	TMDBAPIBase             string
+	TMDBImageBase           string
+	TMDBProxy               string
+	TMDBHTTPClient          *http.Client
+	TMDBFetchDelay          time.Duration
+	FFProbePublicStats      bool
+	FFProbeAllowPendingRead bool
+	FFProbeLookupRPS        float64
+	FFProbeLookupBurst      int
+	FFProbeBatchLookupRPS   float64
+	FFProbeBatchLookupBurst int
+	FFProbeSubmitRPS        float64
+	FFProbeSubmitBurst      int
+	FFProbeSubmitDailyLimit int // 0 defaults to 20000; < 0 disables
 }
 
 // NodeCheckResult summarizes one gateway online detection sweep.
@@ -122,6 +131,15 @@ type Server struct {
 	tmdbResolverInherited atomic.Int64
 	tmdbResolverResolved  atomic.Int64
 	tmdbResolverDelay     time.Duration
+
+	ffprobePublicStats        bool
+	ffprobeAllowPendingRead   bool
+	ffprobeBloom              *sha1BloomFilter
+	ffprobeStats              ffprobeStatsCache
+	ffprobeLookupLimiter      *nodeTokenBucketLimiter
+	ffprobeBatchLookupLimiter *nodeTokenBucketLimiter
+	ffprobeSubmitLimiter      *nodeTokenBucketLimiter
+	ffprobeDailyQuota         *nodeDailyQuota
 
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
@@ -229,6 +247,10 @@ func NewServer(opts Options) (*Server, error) {
 		_ = s.Close()
 		return nil, err
 	}
+	if err := s.initFFProbeCache(opts); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	genPass, err := s.ensureAdminAccount(opts.AdminUsername, opts.AdminPassword, opts.ResetAdminPassword)
 	if err != nil {
 		_ = s.Close()
@@ -311,6 +333,14 @@ func (s *Server) buildRouter() *gin.Engine {
 		authed.POST("/resources/batch-delete", s.handleBatchDelete)
 		authed.GET("/resources", s.handleListResources)
 		authed.POST("/challenge", s.handleChallenge)
+		authed.POST("/ffprobe/submit", s.handleFFProbeSubmit)
+
+		// Shared FFprobe cache read/stats endpoints (decoupled from resources/challenge quotas)
+		v1.GET("/ffprobe/stats", s.ffprobeStatsAuthMiddleware(), s.handleFFProbeStats)
+		ffprobeRead := v1.Group("/ffprobe")
+		ffprobeRead.Use(s.ffprobeReadAuthMiddleware())
+		ffprobeRead.GET("/lookup", s.handleFFProbeLookup)
+		ffprobeRead.POST("/batch-lookup", s.handleFFProbeBatchLookup)
 	}
 
 	r.POST("/hexpool/admin/api/login", s.handleAdminLogin)
@@ -1526,17 +1556,20 @@ func (s *Server) handleAdminOverview(c *gin.Context) {
 	s.db.Model(&GatewayResourceHolder{}).Count(&totalHolders)
 	s.db.Model(&GatewayResource{}).Where("tmdb_id <= 0").Count(&unmatchedRes)
 	totalTitles, cachedOK, _, _ := s.queryTMDBCacheStats()
+	ffprobeTotal, ffprobeConfirmed, _ := s.getFFProbeStats()
 	resp := gin.H{
-		"pending_nodes":           pendingNodes,
-		"approved_nodes":          approvedNodes,
-		"online_nodes":            s.hub.onlineCount(),
-		"total_resources":         totalRes,
-		"total_holders":           totalHolders,
-		"total_titles":            totalTitles,
-		"unmatched_resources":     unmatchedRes,
-		"tmdb_configured":         s.isTMDBConfigured(),
-		"tmdb_cached_ok":          cachedOK,
-		"node_check_interval_sec": int(s.nodeCheckInterval.Seconds()),
+		"pending_nodes":             pendingNodes,
+		"approved_nodes":            approvedNodes,
+		"online_nodes":              s.hub.onlineCount(),
+		"total_resources":           totalRes,
+		"total_holders":             totalHolders,
+		"total_titles":              totalTitles,
+		"unmatched_resources":       unmatchedRes,
+		"tmdb_configured":           s.isTMDBConfigured(),
+		"tmdb_cached_ok":            cachedOK,
+		"ffprobe_cache_records":     ffprobeTotal,
+		"ffprobe_confirmed_records": ffprobeConfirmed,
+		"node_check_interval_sec":   int(s.nodeCheckInterval.Seconds()),
 	}
 	if lastCheck := s.lastNodeCheckTime(); lastCheck != nil {
 		resp["last_node_check_at"] = lastCheck

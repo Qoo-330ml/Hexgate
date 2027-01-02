@@ -18,6 +18,16 @@ const (
 	MaxBatchSize             = 200
 	DefaultWSPingSec         = 25
 	DefaultWebhookSkew       = 300 // 5 minutes replay window
+
+	FFProbeSchemaVersion            = 1
+	FFProbeMaxBatchLookup           = 100
+	FFProbeMaxSubmitBatch           = 20
+	FFProbeMaxStreams               = 128
+	FFProbeMaxPayloadBytes          = 64 * 1024
+	FFProbeMaxLookupBodyBytes int64 = 64 * 1024
+	FFProbeMaxSubmitBodyBytes int64 = 1024 * 1024
+	FFProbeSizeToleranceBytes int64 = 4096
+	FFProbeMaxDurationTicks   int64 = 7 * 24 * 3600 * 10_000_000
 )
 
 // Error codes returned across HexPool protocol boundaries.
@@ -33,6 +43,20 @@ const (
 	ErrCodeDuplicateRequest  = "DUPLICATE_REQUEST"
 	ErrCodeUploadRequired    = "UPLOAD_REQUIRED"
 	ErrCodeInternal          = "INTERNAL_ERROR"
+	ErrCodeNotFound          = "NOT_FOUND"
+	ErrCodeInvalidSHA1       = "INVALID_SHA1"
+	ErrCodeInvalidRequest    = "INVALID_REQUEST"
+	ErrCodePayloadTooLarge   = "PAYLOAD_TOO_LARGE"
+	ErrCodeUnsupportedSchema = "UNSUPPORTED_SCHEMA"
+)
+
+// FFprobe submit item arbitration statuses.
+const (
+	FFProbeStatusInserted  = "inserted"
+	FFProbeStatusUpgraded  = "upgraded"
+	FFProbeStatusConfirmed = "confirmed"
+	FFProbeStatusSkipped   = "skipped"
+	FFProbeStatusRejected  = "rejected"
 )
 
 // Node approval lifecycle statuses.
@@ -255,4 +279,101 @@ type WSMessage struct {
 	SignVal      string `json:"sign_val,omitempty"`
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorMsg     string `json:"error_msg,omitempty"`
+}
+
+// ---- Shared FFprobe Metadata Cache (/hexpool/v1/ffprobe/*) ----
+
+// FFProbeStream mirrors Lux's MediaProbeRpcStream (camelCase JSON).
+// Details is always serialized as a JSON object ({}), never null.
+type FFProbeStream struct {
+	StreamIndex int            `json:"streamIndex"`
+	StreamType  string         `json:"streamType"`
+	Codec       *string        `json:"codec"`
+	Language    *string        `json:"language"`
+	Title       *string        `json:"title"`
+	IsDefault   bool           `json:"isDefault"`
+	IsForced    bool           `json:"isForced"`
+	Details     map[string]any `json:"details"`
+}
+
+// FFProbeMedia mirrors Lux's MediaProbeRpcResult (camelCase JSON).
+// ThumbnailJpegBase64 is only declared to detect and reject non-empty submissions;
+// sanitized records always keep it nil/omitted.
+type FFProbeMedia struct {
+	Container           *string         `json:"container"`
+	SourceSize          *int64          `json:"sourceSize"`
+	DurationTicks       *int64          `json:"durationTicks"`
+	Bitrate             *int64          `json:"bitrate"`
+	Streams             []FFProbeStream `json:"streams"`
+	ThumbnailJpegBase64 *string         `json:"thumbnailJpegBase64,omitempty"`
+}
+
+type FFProbeStatsResponse struct {
+	ProtocolVersion  string `json:"protocol_version"`
+	SchemaVersion    int    `json:"schema_version"`
+	TotalRecords     int64  `json:"total_records"`
+	ConfirmedRecords int64  `json:"confirmed_records"`
+	UpdatedAt        int64  `json:"updated_at"`
+}
+
+type FFProbeLookupResponse struct {
+	Hit           bool          `json:"hit"`
+	SHA1          string        `json:"sha1,omitempty"`
+	FileSize      int64         `json:"file_size,omitempty"`
+	SchemaVersion int           `json:"schema_version,omitempty"`
+	QualityScore  int           `json:"quality_score,omitempty"`
+	ConfirmCount  int           `json:"confirm_count,omitempty"`
+	UpdatedAt     int64         `json:"updated_at,omitempty"`
+	Media         *FFProbeMedia `json:"media,omitempty"`
+	ErrorCode     string        `json:"error_code,omitempty"`
+	Error         string        `json:"error,omitempty"`
+}
+
+type FFProbeBatchLookupItem struct {
+	SHA1     string `json:"sha1"`
+	FileSize int64  `json:"file_size,omitempty"`
+}
+
+type FFProbeBatchLookupRequest struct {
+	Items []FFProbeBatchLookupItem `json:"items"`
+}
+
+type FFProbeBatchLookupEntry struct {
+	FileSize     int64        `json:"file_size"`
+	QualityScore int          `json:"quality_score"`
+	ConfirmCount int          `json:"confirm_count"`
+	UpdatedAt    int64        `json:"updated_at"`
+	Media        FFProbeMedia `json:"media"`
+}
+
+type FFProbeBatchLookupResponse struct {
+	SchemaVersion int                                `json:"schema_version"`
+	Results       map[string]FFProbeBatchLookupEntry `json:"results"`
+	Missed        []string                           `json:"missed"`
+}
+
+type FFProbeSubmitItem struct {
+	SHA1     string       `json:"sha1"`
+	FileSize int64        `json:"file_size"`
+	Media    FFProbeMedia `json:"media"`
+}
+
+type FFProbeSubmitRequest struct {
+	SchemaVersion int                 `json:"schema_version"`
+	Items         []FFProbeSubmitItem `json:"items"`
+}
+
+type FFProbeSubmitDetail struct {
+	SHA1   string `json:"sha1"`
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type FFProbeSubmitResponse struct {
+	Inserted  int                   `json:"inserted"`
+	Upgraded  int                   `json:"upgraded"`
+	Confirmed int                   `json:"confirmed"`
+	Skipped   int                   `json:"skipped"`
+	Rejected  int                   `json:"rejected"`
+	Details   []FFProbeSubmitDetail `json:"details"`
 }

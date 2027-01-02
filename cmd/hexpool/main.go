@@ -20,18 +20,20 @@ import (
 
 func main() {
 	var (
-		addr               = flag.String("addr", envOrDefault("HEXPOOL_ADDR", ":8484"), "HTTP listen address")
-		dbPath             = flag.String("db", envOrDefault("HEXPOOL_DB", "/data/hexpool.db"), "SQLite database file path")
-		adminToken         = flag.String("admin-token", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_TOKEN")), "Optional API Admin Token (header X-Admin-Token / Bearer)")
-		adminUser          = flag.String("admin-user", envOrDefault("HEXPOOL_ADMIN_USER", "admin"), "Admin console username")
-		adminPass          = flag.String("admin-pass", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_PASS")), "Initial admin console password (auto-generated on first boot if empty)")
-		resetPass          = flag.Bool("reset-admin-pass", envBool("HEXPOOL_RESET_ADMIN_PASS"), "Reset stored admin password from --admin-pass / HEXPOOL_ADMIN_PASS")
-		checkInterval      = flag.Duration("node-check-interval", envDuration("HEXPOOL_NODE_CHECK_INTERVAL", hexpoolserver.DefaultNodeCheckInterval), "Periodic node online check interval (e.g. 30m)")
-		minUploadResources = flag.Int("min-upload-resources", envInt("HEXPOOL_MIN_UPLOAD_RESOURCES", hexpoolserver.DefaultMinUploadedResources), "Minimum uploaded resources required to request challenge assistance (<= 0 disables)")
-		tmdbAPIKey         = flag.String("tmdb-api-key", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_KEY")), "Optional TMDB API key or Read Access Token for admin poster wall")
-		tmdbAPIBase        = flag.String("tmdb-api-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_BASE")), "Optional TMDB API base URL (default https://api.themoviedb.org/3)")
-		tmdbImageBase      = flag.String("tmdb-image-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_IMAGE_BASE")), "Optional TMDB image base URL or proxy (default https://image.tmdb.org/t/p/w342)")
-		tmdbProxy          = flag.String("tmdb-proxy", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_PROXY")), "Optional HTTP/SOCKS5 proxy URL for TMDB metadata fetches")
+		addr                    = flag.String("addr", envOrDefault("HEXPOOL_ADDR", ":8484"), "HTTP listen address")
+		dbPath                  = flag.String("db", envOrDefault("HEXPOOL_DB", "/data/hexpool.db"), "SQLite database file path")
+		adminToken              = flag.String("admin-token", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_TOKEN")), "Optional API Admin Token (header X-Admin-Token / Bearer)")
+		adminUser               = flag.String("admin-user", envOrDefault("HEXPOOL_ADMIN_USER", "admin"), "Admin console username")
+		adminPass               = flag.String("admin-pass", strings.TrimSpace(os.Getenv("HEXPOOL_ADMIN_PASS")), "Initial admin console password (auto-generated on first boot if empty)")
+		resetPass               = flag.Bool("reset-admin-pass", envBool("HEXPOOL_RESET_ADMIN_PASS"), "Reset stored admin password from --admin-pass / HEXPOOL_ADMIN_PASS")
+		checkInterval           = flag.Duration("node-check-interval", envDuration("HEXPOOL_NODE_CHECK_INTERVAL", hexpoolserver.DefaultNodeCheckInterval), "Periodic node online check interval (e.g. 30m)")
+		minUploadResources      = flag.Int("min-upload-resources", envInt("HEXPOOL_MIN_UPLOAD_RESOURCES", hexpoolserver.DefaultMinUploadedResources), "Minimum uploaded resources required to request challenge assistance (<= 0 disables)")
+		tmdbAPIKey              = flag.String("tmdb-api-key", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_KEY")), "Optional TMDB API key or Read Access Token for admin poster wall")
+		tmdbAPIBase             = flag.String("tmdb-api-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_API_BASE")), "Optional TMDB API base URL (default https://api.themoviedb.org/3)")
+		tmdbImageBase           = flag.String("tmdb-image-base", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_IMAGE_BASE")), "Optional TMDB image base URL or proxy (default https://image.tmdb.org/t/p/w342)")
+		tmdbProxy               = flag.String("tmdb-proxy", strings.TrimSpace(os.Getenv("HEXPOOL_TMDB_PROXY")), "Optional HTTP/SOCKS5 proxy URL for TMDB metadata fetches")
+		ffprobePublicStats      = flag.Bool("ffprobe-public-stats", envBool("HEXPOOL_FFPROBE_PUBLIC_STATS"), "Allow unauthenticated GET /hexpool/v1/ffprobe/stats")
+		ffprobeAllowPendingRead = flag.Bool("ffprobe-allow-pending-read", envBool("HEXPOOL_FFPROBE_ALLOW_PENDING_READ"), "Allow pending nodes with token to read /hexpool/v1/ffprobe/lookup and batch-lookup")
 	)
 	flag.Parse()
 
@@ -49,17 +51,19 @@ func main() {
 	}
 
 	gw, err := hexpoolserver.NewServer(hexpoolserver.Options{
-		DBPath:               *dbPath,
-		AdminToken:           token,
-		AdminUsername:        *adminUser,
-		AdminPassword:        *adminPass,
-		ResetAdminPassword:   *resetPass,
-		NodeCheckInterval:    *checkInterval,
-		MinUploadedResources: minUploadsOpt,
-		TMDBAPIKey:           *tmdbAPIKey,
-		TMDBAPIBase:          *tmdbAPIBase,
-		TMDBImageBase:        *tmdbImageBase,
-		TMDBProxy:            *tmdbProxy,
+		DBPath:                  *dbPath,
+		AdminToken:              token,
+		AdminUsername:           *adminUser,
+		AdminPassword:           *adminPass,
+		ResetAdminPassword:      *resetPass,
+		NodeCheckInterval:       *checkInterval,
+		MinUploadedResources:    minUploadsOpt,
+		TMDBAPIKey:              *tmdbAPIKey,
+		TMDBAPIBase:             *tmdbAPIBase,
+		TMDBImageBase:           *tmdbImageBase,
+		TMDBProxy:               *tmdbProxy,
+		FFProbePublicStats:      *ffprobePublicStats,
+		FFProbeAllowPendingRead: *ffprobeAllowPendingRead,
 	})
 	if err != nil {
 		log.Fatalf("[HexPool] 初始化网关失败: %v", err)
